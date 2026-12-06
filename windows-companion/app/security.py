@@ -1,0 +1,395 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+import re
+import secrets
+import stat
+import threading
+import time
+import urllib.parse
+from collections import deque
+from pathlib import Path, PureWindowsPath
+from typing import Deque, Dict, Iterable, List, Optional, Tuple
+
+from .config import CompanionConfig
+
+WINDOWS_RESERVED_DEVICE_NAMES = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+BLOCKED_EXEC_EXTENSIONS = {
+    ".exe",
+    ".bat",
+    ".cmd",
+    ".ps1",
+    ".psm1",
+    ".vbs",
+    ".vbe",
+    ".js",
+    ".jse",
+    ".wsf",
+    ".wsh",
+    ".msi",
+    ".msp",
+    ".scr",
+    ".pif",
+    ".hta",
+    ".reg",
+}
+
+FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+
+SAFE_FOLDER_NAME_RE = re.compile(r"^[^<>:\"/\\|?*\x00-\x1f]+$")
+
+
+class SecurityError(Exception):
+    def __init__(self, code: str, message: str, status_code: int = 403) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status_code = status_code
+
+
+def _b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(raw: str) -> bytes:
+    padding = "=" * (-len(raw) % 4)
+    return base64.urlsafe_b64decode(raw + padding)
+
+
+class SlidingWindowRateLimiter:
+    def __init__(self, max_requests: int, window_seconds: int = 60) -> None:
+        self.max_requests = max_requests
+        self.window_seconds = window_seconds
+        self._lock = threading.Lock()
+        self._buckets: Dict[str, Deque[float]] = {}
+
+    def check(self, key: str) -> bool:
+        now = time.monotonic()
+        cutoff = now - self.window_seconds
+        with self._lock:
+            bucket = self._buckets.setdefault(key, deque())
+            while bucket and bucket[0] < cutoff:
+                bucket.popleft()
+            if len(bucket) >= self.max_requests:
+                return False
+            bucket.append(now)
+            return True
+
+
+class SecurityKernel:
+    """Enforces session tokens, origin checks, rate limiting, emergency stop, cancellation, and path/URL confinement."""
+
+    def __init__(self, config: CompanionConfig) -> None:
+        self.config = config
+        self.rate_limiter = SlidingWindowRateLimiter(config.rate_limit_per_minute, 60)
+        self.auth_rate_limiter = SlidingWindowRateLimiter(25, 60)
+        self._state_lock = threading.Lock()
+        self._emergency_stop_active = False
+        self._emergency_stop_reason: Optional[str] = None
+        self._emergency_stop_at: Optional[int] = None
+        self._active_tasks: Dict[str, asyncio.Task] = {}
+
+    def verify_shared_secret(self, candidate: str) -> bool:
+        if not candidate or not self.config.shared_secret:
+            return False
+        return hmac.compare_digest(candidate.encode("utf-8"), self.config.shared_secret.encode("utf-8"))
+
+    def mint_session_token(self, client_name: str = "project-x-server") -> Tuple[str, int]:
+        now = int(time.time())
+        expires_at = now + self.config.token_ttl_seconds
+        payload = {
+            "iss": "project-x-windows-companion",
+            "sub": client_name[:64],
+            "iat": now,
+            "exp": expires_at,
+            "jti": secrets.token_hex(16),
+        }
+        payload_bytes = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        encoded_payload = _b64url_encode(payload_bytes)
+        sig = hmac.new(
+            self.config.shared_secret.encode("utf-8"),
+            encoded_payload.encode("ascii"),
+            hashlib.sha256,
+        ).digest()
+        return f"{encoded_payload}.{_b64url_encode(sig)}", expires_at * 1000
+
+    def verify_session_token(self, token: str) -> Dict[str, object]:
+        if not token or "." not in token:
+            raise SecurityError("UNAUTHORIZED", "Missing or malformed session token.", 401)
+        encoded_payload, encoded_sig = token.split(".", 1)
+        expected_sig = hmac.new(
+            self.config.shared_secret.encode("utf-8"),
+            encoded_payload.encode("ascii"),
+            hashlib.sha256,
+        ).digest()
+        try:
+            provided_sig = _b64url_decode(encoded_sig)
+        except Exception as exc:
+            raise SecurityError("UNAUTHORIZED", "Invalid session token signature encoding.", 401) from exc
+
+        if not hmac.compare_digest(provided_sig, expected_sig):
+            raise SecurityError("UNAUTHORIZED", "Invalid session token signature.", 401)
+
+        try:
+            payload = json.loads(_b64url_decode(encoded_payload).decode("utf-8"))
+        except Exception as exc:
+            raise SecurityError("UNAUTHORIZED", "Corrupted session token payload.", 401) from exc
+
+        exp = int(payload.get("exp", 0))
+        if int(time.time()) >= exp:
+            raise SecurityError("TOKEN_EXPIRED", "Companion session token has expired.", 401)
+
+        return payload
+
+    def validate_origin(self, origin: Optional[str]) -> None:
+        if origin is None or not origin.strip():
+            # Server-to-server HTTP/WS clients on loopback may omit Origin; Bearer token is still mandatory.
+            return
+        normalized = origin.strip().rstrip("/")
+        allowed = {o.rstrip("/") for o in self.config.allowed_origins}
+        if normalized not in allowed:
+            raise SecurityError(
+                "ORIGIN_FORBIDDEN",
+                f"Origin '{normalized}' is not in the companion allowed_origins list.",
+                403,
+            )
+
+    def is_emergency_stop_active(self) -> bool:
+        with self._state_lock:
+            return self._emergency_stop_active
+
+    def get_emergency_stop_state(self) -> Dict[str, object]:
+        with self._state_lock:
+            return {
+                "active": self._emergency_stop_active,
+                "reason": self._emergency_stop_reason,
+                "triggeredAt": self._emergency_stop_at,
+            }
+
+    def register_task(self, request_id: str, task: asyncio.Task) -> None:
+        with self._state_lock:
+            self._active_tasks[request_id] = task
+
+    def unregister_task(self, request_id: str) -> None:
+        with self._state_lock:
+            self._active_tasks.pop(request_id, None)
+
+    def cancel_request(self, request_id: str) -> bool:
+        with self._state_lock:
+            task = self._active_tasks.get(request_id)
+        if task and not task.done():
+            task.cancel()
+            return True
+        return False
+
+    def trigger_emergency_stop(self, reason: str = "User triggered emergency stop") -> int:
+        cancelled = 0
+        with self._state_lock:
+            self._emergency_stop_active = True
+            self._emergency_stop_reason = reason[:200]
+            self._emergency_stop_at = int(time.time() * 1000)
+            tasks = list(self._active_tasks.values())
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+                cancelled += 1
+        return cancelled
+
+    def reset_emergency_stop(self) -> None:
+        with self._state_lock:
+            self._emergency_stop_active = False
+            self._emergency_stop_reason = None
+            self._emergency_stop_at = None
+
+    @staticmethod
+    def _is_reparse_point_or_symlink(path: Path) -> bool:
+        if os.path.islink(path):
+            return True
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return False
+        if stat.S_ISLNK(st.st_mode):
+            return True
+        attrs = getattr(st, "st_file_attributes", 0)
+        if attrs & FILE_ATTRIBUTE_REPARSE_POINT:
+            return True
+        return False
+
+    @staticmethod
+    def _validate_path_tokens(raw_path: str) -> None:
+        if not raw_path or not raw_path.strip():
+            raise SecurityError("INVALID_PATH", "Path cannot be empty.", 400)
+        if "\x00" in raw_path:
+            raise SecurityError("INVALID_PATH", "Null bytes are not allowed in paths.", 400)
+        trimmed = raw_path.strip()
+        if trimmed.startswith("\\\\") or trimmed.startswith("//"):
+            raise SecurityError("UNC_BLOCKED", "UNC network paths are blocked for security.", 403)
+        if len(trimmed) >= 2 and trimmed[1] == ":" and (len(trimmed) == 2 or trimmed[2] not in ("\\", "/")):
+            raise SecurityError("INVALID_PATH", "Drive-relative paths are not allowed.", 403)
+
+        segments = [seg for seg in re.split(r"[\\/]+", trimmed) if seg]
+        for seg in segments:
+            if seg == ".." or seg == ".":
+                raise SecurityError("PATH_TRAVERSAL", "Path traversal segments ('.', '..') are not allowed.", 403)
+            stem = seg.split(".", 1)[0].upper()
+            if stem in WINDOWS_RESERVED_DEVICE_NAMES:
+                raise SecurityError(
+                    "RESERVED_DEVICE_NAME",
+                    f"Windows reserved device name '{seg}' is not allowed.",
+                    403,
+                )
+
+    def resolve_confined_path(
+        self,
+        raw_path: str,
+        default_root_key: str = "desktop",
+        allow_executable_target: bool = False,
+    ) -> Tuple[Path, str]:
+        """Resolve a user/model-supplied folder or file path strictly inside authorized_folders."""
+        self._validate_path_tokens(raw_path)
+        trimmed = raw_path.strip()
+
+        authorized: Dict[str, Path] = {}
+        for key, root_str in self.config.authorized_folders.items():
+            root_path = Path(root_str).expanduser()
+            authorized[key] = Path(os.path.realpath(root_path))
+
+        candidate: Optional[Path] = None
+        matched_key: Optional[str] = None
+
+        # Match friendly prefixes like "Desktop/Research" or "Documents\Notes"
+        normalized_slashes = trimmed.replace("\\", "/")
+        parts = [p for p in normalized_slashes.split("/") if p]
+        first_lower = parts[0].lower() if parts else ""
+        if first_lower in authorized:
+            matched_key = first_lower
+            base = authorized[first_lower]
+            candidate = base.joinpath(*parts[1:]) if len(parts) > 1 else base
+        elif PureWindowsPath(trimmed).is_absolute() or Path(trimmed).is_absolute():
+            candidate = Path(trimmed)
+        else:
+            fallback_key = default_root_key if default_root_key in authorized else next(iter(authorized))
+            matched_key = fallback_key
+            candidate = authorized[fallback_key].joinpath(*parts)
+
+        # Ensure candidate resolves cleanly inside one of the authorized roots
+        candidate_real = Path(os.path.realpath(candidate))
+        chosen_root: Optional[Path] = None
+        for key, root_real in authorized.items():
+            try:
+                if os.path.commonpath([str(root_real), str(candidate_real)]) == str(root_real):
+                    chosen_root = root_real
+                    matched_key = key
+                    break
+            except ValueError:
+                continue
+
+        if chosen_root is None or matched_key is None:
+            raise SecurityError(
+                "PATH_OUTSIDE_SANDBOX",
+                f"Path '{raw_path}' is outside authorized folders ({', '.join(authorized.keys())}).",
+                403,
+            )
+
+        # Walk every existing segment from chosen_root down to candidate to reject symlinks & NTFS junctions
+        rel_parts = candidate_real.relative_to(chosen_root).parts
+        walker = chosen_root
+        if walker.exists() and self._is_reparse_point_or_symlink(walker):
+            raise SecurityError("REPARSE_BLOCKED", f"Authorized root '{walker}' is a symlink or junction.", 403)
+        for part in rel_parts:
+            walker = walker / part
+            if walker.exists() and self._is_reparse_point_or_symlink(walker):
+                raise SecurityError(
+                    "REPARSE_BLOCKED",
+                    f"Symlinks and NTFS junctions are blocked inside authorized folders: '{walker}'.",
+                    403,
+                )
+
+        if not allow_executable_target and candidate_real.suffix.lower() in BLOCKED_EXEC_EXTENSIONS:
+            raise SecurityError(
+                "EXECUTABLE_PATH_BLOCKED",
+                f"Opening executable/script file '{candidate_real.name}' directly via path tool is blocked.",
+                403,
+            )
+
+        return candidate_real, matched_key
+
+    def validate_folder_name(self, folder_name: str) -> str:
+        cleaned = folder_name.strip()
+        if not cleaned or len(cleaned) > 120:
+            raise SecurityError("INVALID_FOLDER_NAME", "Folder name must be 1–120 characters.", 400)
+        if "/" in cleaned or "\\" in cleaned or ".." in cleaned:
+            raise SecurityError(
+                "INVALID_FOLDER_NAME",
+                "Folder name must be a single name without path separators or traversal.",
+                400,
+            )
+        if not SAFE_FOLDER_NAME_RE.match(cleaned):
+            raise SecurityError("INVALID_FOLDER_NAME", "Folder name contains invalid Windows filename characters.", 400)
+        stem = cleaned.split(".", 1)[0].upper()
+        if stem in WINDOWS_RESERVED_DEVICE_NAMES:
+            raise SecurityError("RESERVED_DEVICE_NAME", f"'{cleaned}' is a reserved Windows device name.", 403)
+        return cleaned
+
+    def validate_website_url(self, raw_url: str) -> str:
+        trimmed = raw_url.strip()
+        if not trimmed or len(trimmed) > 2048:
+            raise SecurityError("INVALID_URL", "URL must be between 1 and 2048 characters.", 400)
+
+        if "://" not in trimmed:
+            trimmed = f"https://{trimmed}"
+
+        parsed = urllib.parse.urlparse(trimmed)
+        if parsed.scheme.lower() != "https":
+            raise SecurityError("UNSAFE_URL_SCHEME", "Only https:// URLs are permitted.", 403)
+
+        hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+        if not hostname:
+            raise SecurityError("INVALID_URL", "URL is missing a hostname.", 400)
+
+        if hostname in {"localhost"} or hostname.endswith(".local") or hostname.endswith(".internal"):
+            raise SecurityError("PRIVATE_HOST_BLOCKED", "Local or internal hostnames are blocked.", 403)
+
+        try:
+            ip = ipaddress.ip_address(hostname)
+            if (
+                ip.is_private
+                or ip.is_loopback
+                or ip.is_link_local
+                or ip.is_multicast
+                or ip.is_reserved
+                or ip.is_unspecified
+            ):
+                raise SecurityError("PRIVATE_IP_BLOCKED", "Private, loopback, or metadata IP addresses are blocked.", 403)
+        except ValueError:
+            pass
+
+        if not self.config.allow_any_public_https:
+            allowed_domains: Iterable[str] = self.config.allowed_web_domains
+            matched = any(
+                hostname == domain or hostname.endswith(f".{domain}")
+                for domain in allowed_domains
+            )
+            if not matched:
+                raise SecurityError(
+                    "DOMAIN_NOT_APPROVED",
+                    f"Domain '{hostname}' is not in the companion's approved website allowlist.",
+                    403,
+                )
+
+        return parsed.geturl()

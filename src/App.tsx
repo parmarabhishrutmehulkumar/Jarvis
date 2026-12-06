@@ -1,0 +1,48 @@
+import { AssistantProvider, useAssistant } from './context/AssistantContext';
+import { TopBar } from './components/TopBar';
+import { ParticleOrbCanvas } from './components/ParticleOrbCanvas';
+import { CoreOverlay } from './components/CoreOverlay';
+import { TranscriptDrawer } from './components/TranscriptDrawer';
+import { MemoryView } from './components/MemoryView';
+import { TasksView } from './components/TasksView';
+import { SkillsView } from './components/SkillsView';
+import { SettingsView } from './components/SettingsView';
+
+function WorkspaceShell() {
+  const { activeSection } = useAssistant();
+
+  return (
+    <div className="relative w-screen h-screen bg-black text-zinc-100 overflow-hidden">
+      <TopBar />
+
+      {/* Persistent 3D Particle Orb Canvas */}
+      <main className="w-full h-full">
+        <ParticleOrbCanvas />
+      </main>
+
+      {/* Primary Assistant HUD Overlay */}
+      {activeSection === 'core' && <CoreOverlay />}
+
+      {/* Modular Workspace Views */}
+      {activeSection !== 'core' && (
+        <div className="fixed inset-0 top-16 z-20 overflow-y-auto bg-black/88">
+          {activeSection === 'memory' && <MemoryView />}
+          {activeSection === 'tasks' && <TasksView />}
+          {activeSection === 'skills' && <SkillsView />}
+          {activeSection === 'settings' && <SettingsView />}
+        </div>
+      )}
+
+      {/* Collapsible Conversation Transcript */}
+      <TranscriptDrawer />
+    </div>
+  );
+}
+
+export default function App() {
+  return (
+    <AssistantProvider>
+      <WorkspaceShell />
+    </AssistantProvider>
+  );
+}

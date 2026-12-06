@@ -1,0 +1,781 @@
+import crypto from 'node:crypto';
+import WebSocket from 'ws';
+import {
+  CapabilityRegistry,
+  defaultCapabilityRegistry,
+} from '../agent/registry.ts';
+import type {
+  CapabilityDefinition,
+  CapabilityPermission,
+  CapabilitySchemaProperty,
+  CompanionAuditEntry,
+  CompanionRemoteCapabilityInfo,
+  CompanionStatusSnapshot,
+} from '../agent/types.ts';
+import { setCompanionConnectionFlag } from './state.ts';
+
+export type CompanionLiveEvent = {
+  type: string;
+  timestamp: number;
+  [key: string]: unknown;
+};
+
+type EventSubscriber = (event: CompanionLiveEvent) => void;
+
+const VALID_WIN_PERMISSIONS = new Set<CapabilityPermission>([
+  'win_apps',
+  'win_browser',
+  'win_files_read',
+  'win_files_write',
+  'win_system_metrics',
+  'win_windows_ui',
+]);
+
+function normalizePermission(raw: string): CapabilityPermission {
+  return VALID_WIN_PERMISSIONS.has(raw as CapabilityPermission)
+    ? (raw as CapabilityPermission)
+    : 'win_apps';
+}
+
+function mapSchemaProperties(
+  rawProps: Record<string, unknown> | undefined,
+): Record<string, CapabilitySchemaProperty> {
+  const out: Record<string, CapabilitySchemaProperty> = {};
+  if (!rawProps || typeof rawProps !== 'object') return out;
+
+  for (const [key, val] of Object.entries(rawProps)) {
+    if (!val || typeof val !== 'object') continue;
+    const spec = val as Record<string, unknown>;
+    const rawType = spec.type;
+    const propType: CapabilitySchemaProperty['type'] =
+      rawType === 'number' ||
+      rawType === 'boolean' ||
+      rawType === 'array' ||
+      rawType === 'object'
+        ? rawType
+        : 'string';
+
+    out[key] = {
+      type: propType,
+      description:
+        typeof spec.description === 'string'
+          ? spec.description
+          : `Parameter ${key}`,
+      ...(Array.isArray(spec.enum)
+        ? { enum: spec.enum.map((x) => String(x)) }
+        : {}),
+      ...(typeof spec.minLength === 'number' ? { minLength: spec.minLength } : {}),
+      ...(typeof spec.maxLength === 'number' ? { maxLength: spec.maxLength } : {}),
+      ...(typeof spec.minimum === 'number' ? { minimum: spec.minimum } : {}),
+      ...(typeof spec.maximum === 'number' ? { maximum: spec.maximum } : {}),
+    };
+  }
+  return out;
+}
+
+export class WindowsCompanionClient {
+  private readonly overrideBaseUrl?: string;
+  private readonly overrideSecret?: string;
+  private readonly registry: CapabilityRegistry;
+
+  private connected = false;
+  private sessionToken: string | null = null;
+  private tokenExpiresAt = 0;
+  private protocolVersion: string | null = null;
+  private platform: string | null = null;
+  private windowsHost = false;
+  private machineName: string | null = null;
+  private authorizedFolders: Record<string, string> = {};
+  private emergencyStop: CompanionStatusSnapshot['emergencyStop'] = {
+    active: false,
+    reason: null,
+    triggeredAt: null,
+  };
+  private capabilities: CompanionRemoteCapabilityInfo[] = [];
+  private lastConnectedAt: string | null = null;
+  private lastError: string | null = null;
+
+  private ws: WebSocket | null = null;
+  private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private connectPromise: Promise<CompanionStatusSnapshot> | null = null;
+  private readonly subscribers = new Set<EventSubscriber>();
+
+  constructor(opts?: {
+    baseUrl?: string;
+    sharedSecret?: string;
+    registry?: CapabilityRegistry;
+  }) {
+    this.overrideBaseUrl = opts?.baseUrl;
+    this.overrideSecret = opts?.sharedSecret;
+    this.registry = opts?.registry ?? defaultCapabilityRegistry;
+  }
+
+  getBaseUrl(): string {
+    const raw =
+      this.overrideBaseUrl ??
+      process.env.WINDOWS_COMPANION_URL ??
+      'http://127.0.0.1:8765';
+    return raw.trim().replace(/\/+$/, '');
+  }
+
+  private getSharedSecret(): string {
+    return (
+      this.overrideSecret ??
+      process.env.WINDOWS_COMPANION_SECRET ??
+      ''
+    ).trim();
+  }
+
+  isConfigured(): boolean {
+    return Boolean(this.getSharedSecret());
+  }
+
+  isConnected(): boolean {
+    return this.connected && Boolean(this.sessionToken);
+  }
+
+  isHostedEnvironmentLikely(): boolean {
+    if (this.overrideBaseUrl) return false;
+    const appUrl = process.env.APP_URL?.trim() || '';
+    return (
+      appUrl.includes('.run.app') ||
+      (process.platform !== 'win32' && !process.env.WINDOWS_COMPANION_URL?.trim())
+    );
+  }
+
+  subscribe(fn: EventSubscriber): () => void {
+    this.subscribers.add(fn);
+    return () => {
+      this.subscribers.delete(fn);
+    };
+  }
+
+  private emit(event: CompanionLiveEvent): void {
+    for (const sub of this.subscribers) {
+      try {
+        sub(event);
+      } catch {
+        // Ignore subscriber failures
+      }
+    }
+  }
+
+  getStatus(): CompanionStatusSnapshot {
+    const hostedLikely = this.isHostedEnvironmentLikely();
+    const configured = this.isConfigured();
+    let disconnectReason: string | null = null;
+    if (!this.connected) {
+      if (!configured) {
+        disconnectReason = hostedLikely
+          ? 'Hosted cloud environment detected and WINDOWS_COMPANION_SECRET is not configured. Export this project and run the local Windows Companion on your Windows 11 PC.'
+          : 'WINDOWS_COMPANION_SECRET is not set in the server environment.';
+      } else {
+        disconnectReason =
+          this.lastError ||
+          (hostedLikely
+            ? `Cannot reach local Windows Companion (${this.getBaseUrl()}) from hosted cloud preview.`
+            : `Windows Companion at ${this.getBaseUrl()} is offline or unreachable.`);
+      }
+    }
+
+    return {
+      connected: this.connected,
+      configured,
+      hostedEnvironmentLikely: hostedLikely,
+      baseUrl: this.getBaseUrl(),
+      protocolVersion: this.protocolVersion,
+      platform: this.platform,
+      windowsHost: this.windowsHost,
+      machineName: this.machineName,
+      authorizedFolders: { ...this.authorizedFolders },
+      emergencyStop: { ...this.emergencyStop },
+      capabilityCount: this.capabilities.length,
+      capabilities: [...this.capabilities],
+      lastConnectedAt: this.lastConnectedAt,
+      lastError: disconnectReason,
+    };
+  }
+
+  private markDisconnected(reason: string): void {
+    const wasConnected = this.connected;
+    this.connected = false;
+    setCompanionConnectionFlag(false);
+    this.sessionToken = null;
+    this.tokenExpiresAt = 0;
+    this.capabilities = [];
+    this.lastError = reason;
+    this.registry.unregisterPrefix('win_');
+    if (this.ws) {
+      try {
+        this.ws.close();
+      } catch {
+        // ignore
+      }
+      this.ws = null;
+    }
+    if (wasConnected) {
+      this.emit({
+        type: 'companion_disconnected',
+        timestamp: Date.now(),
+        reason,
+      });
+    }
+  }
+
+  private async requestJson<T>(
+    path: string,
+    init?: RequestInit & { timeoutMs?: number; skipAuth?: boolean },
+  ): Promise<T> {
+    const controller = new AbortController();
+    const timeoutMs = init?.timeoutMs ?? 6000;
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const externalSignal = init?.signal;
+    const onExternalAbort = () => controller.abort(externalSignal?.reason);
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort(externalSignal.reason);
+      } else {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+
+    try {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        ...(init?.headers as Record<string, string> | undefined),
+      };
+      if (!init?.skipAuth) {
+        if (!this.sessionToken || Date.now() >= this.tokenExpiresAt - 30_000) {
+          await this.authenticate();
+        }
+        if (this.sessionToken) {
+          headers.Authorization = `Bearer ${this.sessionToken}`;
+        }
+      }
+
+      const resp = await fetch(`${this.getBaseUrl()}${path}`, {
+        ...init,
+        headers,
+        signal: controller.signal,
+      });
+
+      const text = await resp.text();
+      let parsed: unknown = {};
+      try {
+        parsed = text ? JSON.parse(text) : {};
+      } catch {
+        parsed = { raw: text };
+      }
+
+      if (!resp.ok && resp.status !== 202) {
+        const errPayload = parsed as { error?: string; detail?: string; errorCode?: string };
+        const message =
+          errPayload.error ||
+          errPayload.detail ||
+          `Companion HTTP ${resp.status}`;
+        const err = new Error(message) as Error & {
+          statusCode?: number;
+          errorCode?: string;
+          payload?: unknown;
+        };
+        err.statusCode = resp.status;
+        err.errorCode = errPayload.errorCode;
+        err.payload = parsed;
+        throw err;
+      }
+
+      return parsed as T;
+    } finally {
+      clearTimeout(timer);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
+    }
+  }
+
+  private async authenticate(): Promise<void> {
+    const secret = this.getSharedSecret();
+    if (!secret) {
+      throw new Error('WINDOWS_COMPANION_SECRET is not configured.');
+    }
+
+    const res = await this.requestJson<{
+      ok: boolean;
+      sessionToken: string;
+      expiresAt: number;
+      protocolVersion: string;
+      platform: string;
+      windowsHost: boolean;
+      authorizedFolders?: Record<string, string>;
+    }>('/v1/auth/session', {
+      method: 'POST',
+      skipAuth: true,
+      timeoutMs: 4000,
+      body: JSON.stringify({
+        sharedSecret: secret,
+        clientName: 'project-x-server',
+      }),
+    });
+
+    this.sessionToken = res.sessionToken;
+    this.tokenExpiresAt = res.expiresAt;
+    this.protocolVersion = res.protocolVersion;
+    this.platform = res.platform;
+    this.windowsHost = Boolean(res.windowsHost);
+    if (res.authorizedFolders) {
+      this.authorizedFolders = res.authorizedFolders;
+    }
+  }
+
+  private connectWebSocket(): void {
+    if (!this.sessionToken) return;
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) return;
+
+    try {
+      const wsBase = this.getBaseUrl().replace(/^http/i, 'ws');
+      const wsUrl = `${wsBase}/v1/ws?token=${encodeURIComponent(this.sessionToken)}`;
+      const socket = new WebSocket(wsUrl);
+      this.ws = socket;
+
+      socket.on('message', (raw) => {
+        try {
+          const parsed = JSON.parse(String(raw)) as CompanionLiveEvent;
+          if (parsed.type === 'emergency_stop') {
+            this.emergencyStop = {
+              active: true,
+              reason: typeof parsed.reason === 'string' ? parsed.reason : 'Emergency stop triggered',
+              triggeredAt: typeof parsed.triggeredAt === 'number' ? parsed.triggeredAt : Date.now(),
+            };
+          } else if (parsed.type === 'emergency_stop_reset') {
+            this.emergencyStop = {
+              active: false,
+              reason: null,
+              triggeredAt: null,
+            };
+          } else if (parsed.type === 'permission_updated') {
+            void this.refreshCapabilitiesOnly();
+          }
+          this.emit(parsed);
+        } catch {
+          // ignore malformed event
+        }
+      });
+
+      socket.on('close', () => {
+        if (this.ws === socket) {
+          this.ws = null;
+        }
+      });
+
+      socket.on('error', () => {
+        // Non-fatal; polling/health check handles reconnect state
+      });
+    } catch {
+      // Non-fatal WS fallback
+    }
+  }
+
+  private registerDiscoveredCapabilities(items: CompanionRemoteCapabilityInfo[]): void {
+    this.registry.unregisterPrefix('win_');
+    for (const cap of items) {
+      const permission = normalizePermission(cap.permission);
+      const def: CapabilityDefinition = {
+        name: cap.name,
+        description: `${cap.description} (Live Windows Companion)`,
+        category: 'windows_companion',
+        inputSchema: {
+          type: 'object',
+          properties: mapSchemaProperties(cap.inputSchema?.properties),
+          required: Array.isArray(cap.inputSchema?.required)
+            ? cap.inputSchema.required
+            : [],
+        },
+        outputDescription: `Verified Windows Companion result for ${cap.name}.`,
+        requiredPermissions: [permission],
+        riskLevel:
+          cap.riskLevel === 'high'
+            ? 'high'
+            : cap.riskLevel === 'medium' || cap.riskLevel === 'moderate'
+              ? 'moderate'
+              : 'low',
+        availability: () =>
+          this.isConnected() && cap.enabled && !this.emergencyStop.active
+            ? 'available'
+            : 'unavailable',
+        timeoutMs: Math.max(4000, cap.timeoutMs || 15000),
+        mutating: !cap.readOnly,
+        cloudExposureSafe: true,
+        requiresApproval: () => {
+          const latest = this.capabilities.find((c) => c.name === cap.name);
+          return Boolean(latest ? latest.requireConfirmation : cap.requireConfirmation);
+        },
+        handler: async (args, ctx) => {
+          return this.executeTool(cap.name, args, {
+            signal: ctx.signal,
+            approvalGranted: Boolean(ctx.approvalGranted),
+            timeoutMs: cap.timeoutMs,
+          });
+        },
+        verifyResult: async (_args, outcome) => {
+          if (!outcome.ok) {
+            return {
+              verified: false,
+              evidence: outcome.summary || 'Windows Companion reported failure.',
+            };
+          }
+          const verifiedFlag = outcome.data.verified !== false;
+          return {
+            verified: verifiedFlag,
+            evidence: verifiedFlag
+              ? `Windows Companion verified ${cap.name}: ${outcome.summary}`
+              : `Windows Companion returned unverified state for ${cap.name}.`,
+          };
+        },
+      };
+      this.registry.register(def);
+    }
+  }
+
+  private async refreshCapabilitiesOnly(): Promise<void> {
+    if (!this.isConnected()) return;
+    try {
+      const caps = await this.requestJson<{
+        ok: boolean;
+        protocolVersion: string;
+        platform: string;
+        windowsHost: boolean;
+        authorizedFolders?: Record<string, string>;
+        emergencyStop?: CompanionStatusSnapshot['emergencyStop'];
+        capabilities: CompanionRemoteCapabilityInfo[];
+      }>('/v1/capabilities', { method: 'GET', timeoutMs: 4000 });
+
+      this.capabilities = caps.capabilities ?? [];
+      if (caps.authorizedFolders) this.authorizedFolders = caps.authorizedFolders;
+      if (caps.emergencyStop) this.emergencyStop = caps.emergencyStop;
+      this.registerDiscoveredCapabilities(this.capabilities);
+    } catch {
+      // ignore transient refresh failure
+    }
+  }
+
+  async reconnect(): Promise<CompanionStatusSnapshot> {
+    if (this.connectPromise) {
+      return this.connectPromise;
+    }
+
+    this.connectPromise = (async () => {
+      if (!this.getSharedSecret()) {
+        this.markDisconnected(
+          this.isHostedEnvironmentLikely()
+            ? 'Hosted environment: WINDOWS_COMPANION_SECRET is not set. Run locally on Windows 11 with companion enabled.'
+            : 'WINDOWS_COMPANION_SECRET is not set.',
+        );
+        return this.getStatus();
+      }
+
+      try {
+        const health = await this.requestJson<{
+          ok: boolean;
+          protocolVersion: string;
+          platform: string;
+          windowsHost: boolean;
+          machine?: string;
+          emergencyStop?: CompanionStatusSnapshot['emergencyStop'];
+        }>('/v1/health', { method: 'GET', skipAuth: true, timeoutMs: 2500 });
+
+        await this.authenticate();
+
+        const caps = await this.requestJson<{
+          ok: boolean;
+          protocolVersion: string;
+          platform: string;
+          windowsHost: boolean;
+          authorizedFolders?: Record<string, string>;
+          emergencyStop?: CompanionStatusSnapshot['emergencyStop'];
+          capabilities: CompanionRemoteCapabilityInfo[];
+        }>('/v1/capabilities', { method: 'GET', timeoutMs: 4000 });
+
+        this.connected = true;
+        setCompanionConnectionFlag(true);
+        this.protocolVersion = caps.protocolVersion || health.protocolVersion;
+        this.platform = caps.platform || health.platform;
+        this.windowsHost = Boolean(caps.windowsHost ?? health.windowsHost);
+        this.machineName = health.machine ?? null;
+        this.authorizedFolders = caps.authorizedFolders ?? this.authorizedFolders;
+        this.emergencyStop = caps.emergencyStop ??
+          health.emergencyStop ?? { active: false, reason: null, triggeredAt: null };
+        this.capabilities = caps.capabilities ?? [];
+        this.lastConnectedAt = new Date().toISOString();
+        this.lastError = null;
+
+        this.registerDiscoveredCapabilities(this.capabilities);
+        this.connectWebSocket();
+        this.emit({
+          type: 'companion_connected',
+          timestamp: Date.now(),
+          capabilityCount: this.capabilities.length,
+          platform: this.platform,
+        });
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Failed to connect to Windows Companion';
+        this.markDisconnected(msg);
+      } finally {
+        this.connectPromise = null;
+      }
+
+      return this.getStatus();
+    })();
+
+    return this.connectPromise;
+  }
+
+  async executeTool(
+    toolName: string,
+    args: Record<string, unknown>,
+    opts?: {
+      signal?: AbortSignal;
+      approvalGranted?: boolean;
+      timeoutMs?: number;
+    },
+  ) {
+    if (!this.isConnected()) {
+      await this.reconnect();
+    }
+    if (!this.isConnected()) {
+      return {
+        ok: false,
+        errorCode: 'CAPABILITY_UNAVAILABLE',
+        data: {
+          error:
+            this.lastError ||
+            'Windows Companion is not connected. Local Windows operations are unavailable.',
+        },
+        summary: `Windows Companion disconnected (${toolName} unavailable)`,
+      };
+    }
+
+    const requestId = `nx_${crypto.randomUUID().slice(0, 12)}`;
+    const onAbort = () => {
+      void this.cancelRequest(requestId);
+    };
+    opts?.signal?.addEventListener('abort', onAbort, { once: true });
+
+    try {
+      const payload = await this.requestJson<{
+        ok: boolean;
+        requestId: string;
+        toolName: string;
+        verified?: boolean;
+        requiresApproval?: boolean;
+        approvalId?: string;
+        summary?: string;
+        data?: Record<string, unknown>;
+        error?: string;
+        errorCode?: string;
+        auditId?: string;
+      }>('/v1/execute', {
+        method: 'POST',
+        signal: opts?.signal,
+        timeoutMs: Math.max(5000, (opts?.timeoutMs ?? 15000) + 2000),
+        body: JSON.stringify({
+          toolName,
+          args,
+          requestId,
+          approvalGranted: Boolean(opts?.approvalGranted),
+          timeoutSeconds: Math.max(1, Math.min(60, Math.round((opts?.timeoutMs ?? 15000) / 1000))),
+        }),
+      });
+
+      if (!payload.ok) {
+        return {
+          ok: false,
+          errorCode: payload.errorCode || 'COMPANION_EXECUTION_FAILED',
+          data: {
+            error: payload.error || payload.summary || 'Companion execution failed',
+            requiresApproval: payload.requiresApproval,
+            approvalId: payload.approvalId,
+            auditId: payload.auditId,
+          },
+          summary: payload.summary || payload.error || `${toolName} failed`,
+        };
+      }
+
+      return {
+        ok: true,
+        mutatedStore: 'windows' as const,
+        data: {
+          ...(payload.data ?? {}),
+          verified: payload.verified !== false,
+          auditId: payload.auditId,
+          requestId: payload.requestId,
+        },
+        summary: payload.summary || `Executed ${toolName} on Windows Companion`,
+      };
+    } catch (err) {
+      const customErr = err as Error & { errorCode?: string; statusCode?: number };
+      const message = customErr.message || `Companion execution failed for ${toolName}`;
+      const isNetworkFailure =
+        message.includes('fetch failed') ||
+        message.includes('ECONNREFUSED') ||
+        customErr.name === 'AbortError';
+
+      if (isNetworkFailure && !opts?.signal?.aborted) {
+        this.markDisconnected(message);
+      }
+
+      return {
+        ok: false,
+        errorCode:
+          opts?.signal?.aborted
+            ? 'CANCELLED'
+            : customErr.errorCode || (isNetworkFailure ? 'CAPABILITY_UNAVAILABLE' : 'COMPANION_ERROR'),
+        data: { error: message },
+        summary: message,
+      };
+    } finally {
+      opts?.signal?.removeEventListener('abort', onAbort);
+    }
+  }
+
+  async cancelRequest(requestId: string): Promise<boolean> {
+    if (!this.isConnected()) return false;
+    try {
+      const res = await this.requestJson<{ ok: boolean; cancelled: boolean }>(
+        `/v1/cancel/${encodeURIComponent(requestId)}`,
+        { method: 'POST', timeoutMs: 2500 },
+      );
+      return Boolean(res.cancelled);
+    } catch {
+      return false;
+    }
+  }
+
+  async updatePermission(
+    toolName: string,
+    patch: { enabled?: boolean; requireConfirmation?: boolean },
+  ): Promise<{ ok: boolean; permission?: Record<string, unknown>; error?: string }> {
+    if (!this.isConnected()) {
+      return { ok: false, error: 'Windows Companion is not connected.' };
+    }
+    const res = await this.requestJson<{
+      ok: boolean;
+      permission: Record<string, unknown>;
+    }>(`/v1/permissions/${encodeURIComponent(toolName)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
+    await this.refreshCapabilitiesOnly();
+    return res;
+  }
+
+  async triggerEmergencyStop(reason?: string): Promise<CompanionStatusSnapshot> {
+    if (this.isConnected()) {
+      const res = await this.requestJson<{
+        ok: boolean;
+        emergencyStop: CompanionStatusSnapshot['emergencyStop'];
+      }>('/v1/emergency-stop', {
+        method: 'POST',
+        body: JSON.stringify({
+          reason: reason || 'Triggered from PROJECT X control interface',
+        }),
+      });
+      this.emergencyStop = res.emergencyStop;
+    }
+    return this.getStatus();
+  }
+
+  async resetEmergencyStop(): Promise<CompanionStatusSnapshot> {
+    if (this.isConnected()) {
+      const res = await this.requestJson<{
+        ok: boolean;
+        emergencyStop: CompanionStatusSnapshot['emergencyStop'];
+      }>('/v1/emergency-stop/reset', {
+        method: 'POST',
+      });
+      this.emergencyStop = res.emergencyStop;
+      await this.refreshCapabilitiesOnly();
+    }
+    return this.getStatus();
+  }
+
+  async getAuditLogs(limit = 60): Promise<CompanionAuditEntry[]> {
+    if (!this.isConnected()) return [];
+    try {
+      const res = await this.requestJson<{
+        ok: boolean;
+        entries: CompanionAuditEntry[];
+      }>(`/v1/audit?limit=${Math.max(1, Math.min(200, limit))}`, {
+        method: 'GET',
+        timeoutMs: 3000,
+      });
+      return res.entries ?? [];
+    } catch {
+      return [];
+    }
+  }
+
+  async getPendingApprovals(): Promise<Array<Record<string, unknown>>> {
+    if (!this.isConnected()) return [];
+    try {
+      const res = await this.requestJson<{
+        ok: boolean;
+        approvals: Array<Record<string, unknown>>;
+      }>('/v1/approvals', { method: 'GET', timeoutMs: 3000 });
+      return res.approvals ?? [];
+    } catch {
+      return [];
+    }
+  }
+
+  async resolvePendingApproval(
+    approvalId: string,
+    approved: boolean,
+  ): Promise<Record<string, unknown>> {
+    if (!this.isConnected()) {
+      throw new Error('Windows Companion is not connected.');
+    }
+    return this.requestJson<Record<string, unknown>>(
+      `/v1/approvals/${encodeURIComponent(approvalId)}/resolve`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ approved }),
+      },
+    );
+  }
+
+  startMonitor(intervalMs?: number): void {
+    if (this.pollTimer) return;
+    void this.reconnect();
+    const effectiveInterval =
+      intervalMs ?? (this.isConfigured() ? 15_000 : 60_000);
+    this.pollTimer = setInterval(() => {
+      if (!this.isConfigured()) return;
+      if (!this.isConnected()) {
+        void this.reconnect();
+      } else {
+        // Lightweight heartbeat health probe
+        void this.requestJson<{ ok: boolean }>('/v1/health', {
+          method: 'GET',
+          skipAuth: true,
+          timeoutMs: 2500,
+        }).catch((err) => {
+          this.markDisconnected(
+            err instanceof Error ? err.message : 'Companion heartbeat lost',
+          );
+        });
+      }
+    }, effectiveInterval);
+    this.pollTimer.unref?.();
+  }
+
+  stopMonitor(): void {
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+    this.markDisconnected('Monitor stopped');
+  }
+}
+
+export const defaultCompanionClient = new WindowsCompanionClient();

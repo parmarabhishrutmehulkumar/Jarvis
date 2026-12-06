@@ -1,0 +1,357 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import platform
+import sys
+import uuid
+from contextlib import asynccontextmanager
+from typing import Any, Dict, Optional, Set
+
+import uvicorn
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
+
+from .audit_db import AuditDatabase
+from .capabilities.registry import CapabilityRegistry
+from .config import CompanionConfig, PROTOCOL_VERSION, load_config
+from .security import SecurityError, SecurityKernel
+
+
+class AuthSessionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    sharedSecret: str = Field(min_length=1, max_length=512)
+    clientName: str = Field(default="project-x-server", min_length=1, max_length=64)
+
+
+class ExecuteToolRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    toolName: str = Field(min_length=1, max_length=80)
+    args: Dict[str, Any] = Field(default_factory=dict)
+    requestId: Optional[str] = Field(default=None, max_length=64)
+    approvalGranted: bool = Field(default=False)
+    timeoutSeconds: Optional[float] = Field(default=None, ge=1.0, le=60.0)
+
+
+class UpdatePermissionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: Optional[bool] = None
+    requireConfirmation: Optional[bool] = None
+
+
+class ResolveApprovalRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    approved: bool
+
+
+class EmergencyStopRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reason: str = Field(default="User triggered emergency stop", max_length=200)
+
+
+class WebSocketHub:
+    def __init__(self) -> None:
+        self._clients: Set[WebSocket] = set()
+        self._lock = asyncio.Lock()
+
+    async def connect(self, ws: WebSocket) -> None:
+        await ws.accept()
+        async with self._lock:
+            self._clients.add(ws)
+
+    async def disconnect(self, ws: WebSocket) -> None:
+        async with self._lock:
+            self._clients.discard(ws)
+
+    async def broadcast(self, message: Dict[str, Any]) -> None:
+        raw = json.dumps(message, default=str)
+        async with self._lock:
+            targets = list(self._clients)
+        stale: list[WebSocket] = []
+        for ws in targets:
+            try:
+                await ws.send_text(raw)
+            except Exception:
+                stale.append(ws)
+        if stale:
+            async with self._lock:
+                for ws in stale:
+                    self._clients.discard(ws)
+
+
+def create_app(config: Optional[CompanionConfig] = None) -> FastAPI:
+    cfg = config or load_config(require_secret=True)
+    audit_db = AuditDatabase(cfg.db_path)
+    security = SecurityKernel(cfg)
+    ws_hub = WebSocketHub()
+    registry = CapabilityRegistry(cfg, security, audit_db, publish_event=ws_hub.broadcast)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        yield
+        audit_db.close()
+
+    app = FastAPI(
+        title="PROJECT X Secure Windows Companion",
+        version=PROTOCOL_VERSION,
+        lifespan=lifespan,
+    )
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cfg.allowed_origins,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type"],
+    )
+
+    app.state.config = cfg
+    app.state.audit_db = audit_db
+    app.state.security = security
+    app.state.registry = registry
+    app.state.ws_hub = ws_hub
+
+    @app.exception_handler(SecurityError)
+    async def security_error_handler(_request: Request, exc: SecurityError) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"ok": False, "errorCode": exc.code, "error": exc.message},
+        )
+
+    def _enforce_rate_limit(request: Request) -> None:
+        client_ip = request.client.host if request.client else "loopback"
+        if not security.rate_limiter.check(f"api:{client_ip}"):
+            raise HTTPException(status_code=429, detail="Rate limit exceeded")
+
+    async def require_auth(
+        request: Request,
+        authorization: Optional[str] = Header(default=None),
+        origin: Optional[str] = Header(default=None),
+    ) -> Dict[str, Any]:
+        _enforce_rate_limit(request)
+        security.validate_origin(origin)
+        if not authorization or not authorization.startswith("Bearer "):
+            raise SecurityError("UNAUTHORIZED", "Bearer session token is required.", 401)
+        token = authorization[7:].strip()
+        return security.verify_session_token(token)
+
+    @app.get("/v1/health")
+    async def health(request: Request, origin: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+        security.validate_origin(origin)
+        return {
+            "ok": True,
+            "service": "project-x-windows-companion",
+            "protocolVersion": cfg.protocol_version,
+            "platform": sys.platform,
+            "windowsHost": sys.platform == "win32",
+            "machine": platform.node(),
+            "emergencyStop": security.get_emergency_stop_state(),
+            "authorizedFolderKeys": list(cfg.authorized_folders.keys()),
+        }
+
+    @app.post("/v1/auth/session")
+    async def create_session(
+        body: AuthSessionRequest,
+        request: Request,
+        origin: Optional[str] = Header(default=None),
+    ) -> Dict[str, Any]:
+        security.validate_origin(origin)
+        client_ip = request.client.host if request.client else "loopback"
+        if not security.auth_rate_limiter.check(f"auth:{client_ip}"):
+            raise HTTPException(status_code=429, detail="Too many authentication attempts")
+
+        if not security.verify_shared_secret(body.sharedSecret):
+            raise SecurityError("INVALID_CREDENTIALS", "Invalid companion shared secret.", 401)
+
+        token, expires_at = security.mint_session_token(body.clientName)
+        return {
+            "ok": True,
+            "sessionToken": token,
+            "expiresAt": expires_at,
+            "protocolVersion": cfg.protocol_version,
+            "platform": sys.platform,
+            "windowsHost": sys.platform == "win32",
+            "authorizedFolders": cfg.authorized_folders,
+        }
+
+    @app.get("/v1/capabilities")
+    async def list_capabilities(_auth: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
+        return {
+            "ok": True,
+            "protocolVersion": cfg.protocol_version,
+            "platform": sys.platform,
+            "windowsHost": sys.platform == "win32",
+            "authorizedFolders": cfg.authorized_folders,
+            "emergencyStop": security.get_emergency_stop_state(),
+            "capabilities": registry.list_capabilities(),
+        }
+
+    @app.patch("/v1/permissions/{tool_name}")
+    async def update_permission(
+        tool_name: str,
+        body: UpdatePermissionRequest,
+        _auth: Dict[str, Any] = Depends(require_auth),
+    ) -> Dict[str, Any]:
+        updated = await registry.update_permission(
+            tool_name,
+            enabled=body.enabled,
+            require_confirmation=body.requireConfirmation,
+        )
+        return {"ok": True, "permission": updated}
+
+    @app.post("/v1/execute")
+    async def execute_tool(
+        body: ExecuteToolRequest,
+        _auth: Dict[str, Any] = Depends(require_auth),
+    ) -> JSONResponse:
+        outcome = await registry.execute(
+            tool_name=body.toolName,
+            raw_args=body.args,
+            request_id=body.requestId,
+            approval_granted=body.approvalGranted,
+            timeout_seconds=body.timeoutSeconds,
+        )
+        status_code = 200
+        if not outcome.get("ok"):
+            code = outcome.get("errorCode")
+            if code in ("INVALID_ARGUMENTS", "INVALID_PATH", "INVALID_URL"):
+                status_code = 400
+            elif code in ("TOOL_DISABLED", "EMERGENCY_STOP_ACTIVE", "PATH_OUTSIDE_SANDBOX", "DOMAIN_NOT_APPROVED"):
+                status_code = 403
+            elif code == "APPROVAL_REQUIRED":
+                status_code = 202
+        return JSONResponse(status_code=status_code, content=outcome)
+
+    @app.get("/v1/approvals")
+    async def list_approvals(_auth: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
+        return {"ok": True, "approvals": audit_db.list_pending_approvals()}
+
+    @app.post("/v1/approvals/{approval_id}/resolve")
+    async def resolve_approval(
+        approval_id: str,
+        body: ResolveApprovalRequest,
+        _auth: Dict[str, Any] = Depends(require_auth),
+    ) -> Dict[str, Any]:
+        existing = audit_db.get_pending_approval(approval_id)
+        if not existing:
+            raise HTTPException(status_code=404, detail="Pending approval not found")
+        if existing["status"] != "pending":
+            raise HTTPException(status_code=409, detail=f"Approval is already {existing['status']}")
+
+        resolved = audit_db.resolve_pending_approval(approval_id, body.approved)
+        await ws_hub.broadcast({"type": "approval_resolved", "approval": resolved})
+
+        if not body.approved:
+            audit_db.record_audit(
+                entry_id=f"aud_{uuid.uuid4().hex[:12]}",
+                request_id=existing["requestId"],
+                tool_name=existing["toolName"],
+                status="rejected",
+                summary=f"User rejected '{existing['toolName']}' (approvalId={approval_id}).",
+                args=existing["args"],
+                error_code="APPROVAL_REJECTED",
+                error_message="Rejected by user",
+                verified=False,
+                duration_ms=0,
+            )
+            return {"ok": True, "approval": resolved, "execution": None}
+
+        outcome = await registry.execute(
+            tool_name=existing["toolName"],
+            raw_args=existing["args"],
+            request_id=existing["requestId"],
+            approval_granted=True,
+        )
+        return {"ok": True, "approval": resolved, "execution": outcome}
+
+    @app.post("/v1/cancel/{request_id}")
+    async def cancel_request(request_id: str, _auth: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
+        cancelled = security.cancel_request(request_id)
+        return {"ok": True, "requestId": request_id, "cancelled": cancelled}
+
+    @app.post("/v1/emergency-stop")
+    async def emergency_stop(
+        body: Optional[EmergencyStopRequest] = None,
+        _auth: Dict[str, Any] = Depends(require_auth),
+    ) -> Dict[str, Any]:
+        reason = body.reason if body else "User triggered emergency stop"
+        cancelled_count = security.trigger_emergency_stop(reason)
+        state = security.get_emergency_stop_state()
+        audit_db.record_audit(
+            entry_id=f"aud_{uuid.uuid4().hex[:12]}",
+            request_id=f"estop_{uuid.uuid4().hex[:8]}",
+            tool_name="emergency_stop",
+            status="emergency_stop",
+            summary=f"Emergency stop activated ({cancelled_count} active task(s) cancelled): {reason}",
+            args={"reason": reason},
+            verified=True,
+            duration_ms=0,
+        )
+        await ws_hub.broadcast({"type": "emergency_stop", **state, "cancelledCount": cancelled_count})
+        return {"ok": True, "cancelledCount": cancelled_count, "emergencyStop": state}
+
+    @app.post("/v1/emergency-stop/reset")
+    async def reset_emergency_stop(_auth: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
+        security.reset_emergency_stop()
+        state = security.get_emergency_stop_state()
+        await ws_hub.broadcast({"type": "emergency_stop_reset", **state})
+        return {"ok": True, "emergencyStop": state}
+
+    @app.get("/v1/audit")
+    async def get_audit(limit: int = 80, _auth: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
+        return {
+            "ok": True,
+            "entries": audit_db.list_audit(limit=limit),
+        }
+
+    @app.websocket("/v1/ws")
+    async def companion_ws(websocket: WebSocket) -> None:
+        origin = websocket.headers.get("origin")
+        try:
+            security.validate_origin(origin)
+            token = websocket.query_params.get("token", "").strip()
+            if not token:
+                auth_header = websocket.headers.get("authorization", "")
+                if auth_header.startswith("Bearer "):
+                    token = auth_header[7:].strip()
+            security.verify_session_token(token)
+        except SecurityError as exc:
+            await websocket.close(code=4401, reason=exc.message[:120])
+            return
+
+        await ws_hub.connect(websocket)
+        try:
+            await websocket.send_text(
+                json.dumps(
+                    {
+                        "type": "connected",
+                        "protocolVersion": cfg.protocol_version,
+                        "platform": sys.platform,
+                        "windowsHost": sys.platform == "win32",
+                        "emergencyStop": security.get_emergency_stop_state(),
+                    }
+                )
+            )
+            while True:
+                msg = await websocket.receive_text()
+                if msg.strip() == "ping":
+                    await websocket.send_text(json.dumps({"type": "pong"}))
+        except WebSocketDisconnect:
+            pass
+        finally:
+            await ws_hub.disconnect(websocket)
+
+    return app
+
+
+def run_server() -> None:
+    cfg = load_config(require_secret=True)
+    app = create_app(cfg)
+    uvicorn.run(app, host=cfg.host, port=cfg.port, log_level=os.environ.get("COMPANION_LOG_LEVEL", "info"))
+
+
+if __name__ == "__main__":
+    run_server()

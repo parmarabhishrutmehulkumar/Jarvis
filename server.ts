@@ -1,0 +1,1461 @@
+import 'dotenv/config';
+import express from 'express';
+import http from 'node:http';
+import path from 'node:path';
+import { WebSocketServer } from 'ws';
+import {
+  createNote,
+  createTask,
+  createUploadedFile,
+  deleteMemory,
+  deleteNote,
+  deleteTask,
+  deleteUploadedFile,
+  getAgentRun,
+  getGeneratedDocument,
+  getSettings,
+  listAgentRuns,
+  listGeneratedDocuments,
+  listMemories,
+  listNotes,
+  listTasks,
+  listUploadedFiles,
+  updateMemory,
+  updateNote,
+  updateSettings,
+  updateTaskStatus,
+} from './server/storage.ts';
+import {
+  approveAgentRun,
+  cancelAgentRun,
+  rejectAgentRun,
+  rollbackAgentRun,
+} from './server/agent/orchestrator.ts';
+import {
+  defaultCapabilityRegistry,
+  getWindowsCompanionSpecification,
+} from './server/agent/registry.ts';
+import {
+  AGENT_LIMITS,
+  detectPromptInjectionSignals,
+} from './server/agent/permissions.ts';
+import {
+  getMemoryMetrics,
+  isMemoryActive,
+  retrieveRelevantMemories,
+  runMemoryMaintenance,
+  upsertMemoryIntelligently,
+} from './server/memory/engine.ts';
+import { durableMemoryStorage } from './server/memory/storageAdapter.ts';
+import type {
+  MemoryCategory,
+  MemoryType,
+  ProjectXMemoryExportBundle,
+} from './server/memory/types.ts';
+import {
+  generateLowLatencyResponse,
+  handleLiveTranscribeSocket,
+  handleLiveVoiceSocket,
+  isGeminiConfigured,
+  transcribeAudioFile,
+} from './server/gemini.ts';
+import {
+  executeGatewayStream,
+  getGatewayMetricsSummary,
+  isProviderConfigured,
+  PROVIDER_CATALOG,
+  runProviderDiagnostics,
+  type ProviderId,
+} from './server/gateway.ts';
+import {
+  clearSessionObservations,
+  recordSessionObservation,
+} from './server/context/adapters.ts';
+import {
+  getSessionSnapshot,
+  normalizeSessionId,
+  recordInterruptedTurn,
+  resetSession,
+} from './server/context/sessionStore.ts';
+import { defaultCompanionClient } from './server/companion/client.ts';
+
+const PORT = 3000;
+const ALLOWED_AUDIO_MIME_TYPES = new Set([
+  'audio/wav',
+  'audio/wave',
+  'audio/x-wav',
+  'audio/mp3',
+  'audio/mpeg',
+  'audio/webm',
+  'audio/ogg',
+  'audio/mp4',
+  'audio/m4a',
+  'audio/aac',
+  'audio/flac',
+]);
+
+function writeSseEvent(
+  res: express.Response,
+  event: string,
+  data: Record<string, unknown>,
+): void {
+  if (res.writableEnded || res.destroyed) return;
+  res.write(`event: ${event}\n`);
+  res.write(`data: ${JSON.stringify(data)}\n\n`);
+}
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: '16mb' }));
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, service: 'project-x' });
+  });
+
+  app.get('/api/system/capabilities', (_req, res) => {
+    const geminiConfigured = isGeminiConfigured();
+    const groqConfigured = isProviderConfigured('groq');
+    const companion = defaultCompanionClient.getStatus();
+
+    res.json({
+      geminiConfigured,
+      groqConfigured,
+      models: {
+        lowLatencyChat: 'gemini-3.1-flash-lite',
+        liveVoice: 'gemini-4-live',
+        liveTranscribe: 'gemini-3.5-transcribe-live',
+        fileTranscribe: 'gemini-3.5-transcribe',
+      },
+      providerCatalog: PROVIDER_CATALOG,
+      skills: [
+        {
+          id: 'cloud-llm-gemini',
+          name: 'Google Gemini Gateway',
+          category: 'provider',
+          description:
+            'Streaming multi-turn reasoning and structured tool calling across Gemini models.',
+          status: geminiConfigured ? 'configured' : 'unconfigured',
+          modelOrEngine: 'gemini-4-hydrogen · gemini-3.1-flash-lite',
+        },
+        {
+          id: 'cloud-llm-groq',
+          name: 'Groq Inference Gateway',
+          category: 'provider',
+          description:
+            'High-speed streaming inference, tool calling, and fallback routing via Groq API.',
+          status: groqConfigured ? 'configured' : 'unconfigured',
+          modelOrEngine: 'llama-3.3-70b-versatile · llama-3.1-8b-instant',
+        },
+        {
+          id: 'live-voice-stream',
+          name: 'Real-Time Voice Conversation',
+          category: 'speech',
+          description:
+            'Full-duplex 16kHz input / 24kHz output PCM audio dialogue over WebSocket.',
+          status: geminiConfigured ? 'configured' : 'unconfigured',
+          modelOrEngine: 'gemini-4-live',
+        },
+        {
+          id: 'live-speech-transcribe',
+          name: 'Live Audio Transcription',
+          category: 'speech',
+          description: 'Streaming multilingual speech-to-text capture via WebSocket.',
+          status: geminiConfigured ? 'configured' : 'unconfigured',
+          modelOrEngine: 'gemini-3.5-transcribe-live',
+        },
+        {
+          id: 'file-audio-transcribe',
+          name: 'Audio File Transcription',
+          category: 'speech',
+          description: 'Batch transcription for uploaded or pre-recorded audio clips.',
+          status: geminiConfigured ? 'configured' : 'unconfigured',
+          modelOrEngine: 'gemini-3.5-transcribe',
+        },
+        {
+          id: 'local-speech-synthesis',
+          name: 'Local Speech Synthesis',
+          category: 'speech',
+          description:
+            'Browser-native Web Speech synthesis for text responses when enabled.',
+          status: 'browser_dependent',
+          modelOrEngine: 'window.speechSynthesis',
+        },
+        {
+          id: 'structured-memory-store',
+          name: 'Persistent Memory & Task Intelligence',
+          category: 'memory',
+          description:
+            'Semantic, episodic, and procedural long-term memory with automatic extraction, deduplication, conflict resolution, and durable local persistence.',
+          status: 'configured',
+          modelOrEngine: 'Semantic + Recency + Importance Engine · Local JSON Store',
+        },
+        {
+          id: 'agentic-orchestration-engine',
+          name: 'Agentic Orchestration & Dynamic Capability Registry',
+          category: 'automation',
+          description:
+            'Objective-driven planning, deterministic permission gating, bounded retries/replanning, verification hooks, and live tool execution.',
+          status: 'configured',
+          modelOrEngine: `${defaultCapabilityRegistry.listCallableCapabilities().length} Active Capabilities · Deterministic Policy Kernel`,
+        },
+        {
+          id: 'computer-automation',
+          name: 'Windows Companion & Local OS Bridge',
+          category: 'automation',
+          description: companion.connected
+            ? `Connected to ${companion.machineName ?? 'Windows host'} (${companion.capabilityCount} real Windows tools active under folder confinement & SQLite audit).`
+            : 'Local Windows app launching, desktop folder actions, window UI, and system telemetry. Start windows-companion on your Windows PC to connect.',
+          status: companion.connected ? 'configured' : 'planned',
+          modelOrEngine: companion.connected
+            ? `Protocol ${companion.protocolVersion ?? '1.0.0'} · ${companion.capabilityCount} Live Windows Tools`
+            : 'Windows Companion Disconnected (Local Setup Required)',
+        },
+      ],
+      storageCapabilities: {
+        backendName: durableMemoryStorage.backendName,
+        durableAcrossRestarts: durableMemoryStorage.durableAcrossRestarts,
+        windowsCompanionConnected: companion.connected,
+        requiresWindowsCompanionForOsSync:
+          durableMemoryStorage.requiresWindowsCompanionForOsSync,
+      },
+    });
+  });
+
+  // Streaming multi-provider gateway endpoint (SSE)
+  app.post('/api/assistant/stream', async (req, res) => {
+    const body = req.body as {
+      sessionId?: unknown;
+      prompt?: unknown;
+      history?: unknown;
+      provider?: unknown;
+      model?: unknown;
+      includeMemoryContext?: unknown;
+      enableFallback?: unknown;
+      enableTools?: unknown;
+      maxContextTokens?: unknown;
+    };
+
+    if (typeof body.prompt !== 'string' || !body.prompt.trim()) {
+      res.status(400).json({ error: 'Prompt must be a non-empty string.' });
+      return;
+    }
+
+    const storedSettings = await getSettings();
+    const sessionId =
+      typeof body.sessionId === 'string'
+        ? normalizeSessionId(body.sessionId)
+        : 'default-session';
+    const maxContextTokens =
+      typeof body.maxContextTokens === 'number' &&
+      Number.isFinite(body.maxContextTokens)
+        ? body.maxContextTokens
+        : undefined;
+    const prompt = body.prompt.trim().slice(0, 12000);
+    const history = Array.isArray(body.history)
+      ? body.history
+          .filter(
+            (item): item is { role: 'user' | 'assistant'; content: string } =>
+              Boolean(item) &&
+              typeof item === 'object' &&
+              ((item as { role?: unknown }).role === 'user' ||
+                (item as { role?: unknown }).role === 'assistant') &&
+              typeof (item as { content?: unknown }).content === 'string',
+          )
+          .slice(-20)
+      : [];
+
+    const primaryProvider: ProviderId =
+      body.provider === 'gemini' || body.provider === 'groq'
+        ? body.provider
+        : storedSettings.aiProvider;
+
+    const requestedModel =
+      typeof body.model === 'string' && body.model.trim()
+        ? body.model.trim().slice(0, 120)
+        : undefined;
+
+    const geminiModel =
+      primaryProvider === 'gemini' && requestedModel
+        ? requestedModel
+        : storedSettings.geminiModel;
+    const groqModel =
+      primaryProvider === 'groq' && requestedModel
+        ? requestedModel
+        : storedSettings.groqModel;
+
+    const includeMemory =
+      typeof body.includeMemoryContext === 'boolean'
+        ? body.includeMemoryContext
+        : storedSettings.includeMemoryContext;
+    const enableFallback =
+      typeof body.enableFallback === 'boolean'
+        ? body.enableFallback
+        : storedSettings.enableFallback;
+    const enableTools =
+      typeof body.enableTools === 'boolean'
+        ? body.enableTools
+        : storedSettings.enableTools;
+
+    const [memories, tasks] = await Promise.all([
+      includeMemory ? listMemories() : Promise.resolve([]),
+      listTasks(),
+    ]);
+
+    res.status(200);
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const abortController = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        abortController.abort();
+      }
+    });
+
+    try {
+      const result = await executeGatewayStream({
+        sessionId,
+        prompt,
+        history,
+        memories,
+        tasks,
+        includeMemoryContext: includeMemory,
+        autoExtractMemory: storedSettings.autoExtractMemory,
+        semanticSearchEnabled: storedSettings.semanticSearchEnabled,
+        memoryRetentionDays: storedSettings.memoryRetentionDays,
+        maxContextTokens,
+        primaryProvider,
+        geminiModel,
+        groqModel,
+        enableFallback,
+        enableTools,
+        timeoutMs: storedSettings.requestTimeoutMs,
+        maxRetries: storedSettings.maxRetries,
+        clientSignal: abortController.signal,
+        callbacks: {
+          onContextPrepared: (ctx) =>
+            writeSseEvent(res, 'context', ctx as unknown as Record<string, unknown>),
+          onLifecycle: (ev) => writeSseEvent(res, 'lifecycle', ev),
+          onToolCall: (ev) => writeSseEvent(res, 'tool_call', ev),
+          onToolResult: (ev) => writeSseEvent(res, 'tool_result', ev),
+          onAgentRun: (run) =>
+            writeSseEvent(res, 'agent_run', { run }),
+          onApprovalRequired: (run) =>
+            writeSseEvent(res, 'approval_required', { run }),
+          onDelta: (text) => writeSseEvent(res, 'delta', { text }),
+        },
+      });
+
+      writeSseEvent(res, 'done', {
+        provider: result.provider,
+        model: result.model,
+        fallbackUsed: result.fallbackUsed,
+        fallbackFrom: result.fallbackFrom,
+        retries: result.retries,
+        latencyMs: result.latencyMs,
+        ttftMs: result.ttftMs,
+        usage: result.usage,
+        toolsUsed: result.toolsUsed,
+        finishReason: result.finishReason,
+        context: result.context,
+        agentRun: result.agentRun,
+      });
+      res.end();
+    } catch (err) {
+      const statusCode =
+        typeof (err as { statusCode?: unknown }).statusCode === 'number'
+          ? (err as { statusCode: number }).statusCode
+          : 500;
+      const code =
+        typeof (err as { code?: unknown }).code === 'string'
+          ? (err as { code: string }).code
+          : 'GATEWAY_ERROR';
+      const retryable = Boolean((err as { retryable?: unknown }).retryable);
+
+      if (!res.writableEnded && !res.destroyed) {
+        writeSseEvent(res, 'error', {
+          message:
+            err instanceof Error ? err.message : 'AI gateway request failed.',
+          code,
+          statusCode,
+          retryable,
+        });
+        res.end();
+      }
+    }
+  });
+
+  // Unary low-latency text endpoint (retained for compatibility)
+  app.post('/api/assistant/respond', async (req, res) => {
+    try {
+      const body = req.body as {
+        sessionId?: unknown;
+        prompt?: unknown;
+        history?: unknown;
+        includeMemoryContext?: unknown;
+      };
+      if (typeof body.prompt !== 'string' || !body.prompt.trim()) {
+        res.status(400).json({ error: 'Prompt must be a non-empty string.' });
+        return;
+      }
+      const sessionId =
+        typeof body.sessionId === 'string'
+          ? normalizeSessionId(body.sessionId)
+          : 'default-session';
+      const prompt = body.prompt.trim().slice(0, 8000);
+      const history = Array.isArray(body.history)
+        ? body.history
+            .filter(
+              (item): item is { role: 'user' | 'assistant'; content: string } =>
+                Boolean(item) &&
+                typeof item === 'object' &&
+                ((item as { role?: unknown }).role === 'user' ||
+                  (item as { role?: unknown }).role === 'assistant') &&
+                typeof (item as { content?: unknown }).content === 'string',
+            )
+            .slice(-12)
+        : [];
+
+      const includeMemory = body.includeMemoryContext !== false;
+      const [memories, tasks] = await Promise.all([
+        includeMemory ? listMemories() : Promise.resolve([]),
+        listTasks(),
+      ]);
+
+      const result = await generateLowLatencyResponse({
+        sessionId,
+        prompt,
+        history,
+        memories,
+        tasks,
+      });
+      res.json(result);
+    } catch (err) {
+      const status =
+        typeof (err as { statusCode?: unknown }).statusCode === 'number'
+          ? (err as { statusCode: number }).statusCode
+          : 500;
+      const code =
+        typeof (err as { code?: unknown }).code === 'string'
+          ? (err as { code: string }).code
+          : 'GENERATION_FAILED';
+      res.status(status).json({
+        error: err instanceof Error ? err.message : 'Failed to generate response.',
+        code,
+      });
+    }
+  });
+
+  // Gateway diagnostics and metrics
+  app.post('/api/gateway/diagnostics', async (_req, res) => {
+    const settings = await getSettings();
+    const diagnostics = await runProviderDiagnostics({
+      geminiModel: settings.geminiModel,
+      groqModel: settings.groqModel,
+    });
+    res.json({ diagnostics });
+  });
+
+  app.get('/api/gateway/metrics', (_req, res) => {
+    res.json({ metrics: getGatewayMetricsSummary() });
+  });
+
+  // Audio file transcription endpoint
+  app.post('/api/audio/transcribe', async (req, res) => {
+    try {
+      const body = req.body as { base64Data?: unknown; mimeType?: unknown };
+      if (typeof body.base64Data !== 'string' || !body.base64Data.trim()) {
+        res.status(400).json({ error: 'Audio data is required.' });
+        return;
+      }
+      if (typeof body.mimeType !== 'string') {
+        res.status(400).json({ error: 'Audio MIME type is required.' });
+        return;
+      }
+      const normalizedMime = body.mimeType.split(';')[0].trim().toLowerCase();
+      if (!ALLOWED_AUDIO_MIME_TYPES.has(normalizedMime)) {
+        res.status(400).json({
+          error: `Unsupported audio format: ${normalizedMime}`,
+        });
+        return;
+      }
+
+      const result = await transcribeAudioFile({
+        base64Data: body.base64Data.trim(),
+        mimeType: normalizedMime,
+      });
+      res.json(result);
+    } catch (err) {
+      const status =
+        typeof (err as { statusCode?: unknown }).statusCode === 'number'
+          ? (err as { statusCode: number }).statusCode
+          : 500;
+      res.status(status).json({
+        error: err instanceof Error ? err.message : 'Failed to transcribe audio.',
+      });
+    }
+  });
+
+  // Context Engineering session & observation routes
+  app.get('/api/context/session', async (req, res) => {
+    const rawId =
+      typeof req.query.sessionId === 'string' ? req.query.sessionId : undefined;
+    const session = await getSessionSnapshot(rawId);
+    res.json({ session });
+  });
+
+  app.post('/api/context/reset', async (req, res) => {
+    const body = (req.body ?? {}) as { sessionId?: unknown };
+    const sessionId =
+      typeof body.sessionId === 'string'
+        ? normalizeSessionId(body.sessionId)
+        : 'default-session';
+    clearSessionObservations(sessionId);
+    const session = await resetSession(sessionId);
+    res.json({ session });
+  });
+
+  app.post('/api/context/interruption', async (req, res) => {
+    const body = (req.body ?? {}) as {
+      sessionId?: unknown;
+      userPrompt?: unknown;
+      partialResponse?: unknown;
+      source?: unknown;
+    };
+    const sessionId =
+      typeof body.sessionId === 'string'
+        ? normalizeSessionId(body.sessionId)
+        : 'default-session';
+    const userPrompt =
+      typeof body.userPrompt === 'string' ? body.userPrompt.slice(0, 2000) : '';
+    const partialResponse =
+      typeof body.partialResponse === 'string'
+        ? body.partialResponse.slice(0, 4000)
+        : '';
+    const source = body.source === 'live-voice' ? 'live-voice' : 'text';
+    const session = await recordInterruptedTurn({
+      sessionId,
+      userPrompt,
+      partialResponse,
+      source,
+    });
+    res.json({ session });
+  });
+
+  app.post('/api/context/observe', async (req, res) => {
+    const body = (req.body ?? {}) as {
+      sessionId?: unknown;
+      source?: unknown;
+      label?: unknown;
+      summary?: unknown;
+      sensitivity?: unknown;
+    };
+    if (
+      typeof body.label !== 'string' ||
+      !body.label.trim() ||
+      typeof body.summary !== 'string' ||
+      !body.summary.trim()
+    ) {
+      res.status(400).json({ error: 'Observation label and summary are required.' });
+      return;
+    }
+    const sessionId =
+      typeof body.sessionId === 'string'
+        ? normalizeSessionId(body.sessionId)
+        : 'default-session';
+    const source =
+      body.source === 'audio' ||
+      body.source === 'workspace' ||
+      body.source === 'client'
+        ? body.source
+        : 'runtime';
+    const sensitivity = body.sensitivity === 'private' ? 'private' : 'standard';
+    const observation = recordSessionObservation(sessionId, {
+      source,
+      label: body.label,
+      summary: body.summary,
+      sensitivity,
+    });
+    res.status(201).json({ observation });
+  });
+
+  // Memory CRUD, search, maintenance, export/import, and metrics routes
+  app.get('/api/memory', async (req, res) => {
+    const includeSuperseded = req.query.includeSuperseded === 'true';
+    const includeExpired = req.query.includeExpired === 'true';
+    const categoryFilter =
+      typeof req.query.category === 'string' ? req.query.category : undefined;
+    const typeFilter =
+      typeof req.query.memoryType === 'string' ? req.query.memoryType : undefined;
+    const confidenceFilter =
+      typeof req.query.confidence === 'string' ? req.query.confidence : undefined;
+    const query = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+
+    if (query) {
+      const settings = await getSettings();
+      const retrieved = await retrieveRelevantMemories({
+        query,
+        limit: 50,
+        includePrivate: true,
+        semanticSearchEnabled: settings.semanticSearchEnabled,
+      });
+      const items = retrieved.results
+        .map((r) => r.memory)
+        .filter((m) => {
+          if (categoryFilter && m.category !== categoryFilter) return false;
+          if (typeFilter && m.memoryType !== typeFilter) return false;
+          if (confidenceFilter && m.confidence !== confidenceFilter) return false;
+          return true;
+        });
+      res.json({
+        items,
+        retrievalLatencyMs: retrieved.retrievalLatencyMs,
+        usedSemanticEmbeddings: retrieved.usedSemanticEmbeddings,
+        tokenEstimate: retrieved.tokenEstimate,
+        metrics: getMemoryMetrics(),
+      });
+      return;
+    }
+
+    const all = await listMemories();
+    const nowMs = Date.now();
+    const items = all.filter((m) => {
+      if (!includeSuperseded && m.supersededBy) return false;
+      if (!includeExpired && m.expiresAt && Date.parse(m.expiresAt) <= nowMs) return false;
+      if (!includeSuperseded && !includeExpired && !isMemoryActive(m, nowMs)) return false;
+      if (categoryFilter && m.category !== categoryFilter) return false;
+      if (typeFilter && m.memoryType !== typeFilter) return false;
+      if (confidenceFilter && m.confidence !== confidenceFilter) return false;
+      return true;
+    });
+    res.json({ items, metrics: getMemoryMetrics() });
+  });
+
+  app.post('/api/memory/search', async (req, res) => {
+    const body = (req.body ?? {}) as {
+      query?: unknown;
+      limit?: unknown;
+      memoryType?: unknown;
+      category?: unknown;
+    };
+    const query = typeof body.query === 'string' ? body.query.trim() : '';
+    const limit =
+      typeof body.limit === 'number' && Number.isFinite(body.limit)
+        ? Math.max(1, Math.min(30, Math.round(body.limit)))
+        : 12;
+    const settings = await getSettings();
+    const retrieved = await retrieveRelevantMemories({
+      query,
+      limit,
+      includePrivate: true,
+      semanticSearchEnabled: settings.semanticSearchEnabled,
+    });
+    const filtered = retrieved.results.filter((entry) => {
+      if (typeof body.category === 'string' && entry.memory.category !== body.category) {
+        return false;
+      }
+      if (typeof body.memoryType === 'string' && entry.memory.memoryType !== body.memoryType) {
+        return false;
+      }
+      return true;
+    });
+    res.json({
+      items: filtered,
+      retrievalLatencyMs: retrieved.retrievalLatencyMs,
+      usedSemanticEmbeddings: retrieved.usedSemanticEmbeddings,
+      tokenEstimate: retrieved.tokenEstimate,
+      metrics: getMemoryMetrics(),
+    });
+  });
+
+  app.post('/api/memory', async (req, res) => {
+    const body = req.body as {
+      title?: unknown;
+      content?: unknown;
+      category?: unknown;
+      memoryType?: unknown;
+      sensitivity?: unknown;
+      confidence?: unknown;
+      importance?: unknown;
+      projectName?: unknown;
+      tags?: unknown;
+      conflictKey?: unknown;
+      expiresAt?: unknown;
+      expiresInDays?: unknown;
+    };
+    if (
+      typeof body.title !== 'string' ||
+      !body.title.trim() ||
+      typeof body.content !== 'string' ||
+      !body.content.trim()
+    ) {
+      res.status(400).json({ error: 'Title and content are required.' });
+      return;
+    }
+
+    const validCats = new Set<MemoryCategory>([
+      'preference',
+      'fact',
+      'context',
+      'project',
+      'decision',
+      'procedure',
+    ]);
+    const validTypes = new Set<MemoryType>([
+      'semantic',
+      'episodic',
+      'procedural',
+    ]);
+
+    const category: MemoryCategory =
+      typeof body.category === 'string' && validCats.has(body.category as MemoryCategory)
+        ? (body.category as MemoryCategory)
+        : 'context';
+    const memoryType: MemoryType | undefined =
+      typeof body.memoryType === 'string' && validTypes.has(body.memoryType as MemoryType)
+        ? (body.memoryType as MemoryType)
+        : undefined;
+    const sensitivity = body.sensitivity === 'private' ? 'private' : 'standard';
+    const confidence = body.confidence === 'inferred' ? 'inferred' : 'confirmed';
+    const importance =
+      typeof body.importance === 'number' && Number.isFinite(body.importance)
+        ? Math.max(1, Math.min(5, Math.round(body.importance)))
+        : 3;
+    const projectName =
+      typeof body.projectName === 'string' && body.projectName.trim()
+        ? body.projectName.trim().slice(0, 80)
+        : undefined;
+    const conflictKey =
+      typeof body.conflictKey === 'string' && body.conflictKey.trim()
+        ? body.conflictKey.trim().slice(0, 80)
+        : undefined;
+    const tags = Array.isArray(body.tags)
+      ? body.tags.filter((t): t is string => typeof t === 'string').slice(0, 12)
+      : [];
+
+    let expiresAt: string | null = null;
+    if (typeof body.expiresAt === 'string' && body.expiresAt.trim()) {
+      expiresAt = body.expiresAt.trim();
+    } else if (
+      typeof body.expiresInDays === 'number' &&
+      Number.isFinite(body.expiresInDays) &&
+      body.expiresInDays > 0
+    ) {
+      expiresAt = new Date(
+        Date.now() + body.expiresInDays * 24 * 60 * 60 * 1000,
+      ).toISOString();
+    }
+
+    const outcome = await upsertMemoryIntelligently({
+      title: body.title.trim().slice(0, 120),
+      content: body.content.trim().slice(0, 2000),
+      category,
+      memoryType,
+      sensitivity,
+      confidence,
+      certaintyScore: confidence === 'confirmed' ? 1.0 : 0.72,
+      importance,
+      source: 'user',
+      projectName,
+      tags,
+      conflictKey,
+      expiresAt,
+    });
+    res.status(201).json({
+      item: outcome.record,
+      action: outcome.action,
+      supersededId: outcome.supersededId,
+    });
+  });
+
+  app.patch('/api/memory/:id', async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const validCats = new Set<MemoryCategory>([
+      'preference',
+      'fact',
+      'context',
+      'project',
+      'decision',
+      'procedure',
+    ]);
+    const validTypes = new Set<MemoryType>([
+      'semantic',
+      'episodic',
+      'procedural',
+    ]);
+    const patch: Parameters<typeof updateMemory>[1] = {};
+
+    if (typeof body.title === 'string' && body.title.trim()) {
+      patch.title = body.title.trim().slice(0, 120);
+    }
+    if (typeof body.content === 'string' && body.content.trim()) {
+      patch.content = body.content.trim().slice(0, 2000);
+    }
+    if (typeof body.category === 'string' && validCats.has(body.category as MemoryCategory)) {
+      patch.category = body.category as MemoryCategory;
+    }
+    if (typeof body.memoryType === 'string' && validTypes.has(body.memoryType as MemoryType)) {
+      patch.memoryType = body.memoryType as MemoryType;
+    }
+    if (body.sensitivity === 'standard' || body.sensitivity === 'private') {
+      patch.sensitivity = body.sensitivity;
+    }
+    if (body.confidence === 'confirmed' || body.confidence === 'inferred') {
+      patch.confidence = body.confidence;
+      patch.certaintyScore = body.confidence === 'confirmed' ? 1.0 : 0.72;
+    }
+    if (typeof body.importance === 'number' && Number.isFinite(body.importance)) {
+      patch.importance = Math.max(1, Math.min(5, Math.round(body.importance)));
+    }
+    if (typeof body.projectName === 'string') {
+      patch.projectName = body.projectName.trim().slice(0, 80) || undefined;
+    }
+    if (Array.isArray(body.tags)) {
+      patch.tags = body.tags.filter((t): t is string => typeof t === 'string').slice(0, 12);
+    }
+    if (body.expiresAt === null || typeof body.expiresAt === 'string') {
+      patch.expiresAt = body.expiresAt;
+    }
+
+    const updated = await updateMemory(req.params.id, patch);
+    if (!updated) {
+      res.status(404).json({ error: 'Memory entry not found.' });
+      return;
+    }
+    res.json({ item: updated });
+  });
+
+  app.get('/api/memory/export', async (req, res) => {
+    const excludePrivate = req.query.excludePrivate === 'true';
+    const bundle = await durableMemoryStorage.exportBundle({
+      includePrivate: !excludePrivate,
+    });
+    res.json(bundle);
+  });
+
+  app.post('/api/memory/import', async (req, res) => {
+    try {
+      const bundle = req.body as ProjectXMemoryExportBundle;
+      const summary = await durableMemoryStorage.importBundle(bundle);
+      res.json({ ok: true, ...summary });
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Invalid memory export bundle.',
+      });
+    }
+  });
+
+  app.post('/api/memory/maintenance', async (_req, res) => {
+    const result = await runMemoryMaintenance();
+    res.json({ ok: true, ...result, metrics: getMemoryMetrics() });
+  });
+
+  app.get('/api/memory/metrics', (_req, res) => {
+    res.json({
+      metrics: getMemoryMetrics(),
+      storageCapabilities: {
+        backendName: durableMemoryStorage.backendName,
+        durableAcrossRestarts: durableMemoryStorage.durableAcrossRestarts,
+        windowsCompanionConnected: defaultCompanionClient.isConnected(),
+        requiresWindowsCompanionForOsSync:
+          durableMemoryStorage.requiresWindowsCompanionForOsSync,
+      },
+    });
+  });
+
+  app.delete('/api/memory/:id', async (req, res) => {
+    const deleted = await deleteMemory(req.params.id);
+    if (!deleted) {
+      res.status(404).json({ error: 'Memory entry not found.' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  // Tasks CRUD routes
+  app.get('/api/tasks', async (_req, res) => {
+    const items = await listTasks();
+    res.json({ items });
+  });
+
+  app.post('/api/tasks', async (req, res) => {
+    const body = req.body as {
+      title?: unknown;
+      notes?: unknown;
+      priority?: unknown;
+    };
+    if (typeof body.title !== 'string' || !body.title.trim()) {
+      res.status(400).json({ error: 'Task title is required.' });
+      return;
+    }
+    const priority =
+      body.priority === 'low' || body.priority === 'high' || body.priority === 'normal'
+        ? body.priority
+        : 'normal';
+
+    const created = await createTask({
+      title: body.title.trim().slice(0, 160),
+      notes: typeof body.notes === 'string' ? body.notes.trim().slice(0, 1000) : '',
+      priority,
+    });
+    res.status(201).json({ item: created });
+  });
+
+  app.patch('/api/tasks/:id', async (req, res) => {
+    const body = req.body as { status?: unknown };
+    if (
+      body.status !== 'pending' &&
+      body.status !== 'in_progress' &&
+      body.status !== 'completed'
+    ) {
+      res.status(400).json({ error: 'Invalid task status.' });
+      return;
+    }
+    const updated = await updateTaskStatus(req.params.id, body.status);
+    if (!updated) {
+      res.status(404).json({ error: 'Task not found.' });
+      return;
+    }
+    res.json({ item: updated });
+  });
+
+  app.delete('/api/tasks/:id', async (req, res) => {
+    const deleted = await deleteTask(req.params.id);
+    if (!deleted) {
+      res.status(404).json({ error: 'Task not found.' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  // --- Phase 5: Dynamic Capability Registry ---
+  app.get('/api/capabilities/registry', (_req, res) => {
+    res.json({
+      capabilities: defaultCapabilityRegistry.listPublicMetadata(),
+      windowsCompanion: getWindowsCompanionSpecification(),
+    });
+  });
+
+  // --- Phase 6: Secure Windows Companion Bridge Routes ---
+  app.get('/api/companion/status', (_req, res) => {
+    res.json({ status: defaultCompanionClient.getStatus() });
+  });
+
+  app.post('/api/companion/reconnect', async (_req, res) => {
+    const status = await defaultCompanionClient.reconnect();
+    res.json({ status });
+  });
+
+  app.post('/api/companion/emergency-stop', async (req, res) => {
+    const body = (req.body ?? {}) as { reason?: unknown };
+    const reason =
+      typeof body.reason === 'string' && body.reason.trim()
+        ? body.reason.trim().slice(0, 200)
+        : undefined;
+    try {
+      const status = await defaultCompanionClient.triggerEmergencyStop(reason);
+      res.json({ ok: true, status });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Failed to trigger emergency stop.',
+      });
+    }
+  });
+
+  app.post('/api/companion/emergency-stop/reset', async (_req, res) => {
+    try {
+      const status = await defaultCompanionClient.resetEmergencyStop();
+      res.json({ ok: true, status });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Failed to reset emergency stop.',
+      });
+    }
+  });
+
+  app.patch('/api/companion/permissions/:toolName', async (req, res) => {
+    const body = (req.body ?? {}) as {
+      enabled?: unknown;
+      requireConfirmation?: unknown;
+    };
+    const patch: { enabled?: boolean; requireConfirmation?: boolean } = {};
+    if (typeof body.enabled === 'boolean') patch.enabled = body.enabled;
+    if (typeof body.requireConfirmation === 'boolean') {
+      patch.requireConfirmation = body.requireConfirmation;
+    }
+    try {
+      const result = await defaultCompanionClient.updatePermission(
+        req.params.toolName,
+        patch,
+      );
+      if (!result.ok) {
+        res.status(400).json(result);
+        return;
+      }
+      res.json({
+        ok: true,
+        permission: result.permission,
+        status: defaultCompanionClient.getStatus(),
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Failed to update companion permission.',
+      });
+    }
+  });
+
+  app.get('/api/companion/audit', async (req, res) => {
+    const limitRaw = Number(req.query.limit);
+    const limit = Number.isFinite(limitRaw) ? limitRaw : 60;
+    const entries = await defaultCompanionClient.getAuditLogs(limit);
+    res.json({ entries });
+  });
+
+  app.get('/api/companion/approvals', async (_req, res) => {
+    const approvals = await defaultCompanionClient.getPendingApprovals();
+    res.json({ approvals });
+  });
+
+  app.post('/api/companion/approvals/:approvalId/resolve', async (req, res) => {
+    const body = (req.body ?? {}) as { approved?: unknown };
+    if (typeof body.approved !== 'boolean') {
+      res.status(400).json({ error: 'Boolean "approved" field is required.' });
+      return;
+    }
+    try {
+      const outcome = await defaultCompanionClient.resolvePendingApproval(
+        req.params.approvalId,
+        body.approved,
+      );
+      res.json(outcome);
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Failed to resolve companion approval.',
+      });
+    }
+  });
+
+  app.get('/api/companion/events', (req, res) => {
+    res.status(200);
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    writeSseEvent(res, 'status', {
+      status: defaultCompanionClient.getStatus(),
+    });
+
+    const unsubscribe = defaultCompanionClient.subscribe((event) => {
+      writeSseEvent(res, 'companion_event', {
+        ...event,
+        status: defaultCompanionClient.getStatus(),
+      });
+    });
+
+    const keepalive = setInterval(() => {
+      if (!res.writableEnded && !res.destroyed) {
+        res.write(': keepalive\n\n');
+      }
+    }, 25_000);
+
+    req.on('close', () => {
+      clearInterval(keepalive);
+      unsubscribe();
+    });
+  });
+
+  // --- Phase 5: Agent Execution Runs & Approvals ---
+  app.get('/api/agent/runs', async (req, res) => {
+    const sessionId =
+      typeof req.query.sessionId === 'string' && req.query.sessionId.trim()
+        ? normalizeSessionId(req.query.sessionId)
+        : undefined;
+    const runs = await listAgentRuns(sessionId);
+    res.json({ items: runs });
+  });
+
+  app.get('/api/agent/runs/:id', async (req, res) => {
+    const run = await getAgentRun(req.params.id);
+    if (!run) {
+      res.status(404).json({ error: 'Agent execution run not found.' });
+      return;
+    }
+    res.json({ item: run });
+  });
+
+  app.post('/api/agent/runs/:id/approve', async (req, res) => {
+    const run = await approveAgentRun(req.params.id);
+    if (!run) {
+      res.status(404).json({ error: 'Agent execution run not found.' });
+      return;
+    }
+    res.json({ item: run });
+  });
+
+  app.post('/api/agent/runs/:id/reject', async (req, res) => {
+    const body = (req.body ?? {}) as { reason?: unknown };
+    const reason =
+      typeof body.reason === 'string' && body.reason.trim()
+        ? body.reason.trim().slice(0, 240)
+        : undefined;
+    const run = await rejectAgentRun(req.params.id, reason);
+    if (!run) {
+      res.status(404).json({ error: 'Agent execution run not found.' });
+      return;
+    }
+    res.json({ item: run });
+  });
+
+  app.post('/api/agent/runs/:id/cancel', async (req, res) => {
+    const run = await cancelAgentRun(req.params.id);
+    if (!run) {
+      res.status(404).json({ error: 'Agent execution run not found.' });
+      return;
+    }
+    res.json({ item: run });
+  });
+
+  app.post('/api/agent/runs/:id/rollback', async (req, res) => {
+    const outcome = await rollbackAgentRun(req.params.id);
+    if (!outcome.run) {
+      res.status(404).json({ error: 'Agent execution run not found.' });
+      return;
+    }
+    res.json({
+      item: outcome.run,
+      rolledBackSteps: outcome.rolledBackSteps,
+      notes: outcome.notes,
+    });
+  });
+
+  // --- Phase 5: Notes CRUD ---
+  app.get('/api/notes', async (_req, res) => {
+    const items = await listNotes();
+    res.json({ items });
+  });
+
+  app.post('/api/notes', async (req, res) => {
+    const body = (req.body ?? {}) as {
+      title?: unknown;
+      content?: unknown;
+      tags?: unknown;
+      pinned?: unknown;
+    };
+    if (
+      typeof body.title !== 'string' ||
+      !body.title.trim() ||
+      typeof body.content !== 'string' ||
+      !body.content.trim()
+    ) {
+      res.status(400).json({ error: 'Note title and content are required.' });
+      return;
+    }
+    const created = await createNote({
+      title: body.title.trim().slice(0, 140),
+      content: body.content.trim().slice(0, 8000),
+      tags: Array.isArray(body.tags)
+        ? body.tags.filter((t): t is string => typeof t === 'string').slice(0, 10)
+        : [],
+      pinned: Boolean(body.pinned),
+    });
+    res.status(201).json({ item: created });
+  });
+
+  app.patch('/api/notes/:id', async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const patch: Parameters<typeof updateNote>[1] = {};
+    if (typeof body.title === 'string' && body.title.trim()) {
+      patch.title = body.title.trim().slice(0, 140);
+    }
+    if (typeof body.content === 'string' && body.content.trim()) {
+      patch.content = body.content.trim().slice(0, 8000);
+    }
+    if (Array.isArray(body.tags)) {
+      patch.tags = body.tags.filter((t): t is string => typeof t === 'string').slice(0, 10);
+    }
+    if (typeof body.pinned === 'boolean') {
+      patch.pinned = body.pinned;
+    }
+    const updated = await updateNote(req.params.id, patch);
+    if (!updated) {
+      res.status(404).json({ error: 'Note not found.' });
+      return;
+    }
+    res.json({ item: updated });
+  });
+
+  app.delete('/api/notes/:id', async (req, res) => {
+    const deleted = await deleteNote(req.params.id);
+    if (!deleted) {
+      res.status(404).json({ error: 'Note not found.' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  // --- Phase 5: Generated Documents & Safe Downloads ---
+  app.get('/api/documents', async (_req, res) => {
+    const docs = await listGeneratedDocuments();
+    res.json({
+      items: docs.map((d) => ({
+        id: d.id,
+        filename: d.filename,
+        title: d.title,
+        format: d.format,
+        mimeType: d.mimeType,
+        sizeBytes: d.sizeBytes,
+        createdAt: d.createdAt,
+        downloadUrl: `/api/documents/${d.id}/download`,
+      })),
+    });
+  });
+
+  app.get('/api/documents/:id/download', async (req, res) => {
+    const doc = await getGeneratedDocument(req.params.id);
+    if (!doc) {
+      res.status(404).json({ error: 'Document not found.' });
+      return;
+    }
+    const safeFilename = doc.filename.replace(/[^a-zA-Z0-9._-]/g, '-');
+    res.setHeader('Content-Type', doc.mimeType);
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${safeFilename}"`,
+    );
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.send(doc.content);
+  });
+
+  // --- Phase 5: Uploaded Workspace Files ---
+  app.get('/api/files', async (_req, res) => {
+    const files = await listUploadedFiles();
+    res.json({
+      items: files.map((f) => ({
+        id: f.id,
+        filename: f.filename,
+        mimeType: f.mimeType,
+        sizeBytes: f.sizeBytes,
+        promptInjectionSignals: f.promptInjectionSignals,
+        createdAt: f.createdAt,
+      })),
+    });
+  });
+
+  app.post('/api/files/upload', async (req, res) => {
+    const body = (req.body ?? {}) as {
+      filename?: unknown;
+      mimeType?: unknown;
+      textContent?: unknown;
+      base64Data?: unknown;
+    };
+    const rawName =
+      typeof body.filename === 'string' && body.filename.trim()
+        ? body.filename.trim()
+        : '';
+    if (!rawName) {
+      res.status(400).json({ error: 'Filename is required.' });
+      return;
+    }
+    const safeName = path.basename(rawName).replace(/[^a-zA-Z0-9._ -]/g, '_').slice(0, 120);
+    const allowedExt = /\.(txt|md|markdown|json|csv|tsv|log|yaml|yml|xml|ts|tsx|js|jsx|py)$/i;
+    if (!allowedExt.test(safeName)) {
+      res.status(400).json({
+        error:
+          'Unsupported text/structured file extension. Allowed: txt, md, json, csv, tsv, log, yaml, xml, ts, js, py.',
+      });
+      return;
+    }
+
+    let textContent = '';
+    if (typeof body.textContent === 'string') {
+      textContent = body.textContent;
+    } else if (typeof body.base64Data === 'string') {
+      textContent = Buffer.from(body.base64Data, 'base64').toString('utf8');
+    } else {
+      res.status(400).json({ error: 'File textContent or base64Data is required.' });
+      return;
+    }
+
+    const byteSize = Buffer.byteLength(textContent, 'utf8');
+    if (byteSize === 0 || byteSize > AGENT_LIMITS.MAX_UPLOADED_FILE_BYTES) {
+      res.status(400).json({
+        error: `File size must be between 1 byte and ${AGENT_LIMITS.MAX_UPLOADED_FILE_BYTES} bytes.`,
+      });
+      return;
+    }
+
+    const mimeType =
+      typeof body.mimeType === 'string' && body.mimeType.trim()
+        ? body.mimeType.trim().slice(0, 80)
+        : 'text/plain; charset=utf-8';
+    const signals = detectPromptInjectionSignals(textContent);
+
+    const stored = await createUploadedFile({
+      filename: safeName,
+      mimeType,
+      textContent,
+      promptInjectionSignals: signals,
+    });
+
+    res.status(201).json({
+      item: {
+        id: stored.id,
+        filename: stored.filename,
+        mimeType: stored.mimeType,
+        sizeBytes: stored.sizeBytes,
+        promptInjectionSignals: stored.promptInjectionSignals,
+        createdAt: stored.createdAt,
+      },
+    });
+  });
+
+  app.delete('/api/files/:id', async (req, res) => {
+    const deleted = await deleteUploadedFile(req.params.id);
+    if (!deleted) {
+      res.status(404).json({ error: 'Uploaded file not found.' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  // Settings routes
+  app.get('/api/settings', async (_req, res) => {
+    const settings = await getSettings();
+    res.json({ settings });
+  });
+
+  app.put('/api/settings', async (req, res) => {
+    const body = req.body as Record<string, unknown>;
+    const patch: Record<string, unknown> = {};
+    if (typeof body.lightweightMode === 'boolean') {
+      patch.lightweightMode = body.lightweightMode;
+    }
+    if (
+      body.orbGeometry === 'auto' ||
+      body.orbGeometry === 'sphere' ||
+      body.orbGeometry === 'lattice' ||
+      body.orbGeometry === 'torus' ||
+      body.orbGeometry === 'geodesic'
+    ) {
+      patch.orbGeometry = body.orbGeometry;
+    }
+    if (body.voiceMode === 'live-voice' || body.voiceMode === 'live-transcribe') {
+      patch.voiceMode = body.voiceMode;
+    }
+    if (
+      body.voiceName === 'Zephyr' ||
+      body.voiceName === 'Kore' ||
+      body.voiceName === 'Fenrir' ||
+      body.voiceName === 'Puck' ||
+      body.voiceName === 'Charon'
+    ) {
+      patch.voiceName = body.voiceName;
+    }
+    if (typeof body.localSpeechSynthesis === 'boolean') {
+      patch.localSpeechSynthesis = body.localSpeechSynthesis;
+    }
+    if (typeof body.includeMemoryContext === 'boolean') {
+      patch.includeMemoryContext = body.includeMemoryContext;
+    }
+    if (typeof body.autoExtractMemory === 'boolean') {
+      patch.autoExtractMemory = body.autoExtractMemory;
+    }
+    if (typeof body.semanticSearchEnabled === 'boolean') {
+      patch.semanticSearchEnabled = body.semanticSearchEnabled;
+    }
+    if (
+      typeof body.memoryRetentionDays === 'number' &&
+      Number.isFinite(body.memoryRetentionDays)
+    ) {
+      patch.memoryRetentionDays = Math.max(
+        0,
+        Math.min(365, Math.round(body.memoryRetentionDays)),
+      );
+    }
+    if (body.aiProvider === 'gemini' || body.aiProvider === 'groq') {
+      patch.aiProvider = body.aiProvider;
+    }
+    if (typeof body.geminiModel === 'string' && body.geminiModel.trim()) {
+      patch.geminiModel = body.geminiModel.trim().slice(0, 120);
+    }
+    if (typeof body.groqModel === 'string' && body.groqModel.trim()) {
+      patch.groqModel = body.groqModel.trim().slice(0, 120);
+    }
+    if (typeof body.enableFallback === 'boolean') {
+      patch.enableFallback = body.enableFallback;
+    }
+    if (typeof body.enableTools === 'boolean') {
+      patch.enableTools = body.enableTools;
+    }
+    if (typeof body.requestTimeoutMs === 'number' && Number.isFinite(body.requestTimeoutMs)) {
+      patch.requestTimeoutMs = Math.max(5000, Math.min(60000, Math.round(body.requestTimeoutMs)));
+    }
+    if (typeof body.maxRetries === 'number' && Number.isFinite(body.maxRetries)) {
+      patch.maxRetries = Math.max(0, Math.min(3, Math.round(body.maxRetries)));
+    }
+
+    const settings = await updateSettings(patch);
+    res.json({ settings });
+  });
+
+  const server = http.createServer(app);
+  const wss = new WebSocketServer({ noServer: true });
+
+  server.on('upgrade', (request, socket, head) => {
+    const url = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`);
+    if (url.pathname === '/ws/live' || url.pathname === '/ws/transcribe') {
+      wss.handleUpgrade(request, socket, head, async (ws) => {
+        if (url.pathname === '/ws/live') {
+          const settings = await getSettings();
+          const [memories, tasks] = await Promise.all([
+            settings.includeMemoryContext ? listMemories() : Promise.resolve([]),
+            listTasks(),
+          ]);
+          const sessionId = normalizeSessionId(url.searchParams.get('sessionId'));
+          void handleLiveVoiceSocket(ws, {
+            sessionId,
+            voiceName: settings.voiceName,
+            memories,
+            tasks,
+          });
+        } else {
+          void handleLiveTranscribeSocket(ws);
+        }
+      });
+    } else {
+      socket.destroy();
+    }
+  });
+
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: {
+        middlewareMode: true,
+        hmr: process.env.DISABLE_HMR !== 'true',
+      },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`PROJECT X server listening on http://0.0.0.0:${PORT}`);
+    defaultCompanionClient.startMonitor();
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start PROJECT X server:', err);
+  process.exit(1);
+});
