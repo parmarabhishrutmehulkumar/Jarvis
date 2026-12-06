@@ -1,6 +1,436 @@
 {
   "memories": [
     {
+      "id": "0c3ead67-c73f-4d52-ba52-6dfe8e2acdfc",
+      "title": "Skill Workflow: Persist Check 73fbcb",
+      "content": "Approved reusable workflow \"wf_persist_check_73fbcb\" (v1.0.0): Reusable declarative workflow composed from: calculate_expression.. Steps: calculate_expression. Trigger hints: persist, math, check, workflow.",
+      "category": "procedure",
+      "memoryType": "procedural",
+      "sensitivity": "standard",
+      "confidence": "confirmed",
+      "certaintyScore": 0.98,
+      "importance": 4,
+      "source": "system",
+      "tags": [
+        "dynamic_skill",
+        "wf_persist_check_73fbcb",
+        "persist",
+        "math",
+        "check",
+        "workflow"
+      ],
+      "conflictKey": "skill:wf_persist_check_73fbcb",
+      "version": 1,
+      "expiresAt": null,
+      "accessCount": 0,
+      "createdAt": "2026-12-06T11:51:15.874Z",
+      "updatedAt": "2026-12-06T11:51:15.874Z"
+    },
+    {
+      "id": "593106c7-6af5-4e27-8a93-7d98355d5f8d",
+      "title": "Skill Workflow: Hash Check 5ccfad",
+      "content": "Approved reusable workflow \"wf_hash_check_5ccfad\" (v1.0.0): Reusable declarative workflow composed from: create_note.. Steps: create_note. Trigger hints: hash, check, note, workflow.",
+      "category": "procedure",
+      "memoryType": "procedural",
+      "sensitivity": "standard",
+      "confidence": "confirmed",
+      "certaintyScore": 0.98,
+      "importance": 4,
+      "source": "system",
+      "tags": [
+        "dynamic_skill",
+        "wf_hash_check_5ccfad",
+        "hash",
+        "check",
+        "note",
+        "workflow"
+      ],
+      "conflictKey": "skill:wf_hash_check_5ccfad",
+      "version": 1,
+      "expiresAt": null,
+      "accessCount": 0,
+      "createdAt": "2026-12-06T11:51:15.802Z",
+      "updatedAt": "2026-12-06T11:51:15.802Z"
+    },
+    {
+      "id": "1b51c69d-db02-44db-a1ce-2fe9f9c3e994",
+      "title": "Skill Workflow: Persist Check 64a40c",
+      "content": "Approved reusable workflow \"wf_persist_check_64a40c\" (v1.0.0): Reusable declarative workflow composed from: calculate_expression.. Steps: calculate_expression. Trigger hints: persist, math, check, workflow.",
+      "category": "procedure",
+      "memoryType": "procedural",
+      "sensitivity": "standard",
+      "confidence": "confirmed",
+      "certaintyScore": 0.98,
+      "importance": 4,
+      "source": "system",
+      "tags": [
+        "dynamic_skill",
+        "wf_persist_check_64a40c",
+        "persist",
+        "math",
+        "check",
+        "workflow"
+      ],
+      "conflictKey": "skill:wf_persist_check_64a40c",
+      "version": 1,
+      "expiresAt": null,
+      "lastAccessedAt": "2026-12-06T11:51:13.501Z",
+      "accessCount": 1,
+      "createdAt": "2026-12-06T11:49:57.349Z",
+      "updatedAt": "2026-12-06T11:51:13.503Z"
+    },
+    {
+      "id": "dfee8e06-e4eb-47f3-a737-c3d3c7c65ec0",
+      "title": "Skill Workflow: Hash Check 3bbf5b",
+      "content": "Approved reusable workflow \"wf_hash_check_3bbf5b\" (v1.0.0): Reusable declarative workflow composed from: create_note.. Steps: create_note. Trigger hints: hash, check, note, workflow.",
+      "category": "procedure",
+      "memoryType": "procedural",
+      "sensitivity": "standard",
+      "confidence": "confirmed",
+      "certaintyScore": 0.98,
+      "importance": 4,
+      "source": "system",
+      "tags": [
+        "dynamic_skill",
+        "wf_hash_check_3bbf5b",
+        "hash",
+        "check",
+        "note",
+        "workflow"
+      ],
+      "conflictKey": "skill:wf_hash_check_3bbf5b",
+      "version": 1,
+      "expiresAt": null,
+      "lastAccessedAt": "2026-12-06T11:51:13.507Z",
+      "accessCount": 1,
+      "createdAt": "2026-12-06T11:49:57.279Z",
+      "updatedAt": "2026-12-06T11:51:13.509Z"
+    },
+    {
+      "id": "01732eea-de12-40eb-9528-6f6cb66bd63c",
+      "title": "Skill Workflow: Persist Check c07977",
+      "content": "Approved reusable workflow \"wf_persist_check_c07977\" (v1.0.0): Reusable declarative workflow composed from: calculate_expression.. Steps: calculate_expression. Trigger hints: persist, math, check, workflow.",
+      "category": "procedure",
+      "memoryType": "procedural",
+      "sensitivity": "standard",
+      "confidence": "confirmed",
+      "certaintyScore": 0.98,
+      "importance": 4,
+      "source": "system",
+      "tags": [
+        "dynamic_skill",
+        "wf_persist_check_c07977",
+        "persist",
+        "math",
+        "check",
+        "workflow"
+      ],
+      "conflictKey": "skill:wf_persist_check_c07977",
+      "version": 1,
+      "expiresAt": null,
+      "lastAccessedAt": "2026-12-06T11:51:13.513Z",
+      "accessCount": 2,
+      "createdAt": "2026-12-06T11:49:21.622Z",
+      "updatedAt": "2026-12-06T11:51:13.514Z"
+    },
+    {
+      "id": "e1fed9aa-6c09-4590-8ed8-f4d26fd218b4",
+      "title": "Skill Workflow: Hash Check adf270",
+      "content": "Approved reusable workflow \"wf_hash_check_adf270\" (v1.0.0): Reusable declarative workflow composed from: create_note.. Steps: create_note. Trigger hints: hash, check, note, workflow.",
+      "category": "procedure",
+      "memoryType": "procedural",
+      "sensitivity": "standard",
+      "confidence": "confirmed",
+      "certaintyScore": 0.98,
+      "importance": 4,
+      "source": "system",
+      "tags": [
+        "dynamic_skill",
+        "wf_hash_check_adf270",
+        "hash",
+        "check",
+        "note",
+        "workflow"
+      ],
+      "conflictKey": "skill:wf_hash_check_adf270",
+      "version": 1,
+      "expiresAt": null,
+      "lastAccessedAt": "2026-12-06T11:51:13.519Z",
+      "accessCount": 2,
+      "createdAt": "2026-12-06T11:49:21.540Z",
+      "updatedAt": "2026-12-06T11:51:13.520Z"
+    },
+    {
+      "id": "6f81e414-1ce8-4e57-ad5b-1c357f2438bf",
+      "title": "Skill Workflow: Persist Check a7ec9b",
+      "content": "Approved reusable workflow \"wf_persist_check_a7ec9b\" (v1.0.0): Reusable declarative workflow composed from: calculate_expression.. Steps: calculate_expression. Trigger hints: persist, math, check, workflow.",
+      "category": "procedure",
+      "memoryType": "procedural",
+      "sensitivity": "standard",
+      "confidence": "confirmed",
+      "certaintyScore": 0.98,
+      "importance": 4,
+      "source": "system",
+      "tags": [
+        "dynamic_skill",
+        "wf_persist_check_a7ec9b",
+        "persist",
+        "math",
+        "check",
+        "workflow"
+      ],
+      "conflictKey": "skill:wf_persist_check_a7ec9b",
+      "version": 1,
+      "expiresAt": null,
+      "lastAccessedAt": "2026-12-06T11:51:13.524Z",
+      "accessCount": 3,
+      "createdAt": "2026-12-06T11:47:58.818Z",
+      "updatedAt": "2026-12-06T11:51:13.527Z"
+    },
+    {
+      "id": "b9f92ec2-c0d2-4e39-824d-c39ba1d9d945",
+      "title": "Skill Workflow: Hash Check 83d192",
+      "content": "Approved reusable workflow \"wf_hash_check_83d192\" (v1.0.0): Reusable declarative workflow composed from: create_note.. Steps: create_note. Trigger hints: hash, check, note, workflow.",
+      "category": "procedure",
+      "memoryType": "procedural",
+      "sensitivity": "standard",
+      "confidence": "confirmed",
+      "certaintyScore": 0.98,
+      "importance": 4,
+      "source": "system",
+      "tags": [
+        "dynamic_skill",
+        "wf_hash_check_83d192",
+        "hash",
+        "check",
+        "note",
+        "workflow"
+      ],
+      "conflictKey": "skill:wf_hash_check_83d192",
+      "version": 1,
+      "expiresAt": null,
+      "lastAccessedAt": "2026-12-06T11:51:13.532Z",
+      "accessCount": 3,
+      "createdAt": "2026-12-06T11:47:58.741Z",
+      "updatedAt": "2026-12-06T11:51:13.534Z"
+    },
+    {
+      "id": "1ac769fc-9bc8-4ee3-9d3b-14e53b19fc70",
+      "title": "Skill Workflow: Persist Check 5da0b4",
+      "content": "Approved reusable workflow \"wf_persist_check_5da0b4\" (v1.0.0): Reusable declarative workflow composed from: calculate_expression.. Steps: calculate_expression. Trigger hints: persist, math, check, workflow.",
+      "category": "procedure",
+      "memoryType": "procedural",
+      "sensitivity": "standard",
+      "confidence": "confirmed",
+      "certaintyScore": 0.98,
+      "importance": 4,
+      "source": "system",
+      "tags": [
+        "dynamic_skill",
+        "wf_persist_check_5da0b4",
+        "persist",
+        "math",
+        "check",
+        "workflow"
+      ],
+      "conflictKey": "skill:wf_persist_check_5da0b4",
+      "version": 1,
+      "expiresAt": null,
+      "lastAccessedAt": "2026-12-06T11:51:13.539Z",
+      "accessCount": 4,
+      "createdAt": "2026-12-06T11:47:24.880Z",
+      "updatedAt": "2026-12-06T11:51:13.541Z"
+    },
+    {
+      "id": "7ee7804a-d071-4093-9b8b-32bfdde09fc1",
+      "title": "Skill Workflow: Hash Check c278e7",
+      "content": "Approved reusable workflow \"wf_hash_check_c278e7\" (v1.0.0): Reusable declarative workflow composed from: create_note.. Steps: create_note. Trigger hints: hash, check, note, workflow.",
+      "category": "procedure",
+      "memoryType": "procedural",
+      "sensitivity": "standard",
+      "confidence": "confirmed",
+      "certaintyScore": 0.98,
+      "importance": 4,
+      "source": "system",
+      "tags": [
+        "dynamic_skill",
+        "wf_hash_check_c278e7",
+        "hash",
+        "check",
+        "note",
+        "workflow"
+      ],
+      "conflictKey": "skill:wf_hash_check_c278e7",
+      "version": 1,
+      "expiresAt": null,
+      "lastAccessedAt": "2026-12-06T11:51:13.546Z",
+      "accessCount": 4,
+      "createdAt": "2026-12-06T11:47:24.784Z",
+      "updatedAt": "2026-12-06T11:51:13.548Z"
+    },
+    {
+      "id": "d0284e8a-47f3-4dac-91e0-270527176d4e",
+      "title": "Skill Workflow: Persist Check 3d3b26",
+      "content": "Approved reusable workflow \"wf_persist_check_3d3b26\" (v1.0.0): Reusable declarative workflow composed from: calculate_expression.. Steps: calculate_expression. Trigger hints: persist, math, check, workflow.",
+      "category": "procedure",
+      "memoryType": "procedural",
+      "sensitivity": "standard",
+      "confidence": "confirmed",
+      "certaintyScore": 0.98,
+      "importance": 4,
+      "source": "system",
+      "tags": [
+        "dynamic_skill",
+        "wf_persist_check_3d3b26",
+        "persist",
+        "math",
+        "check",
+        "workflow"
+      ],
+      "conflictKey": "skill:wf_persist_check_3d3b26",
+      "version": 1,
+      "expiresAt": null,
+      "lastAccessedAt": "2026-12-06T11:51:13.553Z",
+      "accessCount": 5,
+      "createdAt": "2026-12-06T11:45:22.202Z",
+      "updatedAt": "2026-12-06T11:51:13.556Z"
+    },
+    {
+      "id": "fca1f917-d35b-44b9-aa69-ea7514cafed1",
+      "title": "Skill Workflow: Hash Check 1b785c",
+      "content": "Approved reusable workflow \"wf_hash_check_1b785c\" (v1.0.0): Reusable declarative workflow composed from: create_note.. Steps: create_note. Trigger hints: hash, check, note, workflow.",
+      "category": "procedure",
+      "memoryType": "procedural",
+      "sensitivity": "standard",
+      "confidence": "confirmed",
+      "certaintyScore": 0.98,
+      "importance": 4,
+      "source": "system",
+      "tags": [
+        "dynamic_skill",
+        "wf_hash_check_1b785c",
+        "hash",
+        "check",
+        "note",
+        "workflow"
+      ],
+      "conflictKey": "skill:wf_hash_check_1b785c",
+      "version": 1,
+      "expiresAt": null,
+      "lastAccessedAt": "2026-12-06T11:51:13.561Z",
+      "accessCount": 5,
+      "createdAt": "2026-12-06T11:45:22.136Z",
+      "updatedAt": "2026-12-06T11:51:13.563Z"
+    },
+    {
+      "id": "eeffd3bb-19f6-483c-8dd7-89c595580bc3",
+      "title": "Skill Workflow: Persist Check fb3c2b",
+      "content": "Approved reusable workflow \"wf_persist_check_fb3c2b\" (v1.0.0): Reusable declarative workflow composed from: calculate_expression.. Steps: calculate_expression. Trigger hints: persist, math, check, workflow.",
+      "category": "procedure",
+      "memoryType": "procedural",
+      "sensitivity": "standard",
+      "confidence": "confirmed",
+      "certaintyScore": 0.98,
+      "importance": 4,
+      "source": "system",
+      "tags": [
+        "dynamic_skill",
+        "wf_persist_check_fb3c2b",
+        "persist",
+        "math",
+        "check",
+        "workflow"
+      ],
+      "conflictKey": "skill:wf_persist_check_fb3c2b",
+      "version": 1,
+      "expiresAt": null,
+      "lastAccessedAt": "2026-12-06T11:51:13.569Z",
+      "accessCount": 6,
+      "createdAt": "2026-12-06T11:44:25.587Z",
+      "updatedAt": "2026-12-06T11:51:13.574Z"
+    },
+    {
+      "id": "63105a29-a1b5-462f-a393-940cd823aea4",
+      "title": "Skill Workflow: Hash Check 55e091",
+      "content": "Approved reusable workflow \"wf_hash_check_55e091\" (v1.0.0): Reusable declarative workflow composed from: create_note.. Steps: create_note. Trigger hints: hash, check, note, workflow.",
+      "category": "procedure",
+      "memoryType": "procedural",
+      "sensitivity": "standard",
+      "confidence": "confirmed",
+      "certaintyScore": 0.98,
+      "importance": 4,
+      "source": "system",
+      "tags": [
+        "dynamic_skill",
+        "wf_hash_check_55e091",
+        "hash",
+        "check",
+        "note",
+        "workflow"
+      ],
+      "conflictKey": "skill:wf_hash_check_55e091",
+      "version": 1,
+      "expiresAt": null,
+      "lastAccessedAt": "2026-12-06T11:51:13.578Z",
+      "accessCount": 6,
+      "createdAt": "2026-12-06T11:44:25.485Z",
+      "updatedAt": "2026-12-06T11:51:13.580Z"
+    },
+    {
+      "id": "09625f07-f7d0-4366-82c5-ff30753de412",
+      "title": "Skill Workflow: Persist Check 6d2da4",
+      "content": "Approved reusable workflow \"wf_persist_check_6d2da4\" (v1.0.0): Reusable declarative workflow composed from: calculate_expression.. Steps: calculate_expression. Trigger hints: persist, math, check, workflow.",
+      "category": "procedure",
+      "memoryType": "procedural",
+      "sensitivity": "standard",
+      "confidence": "confirmed",
+      "certaintyScore": 0.98,
+      "importance": 4,
+      "source": "system",
+      "tags": [
+        "dynamic_skill",
+        "wf_persist_check_6d2da4",
+        "persist",
+        "math",
+        "check",
+        "workflow"
+      ],
+      "conflictKey": "skill:wf_persist_check_6d2da4",
+      "version": 1,
+      "expiresAt": null,
+      "lastAccessedAt": "2026-12-06T11:51:13.584Z",
+      "accessCount": 7,
+      "createdAt": "2026-12-06T11:37:48.969Z",
+      "updatedAt": "2026-12-06T11:51:13.586Z"
+    },
+    {
+      "id": "d0e2f4e6-d480-43c5-9056-d914bb0ef832",
+      "title": "Skill Workflow: Hash Check 319ec7",
+      "content": "Approved reusable workflow \"wf_hash_check_319ec7\" (v1.0.0): Reusable declarative workflow composed from: create_note.. Steps: create_note. Trigger hints: hash, check, note, workflow.",
+      "category": "procedure",
+      "memoryType": "procedural",
+      "sensitivity": "standard",
+      "confidence": "confirmed",
+      "certaintyScore": 0.98,
+      "importance": 4,
+      "source": "system",
+      "tags": [
+        "dynamic_skill",
+        "wf_hash_check_319ec7",
+        "hash",
+        "check",
+        "note",
+        "workflow"
+      ],
+      "conflictKey": "skill:wf_hash_check_319ec7",
+      "version": 1,
+      "expiresAt": null,
+      "lastAccessedAt": "2026-12-06T11:51:13.590Z",
+      "accessCount": 7,
+      "createdAt": "2026-12-06T11:37:48.894Z",
+      "updatedAt": "2026-12-06T11:51:13.592Z"
+    },
+    {
       "id": "dbfb4158-6fb5-43a9-b789-26ba7278ba26",
       "title": "Skill Workflow: Persist Check e4e4f8",
       "content": "Approved reusable workflow \"wf_persist_check_e4e4f8\" (v1.0.0): Reusable declarative workflow composed from: calculate_expression.. Steps: calculate_expression. Trigger hints: persist, math, check, workflow.",
@@ -22,9 +452,10 @@
       "conflictKey": "skill:wf_persist_check_e4e4f8",
       "version": 1,
       "expiresAt": null,
-      "accessCount": 0,
+      "lastAccessedAt": "2026-12-06T11:51:13.596Z",
+      "accessCount": 8,
       "createdAt": "2026-12-06T11:20:31.200Z",
-      "updatedAt": "2026-12-06T11:20:31.200Z"
+      "updatedAt": "2026-12-06T11:51:13.598Z"
     },
     {
       "id": "48cf16a3-baae-4abf-8f52-17ae6e1e1992",
@@ -48,9 +479,10 @@
       "conflictKey": "skill:wf_hash_check_5e4621",
       "version": 1,
       "expiresAt": null,
-      "accessCount": 0,
+      "lastAccessedAt": "2026-12-06T11:51:13.601Z",
+      "accessCount": 8,
       "createdAt": "2026-12-06T11:20:31.137Z",
-      "updatedAt": "2026-12-06T11:20:31.137Z"
+      "updatedAt": "2026-12-06T11:51:13.603Z"
     },
     {
       "id": "283be28a-ec9d-4507-a5bf-7fa99b8b2f2e",
@@ -74,10 +506,10 @@
       "conflictKey": "skill:wf_persist_check_6456ce",
       "version": 1,
       "expiresAt": null,
-      "lastAccessedAt": "2026-12-06T11:20:29.289Z",
-      "accessCount": 1,
+      "lastAccessedAt": "2026-12-06T11:51:13.607Z",
+      "accessCount": 9,
       "createdAt": "2026-12-06T11:20:06.381Z",
-      "updatedAt": "2026-12-06T11:20:29.290Z"
+      "updatedAt": "2026-12-06T11:51:13.609Z"
     },
     {
       "id": "4b42ceb3-44fd-4a43-8a6d-b3af9b72060f",
@@ -101,10 +533,10 @@
       "conflictKey": "skill:wf_hash_check_f5bcea",
       "version": 1,
       "expiresAt": null,
-      "lastAccessedAt": "2026-12-06T11:20:29.294Z",
-      "accessCount": 1,
+      "lastAccessedAt": "2026-12-06T11:51:13.614Z",
+      "accessCount": 9,
       "createdAt": "2026-12-06T11:20:06.317Z",
-      "updatedAt": "2026-12-06T11:20:29.295Z"
+      "updatedAt": "2026-12-06T11:51:13.616Z"
     },
     {
       "id": "c351d07f-f6ae-4361-8b81-2cb211fd125f",
@@ -128,10 +560,10 @@
       "conflictKey": "skill:wf_persist_check_5b3744",
       "version": 1,
       "expiresAt": null,
-      "lastAccessedAt": "2026-12-06T11:20:29.298Z",
-      "accessCount": 2,
+      "lastAccessedAt": "2026-12-06T11:51:13.620Z",
+      "accessCount": 10,
       "createdAt": "2026-12-06T11:02:42.713Z",
-      "updatedAt": "2026-12-06T11:20:29.299Z"
+      "updatedAt": "2026-12-06T11:51:13.622Z"
     },
     {
       "id": "8ff416b4-ce65-4fad-93e7-7d7cd7a8bac6",
@@ -155,10 +587,10 @@
       "conflictKey": "skill:wf_hash_check_60178c",
       "version": 1,
       "expiresAt": null,
-      "lastAccessedAt": "2026-12-06T11:20:29.302Z",
-      "accessCount": 2,
+      "lastAccessedAt": "2026-12-06T11:51:13.627Z",
+      "accessCount": 10,
       "createdAt": "2026-12-06T11:02:42.654Z",
-      "updatedAt": "2026-12-06T11:20:29.304Z"
+      "updatedAt": "2026-12-06T11:51:13.629Z"
     },
     {
       "id": "eb339938-e2fa-44a6-ae0a-c13a77a95a1f",
@@ -182,10 +614,10 @@
       "conflictKey": "skill:wf_persist_check_d4c726",
       "version": 1,
       "expiresAt": null,
-      "lastAccessedAt": "2026-12-06T11:20:29.307Z",
-      "accessCount": 3,
+      "lastAccessedAt": "2026-12-06T11:51:13.633Z",
+      "accessCount": 11,
       "createdAt": "2026-12-06T11:02:18.511Z",
-      "updatedAt": "2026-12-06T11:20:29.308Z"
+      "updatedAt": "2026-12-06T11:51:13.634Z"
     },
     {
       "id": "67d7694d-1a11-4bf3-a734-551906b1f2ad",
@@ -209,10 +641,10 @@
       "conflictKey": "skill:wf_hash_check_6664b8",
       "version": 1,
       "expiresAt": null,
-      "lastAccessedAt": "2026-12-06T11:20:29.316Z",
-      "accessCount": 3,
+      "lastAccessedAt": "2026-12-06T11:51:13.638Z",
+      "accessCount": 11,
       "createdAt": "2026-12-06T11:02:18.446Z",
-      "updatedAt": "2026-12-06T11:20:29.317Z"
+      "updatedAt": "2026-12-06T11:51:13.640Z"
     },
     {
       "id": "1588f7c6-73b3-485b-af91-b7919a297785",
@@ -228,8 +660,8 @@
       "tags": [],
       "version": 1,
       "expiresAt": null,
-      "lastAccessedAt": "2026-12-06T11:20:29.321Z",
-      "accessCount": 10,
+      "lastAccessedAt": "2026-12-06T11:51:13.646Z",
+      "accessCount": 18,
       "embedding": [
         -0.010887638,
         -0.0110411905,
@@ -3306,7 +3738,7 @@
       ],
       "embeddingHash": "7e0e86001f534fc5",
       "createdAt": "2026-12-05T17:57:08.783Z",
-      "updatedAt": "2026-12-06T11:20:29.322Z"
+      "updatedAt": "2026-12-06T11:51:13.647Z"
     }
   ],
   "tasks": [],
@@ -3433,6 +3865,110 @@
   "dynamicSkills": [],
   "capabilityGaps": [
     {
+      "id": "b37ed287-18ea-4ba2-9bcb-979e6fc62f53",
+      "objective": "Create a folder called Research on my Desktop and open it",
+      "sessionId": "hosted-win-test",
+      "runId": "99c180cc-6c9a-424f-9103-daca8cf4ccd9",
+      "category": "companion_disconnected",
+      "summary": "Local Windows Companion is disconnected.",
+      "rationale": "Matching Windows capabilities exist in the protocol, but the local Windows Companion bridge is currently offline.",
+      "matchedExistingCapabilities": [],
+      "recommendedAction": "connect_companion",
+      "createdAt": "2026-12-06T11:51:19.324Z",
+      "resolvedAt": null
+    },
+    {
+      "id": "886ef866-b44e-4198-a3a9-1e446849c354",
+      "objective": "Create a folder called Research on my Desktop and open it",
+      "sessionId": "hosted-win-test",
+      "runId": "f8b0489e-4182-4164-af6a-4229f89fc5c5",
+      "category": "companion_disconnected",
+      "summary": "Local Windows Companion is disconnected.",
+      "rationale": "Matching Windows capabilities exist in the protocol, but the local Windows Companion bridge is currently offline.",
+      "matchedExistingCapabilities": [],
+      "recommendedAction": "connect_companion",
+      "createdAt": "2026-12-06T11:50:00.610Z",
+      "resolvedAt": null
+    },
+    {
+      "id": "587e218b-0fc5-4040-9ec7-2595ae1617e5",
+      "objective": "Create a folder called Research on my Desktop and open it",
+      "sessionId": "hosted-win-test",
+      "runId": "722b27a6-3b1e-43ed-924c-b4c63c745fd2",
+      "category": "companion_disconnected",
+      "summary": "Local Windows Companion is disconnected.",
+      "rationale": "Matching Windows capabilities exist in the protocol, but the local Windows Companion bridge is currently offline.",
+      "matchedExistingCapabilities": [],
+      "recommendedAction": "connect_companion",
+      "createdAt": "2026-12-06T11:49:25.021Z",
+      "resolvedAt": null
+    },
+    {
+      "id": "66dce544-9e6c-4e6a-bb61-d9f3cca7382e",
+      "objective": "Create a folder called Research on my Desktop and open it",
+      "sessionId": "hosted-win-test",
+      "runId": "a8139972-8fb4-430f-8a43-daef0e894ca6",
+      "category": "companion_disconnected",
+      "summary": "Local Windows Companion is disconnected.",
+      "rationale": "Matching Windows capabilities exist in the protocol, but the local Windows Companion bridge is currently offline.",
+      "matchedExistingCapabilities": [],
+      "recommendedAction": "connect_companion",
+      "createdAt": "2026-12-06T11:48:02.393Z",
+      "resolvedAt": null
+    },
+    {
+      "id": "6a06f1ab-7f63-46b5-9fb0-50ce47c9cfd5",
+      "objective": "Create a folder called Research on my Desktop and open it",
+      "sessionId": "hosted-win-test",
+      "runId": "9fbf17de-4489-4ff2-888c-8aed3a5e5b21",
+      "category": "companion_disconnected",
+      "summary": "Local Windows Companion is disconnected.",
+      "rationale": "Matching Windows capabilities exist in the protocol, but the local Windows Companion bridge is currently offline.",
+      "matchedExistingCapabilities": [],
+      "recommendedAction": "connect_companion",
+      "createdAt": "2026-12-06T11:47:28.750Z",
+      "resolvedAt": null
+    },
+    {
+      "id": "e9814832-f5f3-451e-82d8-212b466e134e",
+      "objective": "Create a folder called Research on my Desktop and open it",
+      "sessionId": "hosted-win-test",
+      "runId": "2321fa05-2169-4c4c-a883-d3e0277c4b8d",
+      "category": "companion_disconnected",
+      "summary": "Local Windows Companion is disconnected.",
+      "rationale": "Matching Windows capabilities exist in the protocol, but the local Windows Companion bridge is currently offline.",
+      "matchedExistingCapabilities": [],
+      "recommendedAction": "connect_companion",
+      "createdAt": "2026-12-06T11:45:25.754Z",
+      "resolvedAt": null
+    },
+    {
+      "id": "38ab893b-3172-4557-8824-5140a4e7f33f",
+      "objective": "Create a folder called Research on my Desktop and open it",
+      "sessionId": "hosted-win-test",
+      "runId": "9bdcb8f3-f30b-4092-9181-30646352ec54",
+      "category": "companion_disconnected",
+      "summary": "Local Windows Companion is disconnected.",
+      "rationale": "Matching Windows capabilities exist in the protocol, but the local Windows Companion bridge is currently offline.",
+      "matchedExistingCapabilities": [],
+      "recommendedAction": "connect_companion",
+      "createdAt": "2026-12-06T11:44:30.146Z",
+      "resolvedAt": null
+    },
+    {
+      "id": "ed6a70e0-f3ce-4159-9893-7de35914fb80",
+      "objective": "Create a folder called Research on my Desktop and open it",
+      "sessionId": "hosted-win-test",
+      "runId": "133f3e13-5e29-41a5-810e-48ac81caffa7",
+      "category": "companion_disconnected",
+      "summary": "Local Windows Companion is disconnected.",
+      "rationale": "Matching Windows capabilities exist in the protocol, but the local Windows Companion bridge is currently offline.",
+      "matchedExistingCapabilities": [],
+      "recommendedAction": "connect_companion",
+      "createdAt": "2026-12-06T11:37:52.547Z",
+      "resolvedAt": null
+    },
+    {
       "id": "f489991e-eb2c-482c-a4f0-26c88d8b9508",
       "objective": "Create a folder called Research on my Desktop and open it",
       "sessionId": "hosted-win-test",
@@ -3486,6 +4022,294 @@
     }
   ],
   "checkpoints": [
+    {
+      "checkpointId": "chk_bd070f11-623",
+      "runId": "bd070f11-6230-4773-ba89-34f89495267b",
+      "sessionId": "phase8-resume-d8a58a",
+      "objective": "Compute revenue projection (40 * 5)",
+      "state": "COMPLETED",
+      "completedStepIds": [
+        "step_resumed_0"
+      ],
+      "nextStepIndex": 1,
+      "idempotencyKeys": [
+        "bd070f11-6230-4773-ba89-34f89495267b:step_resumed_0:wf_resume_calc_9f7b60:e003148b31176ac68fa888b9"
+      ],
+      "artifactCount": 0,
+      "updatedAt": "2026-12-06T11:51:16.669Z",
+      "resumable": false,
+      "lastError": null
+    },
+    {
+      "checkpointId": "chk_41417bb8-bac",
+      "runId": "41417bb8-bac5-4c03-a009-d9a2aa54a7c6",
+      "sessionId": "test-approval",
+      "objective": "Delete task Temporary Delete Candidate",
+      "state": "COMPLETED",
+      "completedStepIds": [
+        "step_0"
+      ],
+      "nextStepIndex": 1,
+      "idempotencyKeys": [
+        "41417bb8-bac5-4c03-a009-d9a2aa54a7c6:step_0:delete_task:8256658db72abaa08b46c5ea"
+      ],
+      "artifactCount": 0,
+      "updatedAt": "2026-12-06T11:51:11.514Z",
+      "resumable": false,
+      "lastError": null
+    },
+    {
+      "checkpointId": "chk_311391be-0cf",
+      "runId": "311391be-0cf9-4ef9-98cd-5d9ca71c7ceb",
+      "sessionId": "phase8-resume-cb2f00",
+      "objective": "Compute revenue projection (40 * 5)",
+      "state": "COMPLETED",
+      "completedStepIds": [
+        "step_resumed_0"
+      ],
+      "nextStepIndex": 1,
+      "idempotencyKeys": [
+        "311391be-0cf9-4ef9-98cd-5d9ca71c7ceb:step_resumed_0:wf_resume_calc_bf7f43:e003148b31176ac68fa888b9"
+      ],
+      "artifactCount": 0,
+      "updatedAt": "2026-12-06T11:49:58.112Z",
+      "resumable": false,
+      "lastError": null
+    },
+    {
+      "checkpointId": "chk_6794766a-919",
+      "runId": "6794766a-9192-4e62-8098-a181d60fec9a",
+      "sessionId": "test-approval",
+      "objective": "Delete task Temporary Delete Candidate",
+      "state": "COMPLETED",
+      "completedStepIds": [
+        "step_0"
+      ],
+      "nextStepIndex": 1,
+      "idempotencyKeys": [
+        "6794766a-9192-4e62-8098-a181d60fec9a:step_0:delete_task:76cac9e2b85fa6dca4a4cd3b"
+      ],
+      "artifactCount": 0,
+      "updatedAt": "2026-12-06T11:49:53.156Z",
+      "resumable": false,
+      "lastError": null
+    },
+    {
+      "checkpointId": "chk_886f51ba-e69",
+      "runId": "886f51ba-e69e-4c35-931f-52f3ef0d4dfc",
+      "sessionId": "phase8-resume-fdb22b",
+      "objective": "Compute revenue projection (40 * 5)",
+      "state": "COMPLETED",
+      "completedStepIds": [
+        "step_resumed_0"
+      ],
+      "nextStepIndex": 1,
+      "idempotencyKeys": [
+        "886f51ba-e69e-4c35-931f-52f3ef0d4dfc:step_resumed_0:wf_resume_calc_68c512:e003148b31176ac68fa888b9"
+      ],
+      "artifactCount": 0,
+      "updatedAt": "2026-12-06T11:49:22.446Z",
+      "resumable": false,
+      "lastError": null
+    },
+    {
+      "checkpointId": "chk_3a49aba9-882",
+      "runId": "3a49aba9-882d-4d9a-aec0-636ca7e4e910",
+      "sessionId": "test-approval",
+      "objective": "Delete task Temporary Delete Candidate",
+      "state": "COMPLETED",
+      "completedStepIds": [
+        "step_0"
+      ],
+      "nextStepIndex": 1,
+      "idempotencyKeys": [
+        "3a49aba9-882d-4d9a-aec0-636ca7e4e910:step_0:delete_task:c2702fad9670d4127917d99c"
+      ],
+      "artifactCount": 0,
+      "updatedAt": "2026-12-06T11:49:17.080Z",
+      "resumable": false,
+      "lastError": null
+    },
+    {
+      "checkpointId": "chk_1baf303e-1db",
+      "runId": "1baf303e-1dbc-4d29-812f-b44b0ccf959e",
+      "sessionId": "phase8-resume-a5d3ba",
+      "objective": "Compute revenue projection (40 * 5)",
+      "state": "COMPLETED",
+      "completedStepIds": [
+        "step_resumed_0"
+      ],
+      "nextStepIndex": 1,
+      "idempotencyKeys": [
+        "1baf303e-1dbc-4d29-812f-b44b0ccf959e:step_resumed_0:wf_resume_calc_28345a:e003148b31176ac68fa888b9"
+      ],
+      "artifactCount": 0,
+      "updatedAt": "2026-12-06T11:47:59.578Z",
+      "resumable": false,
+      "lastError": null
+    },
+    {
+      "checkpointId": "chk_077de024-9c9",
+      "runId": "077de024-9c97-4a3a-a6ed-9f8871d3a3a8",
+      "sessionId": "test-approval",
+      "objective": "Delete task Temporary Delete Candidate",
+      "state": "COMPLETED",
+      "completedStepIds": [
+        "step_0"
+      ],
+      "nextStepIndex": 1,
+      "idempotencyKeys": [
+        "077de024-9c97-4a3a-a6ed-9f8871d3a3a8:step_0:delete_task:b5862371b293bc3e3a449825"
+      ],
+      "artifactCount": 0,
+      "updatedAt": "2026-12-06T11:47:54.536Z",
+      "resumable": false,
+      "lastError": null
+    },
+    {
+      "checkpointId": "chk_01c31deb-7ae",
+      "runId": "01c31deb-7ae2-4544-b9b0-9c5193ac86f4",
+      "sessionId": "phase8-resume-2d74a3",
+      "objective": "Compute revenue projection (40 * 5)",
+      "state": "COMPLETED",
+      "completedStepIds": [
+        "step_resumed_0"
+      ],
+      "nextStepIndex": 1,
+      "idempotencyKeys": [
+        "01c31deb-7ae2-4544-b9b0-9c5193ac86f4:step_resumed_0:wf_resume_calc_9166b4:e003148b31176ac68fa888b9"
+      ],
+      "artifactCount": 0,
+      "updatedAt": "2026-12-06T11:47:25.773Z",
+      "resumable": false,
+      "lastError": null
+    },
+    {
+      "checkpointId": "chk_0a97140f-3a4",
+      "runId": "0a97140f-3a4e-4a3d-9d8b-b64ee4da35ec",
+      "sessionId": "test-approval",
+      "objective": "Delete task Temporary Delete Candidate",
+      "state": "COMPLETED",
+      "completedStepIds": [
+        "step_0"
+      ],
+      "nextStepIndex": 1,
+      "idempotencyKeys": [
+        "0a97140f-3a4e-4a3d-9d8b-b64ee4da35ec:step_0:delete_task:b87cd59f13e8db2b953353ee"
+      ],
+      "artifactCount": 0,
+      "updatedAt": "2026-12-06T11:47:19.968Z",
+      "resumable": false,
+      "lastError": null
+    },
+    {
+      "checkpointId": "chk_8186be40-4e0",
+      "runId": "8186be40-4e0d-4077-8d2b-a5ae6c88bdf4",
+      "sessionId": "phase8-resume-69fbc2",
+      "objective": "Compute revenue projection (40 * 5)",
+      "state": "COMPLETED",
+      "completedStepIds": [
+        "step_resumed_0"
+      ],
+      "nextStepIndex": 1,
+      "idempotencyKeys": [
+        "8186be40-4e0d-4077-8d2b-a5ae6c88bdf4:step_resumed_0:wf_resume_calc_694990:e003148b31176ac68fa888b9"
+      ],
+      "artifactCount": 0,
+      "updatedAt": "2026-12-06T11:45:22.944Z",
+      "resumable": false,
+      "lastError": null
+    },
+    {
+      "checkpointId": "chk_6c0c4b62-c03",
+      "runId": "6c0c4b62-c03e-4460-8928-fea396dda080",
+      "sessionId": "test-approval",
+      "objective": "Delete task Temporary Delete Candidate",
+      "state": "COMPLETED",
+      "completedStepIds": [
+        "step_0"
+      ],
+      "nextStepIndex": 1,
+      "idempotencyKeys": [
+        "6c0c4b62-c03e-4460-8928-fea396dda080:step_0:delete_task:57fd1bba5efc8d3468cb72d8"
+      ],
+      "artifactCount": 0,
+      "updatedAt": "2026-12-06T11:45:16.995Z",
+      "resumable": false,
+      "lastError": null
+    },
+    {
+      "checkpointId": "chk_e49ffbb9-2ea",
+      "runId": "e49ffbb9-2ea0-485f-aa41-86723e92eec6",
+      "sessionId": "phase8-resume-77ebe2",
+      "objective": "Compute revenue projection (40 * 5)",
+      "state": "COMPLETED",
+      "completedStepIds": [
+        "step_resumed_0"
+      ],
+      "nextStepIndex": 1,
+      "idempotencyKeys": [
+        "e49ffbb9-2ea0-485f-aa41-86723e92eec6:step_resumed_0:wf_resume_calc_6904d5:e003148b31176ac68fa888b9"
+      ],
+      "artifactCount": 0,
+      "updatedAt": "2026-12-06T11:44:26.749Z",
+      "resumable": false,
+      "lastError": null
+    },
+    {
+      "checkpointId": "chk_5934f339-2fa",
+      "runId": "5934f339-2fa1-4f67-b73f-4d1ffa502a4c",
+      "sessionId": "test-approval",
+      "objective": "Delete task Temporary Delete Candidate",
+      "state": "COMPLETED",
+      "completedStepIds": [
+        "step_0"
+      ],
+      "nextStepIndex": 1,
+      "idempotencyKeys": [
+        "5934f339-2fa1-4f67-b73f-4d1ffa502a4c:step_0:delete_task:336bfc128a98d51c360a263d"
+      ],
+      "artifactCount": 0,
+      "updatedAt": "2026-12-06T11:44:20.283Z",
+      "resumable": false,
+      "lastError": null
+    },
+    {
+      "checkpointId": "chk_a4cee7f3-28f",
+      "runId": "a4cee7f3-28fb-4d9c-bfab-bd39da349c32",
+      "sessionId": "phase8-resume-e4698c",
+      "objective": "Compute revenue projection (40 * 5)",
+      "state": "COMPLETED",
+      "completedStepIds": [
+        "step_resumed_0"
+      ],
+      "nextStepIndex": 1,
+      "idempotencyKeys": [
+        "a4cee7f3-28fb-4d9c-bfab-bd39da349c32:step_resumed_0:wf_resume_calc_a99534:e003148b31176ac68fa888b9"
+      ],
+      "artifactCount": 0,
+      "updatedAt": "2026-12-06T11:37:49.746Z",
+      "resumable": false,
+      "lastError": null
+    },
+    {
+      "checkpointId": "chk_f7808fde-bc0",
+      "runId": "f7808fde-bc0c-403b-9241-6b87ef51e51d",
+      "sessionId": "test-approval",
+      "objective": "Delete task Temporary Delete Candidate",
+      "state": "COMPLETED",
+      "completedStepIds": [
+        "step_0"
+      ],
+      "nextStepIndex": 1,
+      "idempotencyKeys": [
+        "f7808fde-bc0c-403b-9241-6b87ef51e51d:step_0:delete_task:158b5221c0857e9428ad9d61"
+      ],
+      "artifactCount": 0,
+      "updatedAt": "2026-12-06T11:37:44.026Z",
+      "resumable": false,
+      "lastError": null
+    },
     {
       "checkpointId": "chk_dde37f2f-fab",
       "runId": "dde37f2f-fab7-4560-ac10-1fb0fc1f912b",
@@ -3561,6 +4385,126 @@
   ],
   "idempotencyRecords": [
     {
+      "key": "41417bb8-bac5-4c03-a009-d9a2aa54a7c6:step_0:delete_task:8256658db72abaa08b46c5ea",
+      "capabilityName": "delete_task",
+      "argsHash": "8256658db72abaa08b46c5ea",
+      "runId": "41417bb8-bac5-4c03-a009-d9a2aa54a7c6",
+      "stepId": "step_0",
+      "outcomeData": {
+        "deletedId": "d8464172-fdba-412b-ad36-562f326ddc38",
+        "deletedTitle": "Temporary Delete Candidate"
+      },
+      "outcomeSummary": "Deleted task \"Temporary Delete Candidate\"",
+      "verificationEvidence": "Tool \"delete_task\" completed cleanly (Deleted task \"Temporary Delete Candidate\").",
+      "mutatedStore": "tasks",
+      "createdAt": "2026-12-06T11:51:11.056Z"
+    },
+    {
+      "key": "6794766a-9192-4e62-8098-a181d60fec9a:step_0:delete_task:76cac9e2b85fa6dca4a4cd3b",
+      "capabilityName": "delete_task",
+      "argsHash": "76cac9e2b85fa6dca4a4cd3b",
+      "runId": "6794766a-9192-4e62-8098-a181d60fec9a",
+      "stepId": "step_0",
+      "outcomeData": {
+        "deletedId": "e0130df2-848f-4f05-8374-ea779f70c250",
+        "deletedTitle": "Temporary Delete Candidate"
+      },
+      "outcomeSummary": "Deleted task \"Temporary Delete Candidate\"",
+      "verificationEvidence": "Tool \"delete_task\" completed cleanly (Deleted task \"Temporary Delete Candidate\").",
+      "mutatedStore": "tasks",
+      "createdAt": "2026-12-06T11:49:52.707Z"
+    },
+    {
+      "key": "3a49aba9-882d-4d9a-aec0-636ca7e4e910:step_0:delete_task:c2702fad9670d4127917d99c",
+      "capabilityName": "delete_task",
+      "argsHash": "c2702fad9670d4127917d99c",
+      "runId": "3a49aba9-882d-4d9a-aec0-636ca7e4e910",
+      "stepId": "step_0",
+      "outcomeData": {
+        "deletedId": "8ace29ff-e0b3-4c54-bdba-b6b694380261",
+        "deletedTitle": "Temporary Delete Candidate"
+      },
+      "outcomeSummary": "Deleted task \"Temporary Delete Candidate\"",
+      "verificationEvidence": "Tool \"delete_task\" completed cleanly (Deleted task \"Temporary Delete Candidate\").",
+      "mutatedStore": "tasks",
+      "createdAt": "2026-12-06T11:49:16.640Z"
+    },
+    {
+      "key": "077de024-9c97-4a3a-a6ed-9f8871d3a3a8:step_0:delete_task:b5862371b293bc3e3a449825",
+      "capabilityName": "delete_task",
+      "argsHash": "b5862371b293bc3e3a449825",
+      "runId": "077de024-9c97-4a3a-a6ed-9f8871d3a3a8",
+      "stepId": "step_0",
+      "outcomeData": {
+        "deletedId": "24bfab4e-ddf7-45d4-a4ad-f345821994ef",
+        "deletedTitle": "Temporary Delete Candidate"
+      },
+      "outcomeSummary": "Deleted task \"Temporary Delete Candidate\"",
+      "verificationEvidence": "Tool \"delete_task\" completed cleanly (Deleted task \"Temporary Delete Candidate\").",
+      "mutatedStore": "tasks",
+      "createdAt": "2026-12-06T11:47:54.049Z"
+    },
+    {
+      "key": "0a97140f-3a4e-4a3d-9d8b-b64ee4da35ec:step_0:delete_task:b87cd59f13e8db2b953353ee",
+      "capabilityName": "delete_task",
+      "argsHash": "b87cd59f13e8db2b953353ee",
+      "runId": "0a97140f-3a4e-4a3d-9d8b-b64ee4da35ec",
+      "stepId": "step_0",
+      "outcomeData": {
+        "deletedId": "2dc5c98d-3907-407f-94c2-a350c1a51cd4",
+        "deletedTitle": "Temporary Delete Candidate"
+      },
+      "outcomeSummary": "Deleted task \"Temporary Delete Candidate\"",
+      "verificationEvidence": "Tool \"delete_task\" completed cleanly (Deleted task \"Temporary Delete Candidate\").",
+      "mutatedStore": "tasks",
+      "createdAt": "2026-12-06T11:47:19.488Z"
+    },
+    {
+      "key": "6c0c4b62-c03e-4460-8928-fea396dda080:step_0:delete_task:57fd1bba5efc8d3468cb72d8",
+      "capabilityName": "delete_task",
+      "argsHash": "57fd1bba5efc8d3468cb72d8",
+      "runId": "6c0c4b62-c03e-4460-8928-fea396dda080",
+      "stepId": "step_0",
+      "outcomeData": {
+        "deletedId": "ade77616-4278-48cc-8608-5c541b4417cc",
+        "deletedTitle": "Temporary Delete Candidate"
+      },
+      "outcomeSummary": "Deleted task \"Temporary Delete Candidate\"",
+      "verificationEvidence": "Tool \"delete_task\" completed cleanly (Deleted task \"Temporary Delete Candidate\").",
+      "mutatedStore": "tasks",
+      "createdAt": "2026-12-06T11:45:16.561Z"
+    },
+    {
+      "key": "5934f339-2fa1-4f67-b73f-4d1ffa502a4c:step_0:delete_task:336bfc128a98d51c360a263d",
+      "capabilityName": "delete_task",
+      "argsHash": "336bfc128a98d51c360a263d",
+      "runId": "5934f339-2fa1-4f67-b73f-4d1ffa502a4c",
+      "stepId": "step_0",
+      "outcomeData": {
+        "deletedId": "431b8fc7-d1a8-4b4b-849d-ef94c04b691f",
+        "deletedTitle": "Temporary Delete Candidate"
+      },
+      "outcomeSummary": "Deleted task \"Temporary Delete Candidate\"",
+      "verificationEvidence": "Tool \"delete_task\" completed cleanly (Deleted task \"Temporary Delete Candidate\").",
+      "mutatedStore": "tasks",
+      "createdAt": "2026-12-06T11:44:19.821Z"
+    },
+    {
+      "key": "f7808fde-bc0c-403b-9241-6b87ef51e51d:step_0:delete_task:158b5221c0857e9428ad9d61",
+      "capabilityName": "delete_task",
+      "argsHash": "158b5221c0857e9428ad9d61",
+      "runId": "f7808fde-bc0c-403b-9241-6b87ef51e51d",
+      "stepId": "step_0",
+      "outcomeData": {
+        "deletedId": "fd93bbb8-e472-4ce7-afd1-e1489bab6d59",
+        "deletedTitle": "Temporary Delete Candidate"
+      },
+      "outcomeSummary": "Deleted task \"Temporary Delete Candidate\"",
+      "verificationEvidence": "Tool \"delete_task\" completed cleanly (Deleted task \"Temporary Delete Candidate\").",
+      "mutatedStore": "tasks",
+      "createdAt": "2026-12-06T11:37:43.596Z"
+    },
+    {
       "key": "909ab410-87c3-4c45-aa4c-6eabe0925fe5:step_0:delete_task:7413d9445a521ed9f1d0d790",
       "capabilityName": "delete_task",
       "argsHash": "7413d9445a521ed9f1d0d790",
@@ -3608,6 +4552,18 @@
     "enableFallback": true,
     "enableTools": true,
     "requestTimeoutMs": 25000,
-    "maxRetries": 2
+    "maxRetries": 2,
+    "wakeWordEnabled": true,
+    "wakePhrase": "hey jarvis",
+    "wakeWordSensitivity": 0.5,
+    "inactivityTimeoutSeconds": 45,
+    "continuousFollowUp": true,
+    "activationChimeEnabled": true,
+    "autoStartOnWindowsLogin": false,
+    "minimizedTrayStartup": true,
+    "lifecycleNotifications": true,
+    "micMuted": false,
+    "micDevicePreferred": "default",
+    "postSpeechCooldownMs": 1200
   }
 }
