@@ -48,6 +48,7 @@ import {
   cancelBrowserSynthesis,
   float32ToPcm16Base64,
   GaplessPcmPlayer,
+  createAudioTrace,
   playActivationChime,
   playStandbyChime,
   speakWithBrowserSynthesis,
@@ -195,12 +196,13 @@ interface AssistantContextValue {
   sendLifecycleCommand: (
     action: string,
     payload?: Record<string, unknown>,
-  ) => Promise<void>;
+  ) => Promise<string | undefined>;
   transitionTo: (next: AssistantState, reason: string, force?: boolean) => void;
   sendTextPrompt: (text: string) => Promise<void>;
   cancelActiveRequest: () => void;
   transcribeUploadedAudio: (file: File) => Promise<void>;
   micActive: boolean;
+  micOpening: boolean;
   toggleMicrophone: () => Promise<void>;
   stopMicrophone: () => void;
   audioInputLevelRef: React.MutableRefObject<number>;
@@ -270,7 +272,7 @@ function makeEntry(
   };
 }
 
-export function AssistantProvider({ children }: { children: React.ReactNode }) {
+export function AssistantProvider({ children, nativeOrb = false }: { children: React.ReactNode; nativeOrb?: boolean }) {
   const [state, setState] = useState<AssistantState>(AssistantState.STANDBY);
   const [stateReason, setStateReason] = useState<string>(
     STATE_PROFILES[AssistantState.STANDBY].descriptor,
@@ -320,6 +322,9 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
     useState<LifecycleSnapshot | null>(null);
   const [lifecycleEvents, setLifecycleEvents] = useState<LifecycleEventItem[]>([]);
   const [micActive, setMicActive] = useState<boolean>(false);
+  const [micOpening, setMicOpening] = useState(false);
+  const micOpeningRef = useRef(false);
+  const micAttemptRef = useRef(0);
   const [lastError, setLastError] = useState<string | null>(null);
 
   const sessionIdRef = useRef<string>(crypto.randomUUID());
@@ -332,7 +337,8 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
   const wsRef = useRef<WebSocket | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
   const micCtxRef = useRef<AudioContext | null>(null);
-  const micProcessorRef = useRef<ScriptProcessorNode | null>(null);
+  const micProcessorRef = useRef<AudioWorkletNode | null>(null);
+  const audioTraceRef = useRef<ReturnType<typeof createAudioTrace> | null>(null);
   const playerRef = useRef<GaplessPcmPlayer | null>(null);
   const liveOutputBufferRef = useRef<string>('');
   const liveInputBufferRef = useRef<string>('');
@@ -370,18 +376,21 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
         const res = await fetch('/api/lifecycle/command', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          keepalive: action === 'standby',
           body: JSON.stringify({ action, ...payload }),
         });
         if (res.ok) {
           const json = (await res.json()) as {
             lifecycle?: LifecycleSnapshot;
             claim?: { leaseId?: string | null };
+            audioDiagnostics?: boolean;
           };
           if (json.lifecycle) {
             setLifecycleSnapshot(json.lifecycle);
           }
           if (action === 'claim_browser_mic' && json.claim?.leaseId) {
-            micLeaseIdRef.current = json.claim.leaseId;
+            if (json.audioDiagnostics) audioTraceRef.current?.enable();
+            return json.claim.leaseId;
           }
         }
       } catch {
@@ -701,11 +710,13 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
 
   const approveDynamicSkillAction = useCallback(
     async (id: string, resumeRunId?: string) => {
+      const skill = dynamicSkills.find((entry) => entry.id === id || entry.skillId === id);
+      if (!skill) return;
       transitionTo(AssistantState.EXECUTING, 'Approving & verifying dynamic skill', true);
       const res = await fetch(`/api/skills/${encodeURIComponent(id)}/approve`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ activateImmediately: true, resumeRunId }),
+        body: JSON.stringify({ activateImmediately: true, resumeRunId, contentHash: skill.contentHash, updatedAt: skill.updatedAt }),
       });
       const json = (await res.json()) as {
         note?: string;
@@ -731,7 +742,7 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
         true,
       );
     },
-    [refreshAgentRuns, refreshDynamicSkills, refreshMemories, transitionTo],
+    [dynamicSkills, refreshAgentRuns, refreshDynamicSkills, refreshMemories, transitionTo],
   );
 
   const rejectDynamicSkillAction = useCallback(
@@ -1258,6 +1269,7 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
         const payload = JSON.parse((ev as MessageEvent).data) as {
           event?: LifecycleEventItem;
           lifecycle?: LifecycleSnapshot;
+          nativeOverlay?: boolean;
         };
         if (payload.lifecycle) {
           setLifecycleSnapshot(payload.lifecycle);
@@ -1265,12 +1277,13 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
         const item = payload.event;
         if (!item) return;
         setLifecycleEvents((prev) => [item, ...prev.slice(0, 29)]);
+        if (payload.nativeOverlay && !nativeOrb) return;
 
         if (item.type === 'wake_word_detected') {
           if (settingsRef.current.activationChimeEnabled) {
             playActivationChime();
           }
-          if (!micStreamRef.current && !settingsRef.current.micMuted) {
+          if (!micStreamRef.current && !micOpeningRef.current && (nativeOrb || !settingsRef.current.micMuted)) {
             void startMicrophoneRef.current?.();
           }
         } else if (
@@ -1280,7 +1293,7 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
           if (settingsRef.current.activationChimeEnabled) {
             playActivationChime();
           }
-          if (!micStreamRef.current) {
+          if (!micStreamRef.current && !micOpeningRef.current) {
             void startMicrophoneRef.current?.();
           }
         } else if (
@@ -1288,12 +1301,13 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
           item.type === 'sleep_command' ||
           item.type === 'power_suspend' ||
           item.type === 'mic_device_lost' ||
+          (item.type === 'lifecycle_state_changed' && item.metadata?.to === 'STANDBY') ||
           (item.type === 'tray_action' &&
             (item.metadata?.action === 'mute' ||
               item.metadata?.action === 'pause' ||
               item.metadata?.action === 'standby'))
         ) {
-          if (micStreamRef.current) {
+          if (micStreamRef.current || micOpeningRef.current) {
             stopMicrophoneRef.current?.(
               item.type === 'inactivity_timeout'
                 ? 'inactivity_timeout'
@@ -1360,18 +1374,6 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
     const handleBeforeUnload = () => {
       if (micStreamRef.current) {
         stopMicrophoneRef.current?.('manual');
-        if (navigator.sendBeacon) {
-          const blob = new Blob(
-            [
-              JSON.stringify({
-                action: 'release_browser_mic',
-                handBackToWakeWord: true,
-              }),
-            ],
-            { type: 'application/json' },
-          );
-          navigator.sendBeacon('/api/lifecycle/command', blob);
-        }
       }
     };
 
@@ -1390,7 +1392,7 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
       window.removeEventListener('offline', handleOffline);
       window.removeEventListener('beforeunload', handleBeforeUnload);
     };
-  }, [refreshCompanion]);
+  }, [refreshCompanion, nativeOrb]);
 
   const updateSettings = useCallback(async (patch: Partial<AssistantSettings>) => {
     setSettings((prev) => {
@@ -1623,10 +1625,14 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
 
   const approveAgentRun = useCallback(
     async (runId: string) => {
+      const expectedApproval = agentRuns.find((run) => run.id === runId)?.pendingApproval;
+      if (!expectedApproval) return;
       transitionTo(AssistantState.EXECUTING, 'Executing user-approved action', true);
       try {
         const res = await fetch(`/api/agent/runs/${encodeURIComponent(runId)}/approve`, {
           method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ expectedApproval }),
         });
         if (!res.ok) throw new Error('Failed to approve run.');
         const json = (await res.json()) as { item: AgentExecutionRunSummary };
@@ -1661,6 +1667,7 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
       }
     },
     [
+      agentRuns,
       refreshDocuments,
       refreshMemories,
       refreshMemoryMetrics,
@@ -1673,10 +1680,12 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
 
   const rejectAgentRun = useCallback(
     async (runId: string, reason?: string) => {
+      const expectedApproval = agentRuns.find((run) => run.id === runId)?.pendingApproval;
+      if (!expectedApproval) return;
       const res = await fetch(`/api/agent/runs/${encodeURIComponent(runId)}/reject`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ reason }),
+        body: JSON.stringify({ reason, expectedApproval }),
       });
       if (res.ok) {
         const json = (await res.json()) as { item: AgentExecutionRunSummary };
@@ -1684,7 +1693,7 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
         transitionTo(AssistantState.STANDBY, 'Action approval declined', true);
       }
     },
-    [transitionTo, upsertLocalRun],
+    [agentRuns, transitionTo, upsertLocalRun],
   );
 
   const cancelAgentRun = useCallback(
@@ -1897,12 +1906,13 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
       setInterimTranscript('');
 
       if (micProcessorRef.current) {
+        micProcessorRef.current.port.onmessage = null;
+        micProcessorRef.current.port.close();
         try {
           micProcessorRef.current.disconnect();
         } catch {
           // Ignore
         }
-        micProcessorRef.current.onaudioprocess = null;
         micProcessorRef.current = null;
       }
 
@@ -1934,19 +1944,21 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
       }
 
       setMicActive(false);
+      micAttemptRef.current++;
+      micOpeningRef.current = false;
+      setMicOpening(false);
 
       const leaseId = micLeaseIdRef.current;
       micLeaseIdRef.current = null;
-      void postLifecycleCommand('standby', {
+      audioTraceRef.current?.trace('mic_releasing', { reason, owned: Boolean(leaseId) });
+      audioTraceRef.current = null;
+      if (leaseId) void postLifecycleCommand('standby', {
         reason,
         leaseId,
         handBackToWakeWord: reason !== 'mic_lost',
       });
 
-      if (
-        stateRef.current === AssistantState.LISTENING ||
-        stateRef.current === AssistantState.SPEAKING
-      ) {
+      if (stateRef.current !== AssistantState.ERROR) {
         transitionTo(
           AssistantState.STANDBY,
           reason === 'inactivity_timeout'
@@ -1968,9 +1980,9 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
   const scheduleInactivityTimeout = useCallback(() => {
     clearInactivityTimer();
     const timeoutSec = settingsRef.current.inactivityTimeoutSeconds;
-    if (!micStreamRef.current || timeoutSec <= 0) return;
+    if (!micStreamRef.current || playerRef.current?.isPlaying() || timeoutSec <= 0) return;
     inactivityTimerRef.current = window.setTimeout(() => {
-      if (!micStreamRef.current) return;
+      if (!micStreamRef.current || playerRef.current?.isPlaying()) return;
       if (settingsRef.current.activationChimeEnabled) {
         playStandbyChime();
       }
@@ -2473,12 +2485,43 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
   );
 
   const toggleMicrophone = useCallback(async () => {
+    if (micOpeningRef.current) return;
     if (micActive || micStreamRef.current) {
       stopMicrophone('manual');
       return;
     }
 
+    const attempt = ++micAttemptRef.current;
+    const diagnostics = createAudioTrace(nativeOrb ? 'electron' : 'dashboard');
+    audioTraceRef.current = diagnostics;
+    micOpeningRef.current = true;
+    setMicOpening(true);
     cancelBrowserSynthesis();
+
+    if (nativeOrb) {
+      const [configured, currentSettings] = await Promise.all([
+        fetch('/api/system/capabilities', { signal: AbortSignal.timeout(5000) })
+          .then(async (response) => response.ok && (await response.json()).geminiConfigured === true)
+          .catch(() => false),
+        fetch('/api/settings', { signal: AbortSignal.timeout(5000) })
+          .then(async (response) => response.ok ? (await response.json()).settings as AssistantSettings : null)
+          .catch(() => null),
+      ]);
+      if (attempt !== micAttemptRef.current) return;
+      if (currentSettings) {
+        settingsRef.current = currentSettings;
+        setSettings(currentSettings);
+      }
+      if (!configured) {
+        const message = 'Configure a Gemini API key to start live voice.';
+        setLastError(message);
+        transitionTo(AssistantState.ERROR, message, true);
+        micOpeningRef.current = false;
+        setMicOpening(false);
+        await postLifecycleCommand('standby');
+        return;
+      }
+    }
 
     // If microphone was muted, explicit manual click unmutes cleanly
     if (settingsRef.current.micMuted) {
@@ -2487,15 +2530,30 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
     }
 
     // Coordinated ownership handoff barrier: release Windows Companion wake stream BEFORE opening browser mic
-    await postLifecycleCommand('claim_browser_mic', { force: true });
+    const leaseId = await postLifecycleCommand('claim_browser_mic', { force: true });
+    if (attempt !== micAttemptRef.current) {
+      if (leaseId && micAttemptRef.current === attempt + 1) {
+        void postLifecycleCommand('standby', { leaseId });
+      }
+      return;
+    }
+    if (!leaseId) {
+      const message = 'The voice channel is unavailable. Check Project X settings and companion status.';
+      setLastError(message);
+      transitionTo(AssistantState.ERROR, message, true);
+      micOpeningRef.current = false;
+      setMicOpening(false);
+      return;
+    }
+    micLeaseIdRef.current = leaseId;
+    diagnostics.trace('mic_lease_acquired');
 
     const mode = settingsRef.current.voiceMode;
-    const wsPath =
-      mode === 'live-voice'
-        ? `/ws/live?sessionId=${encodeURIComponent(sessionIdRef.current)}`
-        : '/ws/transcribe';
+    const wsRoute = mode === 'live-voice' ? '/ws/live' : '/ws/transcribe';
+    const wsParams = new URLSearchParams({ micLeaseId: leaseId });
+    if (mode === 'live-voice') wsParams.set('sessionId', sessionIdRef.current);
     const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${wsProtocol}//${window.location.host}${wsPath}`;
+    const wsUrl = `${wsProtocol}//${window.location.host}${wsRoute}?${wsParams}`;
 
     transitionTo(
       AssistantState.LISTENING,
@@ -2506,9 +2564,22 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
     );
     setTranscriptOpen(true);
 
+    let deviceTimeout: number | undefined;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const capture = navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 },
+      }).then((stream) => {
+        if (attempt !== micAttemptRef.current) stream.getTracks().forEach((track) => track.stop());
+        return stream;
+      });
+      const deadline = new Promise<never>((_resolve, reject) => {
+        deviceTimeout = window.setTimeout(() => reject(new Error('Microphone access timed out. Check Windows microphone permissions.')), 12000);
+      });
+      const stream = await Promise.race([capture, deadline]);
+      if (attempt !== micAttemptRef.current) return;
+      window.clearTimeout(deviceTimeout);
       micStreamRef.current = stream;
+      diagnostics.trace('mic_track_open');
 
       for (const track of stream.getTracks()) {
         track.onended = () => {
@@ -2530,40 +2601,66 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
 
       const inputCtx = new AudioContext({ sampleRate: 16000 });
       micCtxRef.current = inputCtx;
+      if (inputCtx.sampleRate !== 16000) throw new Error(`Unexpected capture sample rate: ${inputCtx.sampleRate} Hz.`);
+      await inputCtx.audioWorklet.addModule(new URL('../audio/micCaptureWorklet.js', import.meta.url));
+      if (attempt !== micAttemptRef.current) return;
+      diagnostics.trace('mic_worklet_ready');
+      const device = stream.getAudioTracks()[0]?.getSettings();
 
       const player = new GaplessPcmPlayer(
         (level) => {
           audioOutputLevelRef.current = level;
         },
         () => {
-          if (micStreamRef.current && stateRef.current === AssistantState.SPEAKING) {
+          if (playerRef.current !== player || !micStreamRef.current) return;
+          if (stateRef.current === AssistantState.SPEAKING) {
             transitionTo(AssistantState.LISTENING, 'Listening for follow-up', true);
-            if (settingsRef.current.continuousFollowUp) {
-              scheduleInactivityTimeout();
-            } else {
-              stopMicrophone('manual');
-            }
+          }
+          if (settingsRef.current.continuousFollowUp) {
+            scheduleInactivityTimeout();
+          } else {
+            stopMicrophone('manual');
           }
         },
+        diagnostics.trace,
       );
       playerRef.current = player;
 
       const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
+      let upstreamReady = false;
+      let captureSequence = 0;
+      scheduleInactivityTimeout();
       liveOutputBufferRef.current = '';
       liveInputBufferRef.current = '';
 
       ws.onmessage = (event) => {
+        if (ws !== wsRef.current) return;
         try {
           const msg = JSON.parse(event.data as string) as {
             type?: string;
             data?: string;
             text?: string;
             message?: string;
+            diagnostics?: boolean;
+            turn?: number;
+            sequence?: number;
+            sampleRate?: number;
           };
 
           if (msg.type === 'ready') {
+            upstreamReady = true;
+            if (msg.diagnostics) diagnostics.enable();
+            diagnostics.trace('mic_acquired', {
+              captureSampleRate: inputCtx.sampleRate,
+              deviceSampleRate: device?.sampleRate ?? 0,
+              echoCancellation: device?.echoCancellation === true,
+              noiseSuppression: device?.noiseSuppression === true,
+              channels: device?.channelCount ?? 0,
+            });
             setMicActive(true);
+            micOpeningRef.current = false;
+            setMicOpening(false);
             scheduleInactivityTimeout();
             transitionTo(
               AssistantState.LISTENING,
@@ -2573,6 +2670,7 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
               true,
             );
           } else if (msg.type === 'audio' && msg.data) {
+            diagnostics.trace('chunk_arrived', { turn: msg.turn ?? 0, sequence: msg.sequence ?? 0, chars: msg.data.length });
             clearInactivityTimer();
             if (stateRef.current !== AssistantState.SPEAKING) {
               transitionTo(
@@ -2581,11 +2679,22 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
                 true,
               );
             }
-            void player.enqueueBase64Pcm(msg.data);
+            void player.enqueueBase64Pcm(msg.data, msg.turn, msg.sequence, msg.sampleRate)
+              .catch(() => diagnostics.trace('playback_error', { turn: msg.turn ?? 0, sequence: msg.sequence ?? 0 }));
           } else if (msg.type === 'inputTranscript' && msg.text) {
             scheduleInactivityTimeout();
             liveInputBufferRef.current += msg.text;
             setInterimTranscript(liveInputBufferRef.current.trim());
+            if ((msg as { finished?: boolean }).finished) {
+              if (isNaturalSleepCommand(liveInputBufferRef.current.trim())) {
+                if (settingsRef.current.activationChimeEnabled) playStandbyChime();
+                stopMicrophone('sleep_command');
+                return;
+              }
+              if (stateRef.current === AssistantState.LISTENING) {
+                transitionTo(AssistantState.THINKING, 'Processing voice request', true);
+              }
+            }
           } else if (msg.type === 'outputTranscript' && msg.text) {
             liveOutputBufferRef.current += msg.text;
           } else if (msg.type === 'interimTranscript' && msg.text) {
@@ -2640,11 +2749,12 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
               stopMicrophone('sleep_command');
               return;
             }
-            if (!settingsRef.current.continuousFollowUp) {
+            const hasPlayback = player.finishTurn(msg.turn ?? 1) || player.isPlaying();
+            if (!hasPlayback && !settingsRef.current.continuousFollowUp) {
               stopMicrophone('manual');
               return;
             }
-            scheduleInactivityTimeout();
+            if (!hasPlayback) scheduleInactivityTimeout();
             void refreshMemories();
             void refreshMemoryMetrics();
           } else if (msg.type === 'toolCall') {
@@ -2658,13 +2768,16 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
             if (mStore === 'notes') void refreshNotes();
             if (mStore === 'documents') void refreshDocuments();
             if (mStore === 'files') void refreshUploadedFiles();
-          } else if (msg.type === 'approvalRequired') {
+          } else if (msg.type === 'approvalRequired' || msg.type === 'approvalResolved') {
             const runObj = (msg as { run?: AgentExecutionRunSummary }).run;
             if (runObj) upsertLocalRun(runObj);
           } else if (msg.type === 'interrupted') {
-            player.stopAll();
-            scheduleInactivityTimeout();
-            transitionTo(AssistantState.LISTENING, 'Voice output interrupted', true);
+            const applied = player.stopTurn(msg.turn ?? 1);
+            diagnostics.trace('interrupted', { turn: msg.turn ?? 0, stoppedPlayback: applied });
+            if (!player.isPlaying()) {
+              scheduleInactivityTimeout();
+              transitionTo(AssistantState.LISTENING, 'Voice output interrupted', true);
+            }
           } else if (msg.type === 'error') {
             const errMsg = msg.message || 'Live WebSocket connection error.';
             setLastError(errMsg);
@@ -2681,6 +2794,7 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
       };
 
       ws.onerror = () => {
+        if (ws !== wsRef.current) return;
         const msg = 'WebSocket connection error while streaming audio.';
         setLastError(msg);
         stopMicrophone('manual');
@@ -2688,31 +2802,36 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
       };
 
       ws.onclose = () => {
-        if (micStreamRef.current) {
+        if (ws === wsRef.current && micStreamRef.current) {
           stopMicrophone('manual');
         }
       };
 
       const source = inputCtx.createMediaStreamSource(stream);
-      const processor = inputCtx.createScriptProcessor(4096, 1, 1);
+      const processor = new AudioWorkletNode(inputCtx, 'ophion-mic-capture', {
+        channelCount: 1, channelCountMode: 'explicit',
+      });
       micProcessorRef.current = processor;
 
       source.connect(processor);
       processor.connect(inputCtx.destination);
 
-      processor.onaudioprocess = (e) => {
-        const inputData = e.inputBuffer.getChannelData(0);
+      processor.port.onmessage = (e: MessageEvent<Float32Array>) => {
+        if (attempt !== micAttemptRef.current || ws !== wsRef.current) return;
+        const inputData = e.data;
         const { base64, rms } = float32ToPcm16Base64(inputData);
         audioInputLevelRef.current = Math.min(1, rms * 5.0);
-        if (rms > 0.03) {
-          scheduleInactivityTimeout();
-        }
 
-        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-          wsRef.current.send(JSON.stringify({ audio: base64 }));
+        if (upstreamReady && ws.readyState === WebSocket.OPEN) {
+          diagnostics.trace('mic_frame', { sequence: ++captureSequence, frames: inputData.length,
+            rms: Number(rms.toFixed(4)), pendingBytes: ws.bufferedAmount });
+          ws.send(JSON.stringify({ audio: base64 }));
         }
       };
+      if (inputCtx.state === 'suspended') await inputCtx.resume();
     } catch (err) {
+      if (attempt !== micAttemptRef.current) return;
+      diagnostics.trace('mic_start_error', { error: err instanceof Error ? err.name : 'unknown' });
       const msg =
         err instanceof Error
           ? err.message
@@ -2724,10 +2843,17 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
       ]);
       stopMicrophone('mic_lost');
       transitionTo(AssistantState.ERROR, msg, true);
+    } finally {
+      window.clearTimeout(deviceTimeout);
+      if (attempt === micAttemptRef.current && !wsRef.current) {
+        micOpeningRef.current = false;
+        setMicOpening(false);
+      }
     }
   }, [
     clearInactivityTimer,
     micActive,
+    nativeOrb,
     postLifecycleCommand,
     refreshDocuments,
     refreshMemories,
@@ -2842,6 +2968,7 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
         cancelActiveRequest,
         transcribeUploadedAudio,
         micActive,
+        micOpening,
         toggleMicrophone,
         stopMicrophone,
         audioInputLevelRef,

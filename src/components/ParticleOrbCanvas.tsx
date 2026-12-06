@@ -3,7 +3,7 @@ import { useAssistant } from '../context/AssistantContext';
 import { OrbEngine } from '../visualizer/OrbEngine';
 import { STATE_PROFILES } from '../state/assistantMachine';
 
-export function ParticleOrbCanvas() {
+export function ParticleOrbCanvas({ transparent = false }: { transparent?: boolean }) {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<OrbEngine | null>(null);
   const [webglFailed, setWebglFailed] = useState(false);
@@ -14,17 +14,18 @@ export function ParticleOrbCanvas() {
     audioInputLevelRef,
     audioOutputLevelRef,
   } = useAssistant();
+  const lightweightMode = transparent || settings.lightweightMode;
 
   const liveSyncRef = useRef({
     state,
     geometryMode: settings.orbGeometry,
-    lightweightMode: settings.lightweightMode,
+    lightweightMode,
   });
 
   liveSyncRef.current = {
     state,
     geometryMode: settings.orbGeometry,
-    lightweightMode: settings.lightweightMode,
+    lightweightMode,
   };
 
   // Recreate WebGL engine only when lightweightMode changes (or initial mount)
@@ -43,13 +44,14 @@ export function ParticleOrbCanvas() {
         {
           state: liveSyncRef.current.state,
           geometryMode: liveSyncRef.current.geometryMode,
-          lightweightMode: settings.lightweightMode,
+          lightweightMode,
           audioInputLevel: audioInputLevelRef.current,
           audioOutputLevel: audioOutputLevelRef.current,
           reducedMotion,
         },
         () => setWebglFailed(true),
         () => setWebglFailed(false),
+        transparent,
       );
       engineRef.current = engine;
       setWebglFailed(false);
@@ -75,7 +77,7 @@ export function ParticleOrbCanvas() {
       engine?.dispose();
       engineRef.current = null;
     };
-  }, [settings.lightweightMode, audioInputLevelRef, audioOutputLevelRef]);
+  }, [lightweightMode, audioInputLevelRef, audioOutputLevelRef, transparent]);
 
   // Sync state machine and geometry mode into existing engine without recreating canvas
   useEffect(() => {
@@ -88,7 +90,7 @@ export function ParticleOrbCanvas() {
   const profile = STATE_PROFILES[state];
 
   return (
-    <div className="relative w-full h-full bg-black overflow-hidden">
+    <div className={`relative w-full h-full overflow-hidden ${transparent ? '' : 'bg-black'}`}>
       <div
         ref={mountRef}
         className="w-full h-full cursor-grab active:cursor-grabbing"
@@ -96,18 +98,18 @@ export function ParticleOrbCanvas() {
       />
 
       {webglFailed && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center bg-black text-center px-6">
+        <div className={`absolute inset-0 flex flex-col items-center justify-center text-center px-6 ${transparent ? '' : 'bg-black'}`}>
           <div className="w-44 h-44 rounded-full border border-white/20 flex items-center justify-center mb-6">
             <div className="w-28 h-28 rounded-full border border-white/35 flex items-center justify-center">
               <div className="w-12 h-12 rounded-full bg-white/80" />
             </div>
           </div>
-          <p className="text-xs font-mono tracking-widest text-zinc-400">
+          {!transparent && <><p className="text-xs font-mono tracking-widest text-zinc-400">
             {profile.label}
           </p>
           <p className="text-sm text-zinc-500 mt-2 max-w-sm">
             WebGL rendering is currently unavailable in this browser context.
-          </p>
+          </p></>}
         </div>
       )}
     </div>

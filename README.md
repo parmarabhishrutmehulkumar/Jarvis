@@ -19,44 +19,34 @@ Futuristic JARVIS-inspired personal AI assistant built with **React 19**, **Type
 
 ---
 
-## Running Locally on Windows 11 (Exported from Google AI Studio)
+## Native Windows 11 assistant
 
-Hosted cloud previews (e.g., Cloud Run / Google AI Studio container) cannot connect to your personal Windows laptop's loopback (`127.0.0.1:8765`). To enable live Windows control:
+Install Node.js 22.12+ and the 64-bit Python 3.11 launcher. From the repository root, run:
 
-### 1. Export & Install the Main App
-1. Export/download this repository from Google AI Studio as a ZIP and extract it on your Windows 11 PC.
-2. Copy `.env.example` to `.env` and fill in your `GEMINI_API_KEY` (and optional `GROQ_API_KEY`).
-3. Install Node.js dependencies (`Node 20+`):
-   ```powershell
-   npm install
-   ```
+```powershell
+npm.cmd ci
+npm.cmd run build
+.\windows-companion\setup.ps1 -ProviderKeys
+.\windows-companion\start-all.ps1
+```
 
-### 2. Set Up & Start the Secure Windows Companion
-1. Open PowerShell in `windows-companion/`:
-   ```powershell
-   cd windows-companion
-   .\setup.ps1
-   ```
-2. `setup.ps1` creates `.venv`, installs pinned dependencies (`FastAPI`, `Uvicorn`, `Pydantic`, `psutil`, `Pillow`, `mss`, `pytesseract`, `playwright`, `openpyxl`, `python-docx`, `pypdf`, `pywin32`, `uiautomation`, `openwakeword`, `sounddevice`, `pystray`, `pytest`), downloads the `"Hey Jarvis"` wake-word model (`scripts/setup_wakeword_model.py`), installs Playwright Chromium (`playwright install chromium`), and generates a random `COMPANION_SHARED_SECRET` inside `windows-companion/.env`.
-3. Optional for `win_local_ocr`: install **Tesseract OCR** on Windows (`winget install UB-Mannheim.TesseractOCR`) so `pytesseract` can extract screen text offline.
-4. Copy that exact secret into your root `.env` as:
-   ```env
-   WINDOWS_COMPANION_URL="http://127.0.0.1:8765"
-   WINDOWS_COMPANION_SECRET="<paste-secret-here>"
-   ```
-5. Launch both PROJECT X and the companion together in single-instance mode (runs under your normal Windows user account — no Administrator/UAC needed):
-   ```powershell
-   .\start-all.ps1 -Minimized
-   ```
-   *(Or run `.\start.ps1` for the companion alone and `npm run dev` in a second terminal.)*
-6. Optional: Register automatic background startup after Windows user login (`LeastPrivilege`, no UAC required):
-   ```powershell
-   .\register-startup.ps1
-   ```
-   *(Remove anytime with `.\unregister-startup.ps1`.)*
+Setup creates an isolated `.venv`, installs locked dependencies and wake-word assets, generates a shared companion secret, and prompts for provider keys without echoing them. Gemini is required for live voice. Groq is optional for text routing and fallback. The native tray starts with the orb hidden. Say **Hey Jarvis** or select **Activate Jarvis** in the tray. Drag the orb to reposition it. Say **Go to sleep** or select **Return to standby** to hide it.
 
-### 3. Verify Live Status
-Open `http://127.0.0.1:3000` (or click **Open Settings** in the system tray). The top bar will show **PC · ONLINE** and **WAKE · READY**, and **Settings → Always-Available Assistant & Windows Lifecycle** exposes wake-word sensitivity, inactivity timeouts, echo cooldown, mute/pause controls, and lifecycle diagnostics.
+The native app keeps conversation and settings data under `%APPDATA%\Project X\data`. It copies existing repository data on first launch.
+
+Drag the orb’s lower-right corner to resize it from 150 to 500 pixels. It starts at 320 pixels and saves its size and position. Approval requests appear in a separate desktop dialog beside the orb. Review the action and its parameters before choosing **Approve** or **Reject**. Dismissing the dialog or waiting two minutes denies the request.
+
+**Open dashboard** in the tray opens settings, the task history, and detailed approval views. **Open logs** opens the local service logs. Use `.\windows-companion\register-startup.ps1` to opt in to Windows logon startup and `.\windows-companion\unregister-startup.ps1` to remove it. Windows needs an interactive signed-in session for its tray, window, and microphone. Playwright uses an isolated Microsoft Edge session when bundled Chromium is absent. Tesseract is optional for offline OCR.
+
+## Standalone dashboard and companion development
+
+Run `.\windows-companion\start.ps1` and `npm.cmd run dev` in separate terminals, then open `http://127.0.0.1:3000`. Keep the native tray closed when running the standalone services. The app and companion use loopback by default. A hosted preview runs on a separate computer and cannot reach the Windows companion on your PC.
+
+The top bar reports the companion and wake-word status. **Settings → Always-Available Assistant & Windows Lifecycle** includes wake-word sensitivity, inactivity timeout, echo cooldown, mute and pause controls, and lifecycle diagnostics.
+
+### Live audio diagnostics
+
+Quit Project X before setting `$env:OPHION_AUDIO_DIAGNOSTICS = '1'` and launching it again. The tray’s **Open logs** action opens `server.log` and `audio-renderer.log`. For the standalone dashboard, look for `[ophion-audio]` in the browser’s developer console and in the server output. The trace records timestamps, PCM frame sizes and rates, capture levels, playback queue depth, underruns, Gemini activity and interruption events, and microphone handoffs. It excludes audio payloads, transcripts, and credentials.
 
 ---
 

@@ -229,7 +229,7 @@ test('Phase 10 Security Boundary: wake-word activation NEVER bypasses confirmati
   const highRiskCap: CapabilityDefinition = {
     name: 'delete_task',
     description: 'Delete a persistent task',
-    category: 'task',
+    category: 'tasks',
     inputSchema: { type: 'object', properties: { taskId: { type: 'string', description: 'ID' } }, required: ['taskId'] },
     outputDescription: 'Deleted',
     requiredPermissions: ['delete_task'],
@@ -244,7 +244,7 @@ test('Phase 10 Security Boundary: wake-word activation NEVER bypasses confirmati
   // Voice-initiated turns come through LLM/agent initiator, not direct UI click approval
   const decision = evaluatePermissionPolicy(highRiskCap, { taskId: 't1' }, {
     sessionId: 'voice-wake-session',
-    initiator: 'agent_step',
+    initiator: 'live_voice',
     approvalGranted: false,
   });
   assert.equal(decision.allowed, true);
@@ -259,7 +259,7 @@ test('Phase 10 Security Boundary: wake-word activation NEVER bypasses confirmati
   };
   const denied = evaluatePermissionPolicy(forbiddenCap, {}, {
     sessionId: 'voice-wake-session',
-    initiator: 'agent_step',
+    initiator: 'live_voice',
     approvalGranted: true,
   });
   assert.equal(denied.allowed, false);

@@ -326,15 +326,17 @@ class AuditDatabase:
         ts = int(time.time() * 1000)
         next_status = "approved" if approved else "rejected"
         with self._lock:
-            self._conn.execute(
+            write = self._conn.execute(
                 """
                 UPDATE pending_approvals
-                SET status = ?, resolved_at = ?
+                SET status = CASE WHEN created_at <= ? THEN 'rejected' ELSE ? END, resolved_at = ?
                 WHERE approval_id = ? AND status = 'pending'
                 """,
-                (next_status, ts, approval_id),
+                (ts - 120_000, next_status, ts, approval_id),
             )
             self._conn.commit()
+            if write.rowcount != 1:
+                return None
         return self.get_pending_approval(approval_id)
 
     def get_policy_map(self) -> Dict[str, Any]:

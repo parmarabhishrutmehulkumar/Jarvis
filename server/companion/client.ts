@@ -349,12 +349,13 @@ export class WindowsCompanionClient {
 
   private connectWebSocket(): void {
     if (!this.sessionToken) return;
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) return;
+    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) return;
 
     try {
       const wsBase = this.getBaseUrl().replace(/^http/i, 'ws');
-      const wsUrl = `${wsBase}/v1/ws?token=${encodeURIComponent(this.sessionToken)}`;
-      const socket = new WebSocket(wsUrl);
+      const socket = new WebSocket(`${wsBase}/v1/ws`, {
+        headers: { Authorization: `Bearer ${this.sessionToken}` },
+      });
       this.ws = socket;
 
       socket.on('message', (raw) => {
@@ -1133,6 +1134,9 @@ export class WindowsCompanionClient {
           method: 'GET',
           skipAuth: true,
           timeoutMs: 2500,
+        }).then(async () => {
+          if (!this.ws && Date.now() >= this.tokenExpiresAt - 30_000) await this.authenticate();
+          this.connectWebSocket();
         }).catch((err) => {
           this.markDisconnected(
             err instanceof Error ? err.message : 'Companion heartbeat lost',

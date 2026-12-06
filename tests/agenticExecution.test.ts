@@ -45,6 +45,7 @@ import {
   rollbackAgentRun,
 } from '../server/agent/orchestrator.ts';
 import { executeLiveVoiceToolCalls } from '../server/gemini.ts';
+import { approvalKey, APPROVAL_TTL_MS } from '../server/agent/approval.ts';
 import type { AgentExecutionRun } from '../server/agent/types.ts';
 
 const createdTaskIds = new Set<string>();
@@ -385,18 +386,69 @@ describe('Phase 5: Agentic Intelligence & Autonomous Execution', () => {
     };
     await upsertAgentRun(pendingRun);
 
+    const expired = structuredClone(pendingRun);
+    expired.id = crypto.randomUUID();
+    createdRunIds.add(expired.id);
+    expired.pendingApproval!.requestedAt = new Date(Date.now() - APPROVAL_TTL_MS - 1000).toISOString();
+    await upsertAgentRun(expired);
+    assert.equal((await approveAgentRun(expired.id, undefined, approvalKey(expired.pendingApproval)))?.state, 'CANCELLED');
+
+    const staleKey = approvalKey({ ...pendingRun.pendingApproval, args: { id: 'another-task' } });
+    await assert.rejects(() => approveAgentRun(runId, undefined, staleKey), /no longer pending/);
+    const drifted = structuredClone(pendingRun);
+    drifted.plan[0].args = { id: 'another-task' };
+    await upsertAgentRun(drifted);
+    await assert.rejects(() => approveAgentRun(runId, undefined, approvalKey(pendingRun.pendingApproval)), /action or permission scope/);
+    await upsertAgentRun(pendingRun);
+
+    const cancelledId = crypto.randomUUID();
+    createdRunIds.add(cancelledId);
+    await upsertAgentRun({ ...pendingRun, id: cancelledId });
+    await cancelAgentRun(cancelledId);
+    await assert.rejects(() => approveAgentRun(cancelledId, undefined, approvalKey(pendingRun.pendingApproval)), /no longer pending/);
+
     // Test rejection path on a cloned run first
     const rejectRunId = crypto.randomUUID();
     createdRunIds.add(rejectRunId);
     await upsertAgentRun({ ...pendingRun, id: rejectRunId });
-    const rejected = await rejectAgentRun(rejectRunId, 'Not yet');
+    const rejected = await rejectAgentRun(rejectRunId, 'Not yet', undefined, approvalKey(pendingRun.pendingApproval));
     assert.equal(rejected?.state, 'CANCELLED');
     assert.equal((await listTasks()).some((t) => t.id === task.id), true);
 
     // Now test approval path
-    const approved = await approveAgentRun(runId);
-    assert.equal(approved?.state, 'COMPLETED');
+    const key = approvalKey(pendingRun.pendingApproval);
+    const decisions = await Promise.allSettled([approveAgentRun(runId, undefined, key), approveAgentRun(runId, undefined, key)]);
+    assert.equal(decisions[0].status === 'fulfilled' && decisions[0].value?.state, 'COMPLETED');
+    assert.equal(decisions[1].status, 'rejected');
+    await assert.rejects(() => approveAgentRun(runId, undefined, key), /no longer pending/);
     assert.equal((await listTasks()).some((t) => t.id === task.id), false);
+  });
+
+  it('reports explicit denial back to a waiting Live tool call without running it', async () => {
+    const task = await createTask({ title: 'Keep this voice approval test task', notes: '', priority: 'low' });
+    createdTaskIds.add(task.id);
+    let pending!: AgentExecutionRun;
+    let published!: () => void;
+    const publishedApproval = new Promise<void>((resolve) => { published = resolve; });
+    const replies: Record<string, unknown>[] = [];
+    const operation = executeLiveVoiceToolCalls({
+      functionCalls: [{ id: 'denied-call', name: 'delete_task', args: { id: task.id } }],
+      sessionId: 'voice-approval-denial', approvalSignal: () => new AbortController().signal,
+      notifyClient: (message) => {
+        if (message.type !== 'approvalRequired') return;
+        pending = message.run as AgentExecutionRun;
+        createdRunIds.add(pending.id);
+        published();
+      },
+      sendToolResponse: ({ functionResponses }) => { replies.push(...functionResponses.map(({ response }) => response)); },
+    });
+    await publishedApproval;
+    assert.equal(replies.length, 0);
+    await rejectAgentRun(pending.id, 'User declined the voice request.', undefined, approvalKey(pending.pendingApproval));
+    await operation;
+    assert.equal(replies[0].status, 'CANCELLED');
+    assert.equal(replies[0].ok, false);
+    assert.equal((await listTasks()).some((entry) => entry.id === task.id), true);
   });
 
   it('7. supports bounded tool failure handling, timeout bounds, and replan cap', async () => {

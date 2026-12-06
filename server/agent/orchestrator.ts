@@ -42,6 +42,8 @@ import {
 } from '../skills/manager.ts';
 import { probeSandboxAvailability } from '../skills/sandbox.ts';
 import { verifySkillApprovalIntegrity } from '../skills/validator.ts';
+import type { DynamicSkillRecord } from '../skills/types.ts';
+import { approvalExpiresAt, approvalKey, ApprovalConflict } from './approval.ts';
 import {
   diagnoseFailure,
   selectAlternativeCapability,
@@ -70,6 +72,7 @@ import type {
   AgentToolObservation,
   CompanionEnvironmentSnapshot,
   ToolMutationTarget,
+  PendingApprovalRequest,
 } from './types.ts';
 
 export type ProviderId = 'gemini' | 'groq';
@@ -979,9 +982,10 @@ async function runStepLoop(params: {
   registry: CapabilityRegistry;
   signal: AbortSignal;
   callbacks?: AgentOrchestratorCallbacks;
-  approvedStepId?: string;
+  approvedStep?: Pick<PendingApprovalRequest, 'stepId' | 'toolName' | 'args'> & Partial<Pick<PendingApprovalRequest, 'riskLevel' | 'requiredPermissions'>>;
 }): Promise<AgentExecutionRun> {
   const { run, registry, signal, callbacks } = params;
+  let approval = params.approvedStep;
   const startedMs = Date.now();
   let toolCallsUsed = run.observations.length;
   const failedActionSignatures = new Set<string>();
@@ -1027,15 +1031,17 @@ async function runStepLoop(params: {
     const completedSteps = run.plan
       .slice(0, run.currentStepIndex)
       .filter((s) => s.status === 'verified');
-    let effectiveArgs = resolveTemplatePlaceholders(step.args, completedSteps);
-    effectiveArgs = await refineStepArgsFromObservations({
-      run,
-      step: { ...step, args: effectiveArgs },
-      completedSteps,
-      registry,
-      signal,
-    });
-    step.args = effectiveArgs;
+    const scope = { stepId: step.stepId, toolName: step.toolName, args: step.args };
+    const approvedScope = approval;
+    approval = undefined;
+    const matchesAction = Boolean(approvedScope && approvedScope.stepId === scope.stepId &&
+      approvedScope.toolName === scope.toolName && approvalKey(approvedScope.args) === approvalKey(scope.args));
+    if (!matchesAction) {
+      const args = resolveTemplatePlaceholders(step.args, completedSteps);
+      step.args = await refineStepArgsFromObservations({
+        run, step: { ...step, args }, completedSteps, registry, signal,
+      });
+    }
     step.idempotencyKey =
       step.idempotencyKey ??
       computeActionIdempotencyKey(run.id, step.stepId, step.toolName, step.args);
@@ -1056,7 +1062,20 @@ async function runStepLoop(params: {
     });
     callbacks?.onToolCall?.({ name: step.toolName, args: step.args });
 
-    const approvalGranted = params.approvedStepId === step.stepId;
+    if (await checkCancelled()) return run;
+    const cap = registry.get(step.toolName);
+    const scopeMatches = !approvedScope?.requiredPermissions ||
+      (cap && cap.riskLevel === approvedScope.riskLevel && approvalKey([...cap.requiredPermissions].sort()) ===
+        approvalKey([...approvedScope.requiredPermissions].sort()));
+    if (matchesAction && !scopeMatches) {
+      run.state = 'CANCELLED';
+      step.status = 'cancelled';
+      run.error = run.finalSummary = 'The approved permission scope changed before execution.';
+      run.completedAt = new Date().toISOString();
+      await persistRunProgress(run, callbacks);
+      return run;
+    }
+    const approvalGranted = matchesAction && scopeMatches;
     const actionSig = `${step.toolName}::${JSON.stringify(step.args)}`;
     const governed: GovernedExecutionResult = await registry.executeWithGovernance(
       step.toolName,
@@ -1422,11 +1441,9 @@ async function runStepLoop(params: {
   run.verificationSummary = run.observations
     .map((o) => `${o.toolName}: ${o.verificationEvidence}`)
     .join(' | ');
-  run.finalSummary = await synthesizeFinalRunSummary({
-    run,
-    language: run.language as LanguageProfile,
-    signal,
-  });
+  run.finalSummary = params.approvedStep
+    ? run.observations.filter((entry) => entry.verificationPassed).map((entry) => entry.summary).join('\n')
+    : await synthesizeFinalRunSummary({ run, language: run.language as LanguageProfile, signal });
   run.state = 'COMPLETED';
   run.completedAt = new Date().toISOString();
   run.latencyMs += Date.now() - startedMs;
@@ -1765,7 +1782,10 @@ export async function runAgenticObjective(params: {
           run.pendingApproval = {
             stepId: 'skill_acquisition',
             toolName: staged.skillId,
-            args: { version: staged.version, type: staged.manifest.implementationType },
+            args: {
+              version: staged.version, type: staged.manifest.implementationType,
+              contentHash: staged.contentHash, inputs: skillExecutionInputs(staged, run.objective),
+            },
             riskLevel: staged.manifest.riskLevel,
             requiredPermissions: staged.manifest.requiredPermissions,
             reason: `Proposed new capability "${staged.manifest.name}" (${staged.skillId}) passed static validation and isolated dry-run tests. Approve in Skills or Tasks to activate and resume.`,
@@ -1943,21 +1963,32 @@ export async function runAgenticObjective(params: {
 export async function approveAgentRun(
   runId: string,
   registry: CapabilityRegistry = defaultCapabilityRegistry,
+  expectedKey?: string,
 ): Promise<AgentExecutionRun | null> {
-  const existing = await getAgentRun(runId);
-  if (!existing) return null;
-  if (existing.state !== 'AWAITING_APPROVAL' || !existing.pendingApproval) {
-    return existing;
+  return resolveAgentApproval(runId, expectedKey, (run) => executeApprovedAgentRun(run, registry));
+}
+
+async function executeApprovedAgentRun(existing: AgentExecutionRun, registry: CapabilityRegistry) {
+  const runId = existing.id;
+  const pending = existing.pendingApproval!;
+  if (approvalExpiresAt(pending.requestedAt) <= Date.now()) {
+    return declineAgentRun(existing, 'Approval expired.', registry);
   }
+  if (cancelledRunIds.has(runId)) throw new ApprovalConflict('This operation was cancelled.');
 
   if (
-    existing.pendingApproval.stepId === 'skill_acquisition' &&
+    pending.stepId === 'skill_acquisition' &&
     existing.proposedSkillRecordId
   ) {
+    const inputs = pending.args.inputs;
+    if (!inputs || typeof inputs !== 'object' || Array.isArray(inputs)) {
+      throw new ApprovalConflict('This skill request needs a new approval with its exact inputs.');
+    }
     const approved = await approveDynamicSkill(existing.proposedSkillRecordId, {
       approvedBy: 'local_user',
       activateImmediately: true,
       registry,
+      expectedContentHash: typeof pending.args.contentHash === 'string' ? pending.args.contentHash : '',
     });
     if (!approved.activated) {
       const updated = structuredClone(existing);
@@ -1973,21 +2004,31 @@ export async function approveAgentRun(
     const resumed = await resumeObjectiveWithApprovedSkill({
       runId: existing.id,
       skillIdOrRecordId: approved.skill.id,
+      inputArgs: inputs as Record<string, unknown>,
       registry,
     });
     return resumed.run ?? existing;
   }
 
+  const step = existing.plan[existing.currentStepIndex];
+  const cap = registry.get(pending.toolName);
+  if (!step || step.status !== 'awaiting_approval' || step.stepId !== pending.stepId || step.toolName !== pending.toolName ||
+      approvalKey(step.args) !== approvalKey(pending.args) || !cap || cap.riskLevel !== pending.riskLevel ||
+      approvalKey([...cap.requiredPermissions].sort()) !== approvalKey([...pending.requiredPermissions].sort())) {
+    throw new ApprovalConflict('The action or permission scope has changed. Request a new approval.');
+  }
   const controller = new AbortController();
   activeRunControllers.set(runId, controller);
-  const approvedStepId = existing.pendingApproval.stepId;
+  const approvedStepId = pending.stepId;
 
   try {
+    const claimed = { ...existing, state: 'EXECUTING' as const, pendingApproval: null };
+    await upsertAgentRun(claimed, approvalKey(pending));
     const updated = await runStepLoop({
-      run: structuredClone(existing),
+      run: structuredClone(claimed),
       registry,
       signal: controller.signal,
-      approvedStepId,
+      approvedStep: pending,
     });
     if (updated.state === 'COMPLETED') {
       await recordCompletedTurn({
@@ -2005,14 +2046,36 @@ export async function approveAgentRun(
   }
 }
 
+const resolvingApprovals = new Set<string>();
+
+async function resolveAgentApproval(runId: string, expectedKey: string | undefined,
+  resolve: (run: AgentExecutionRun) => Promise<AgentExecutionRun>): Promise<AgentExecutionRun | null> {
+  if (resolvingApprovals.has(runId)) throw new ApprovalConflict('This approval is being resolved.');
+  resolvingApprovals.add(runId);
+  try {
+    const run = await getAgentRun(runId);
+    if (!run) return null;
+    if (run.state !== 'AWAITING_APPROVAL' || !run.pendingApproval ||
+        (expectedKey !== undefined && expectedKey !== approvalKey(run.pendingApproval))) {
+      throw new ApprovalConflict('This approval is no longer pending.');
+    }
+    return await resolve(run);
+  } finally {
+    resolvingApprovals.delete(runId);
+  }
+}
+
 export async function rejectAgentRun(
   runId: string,
   reason?: string,
   registry: CapabilityRegistry = defaultCapabilityRegistry,
+  expectedKey?: string,
 ): Promise<AgentExecutionRun | null> {
-  const existing = await getAgentRun(runId);
-  if (!existing) return null;
-  if (existing.state !== 'AWAITING_APPROVAL') return existing;
+  return resolveAgentApproval(runId, expectedKey, (run) => declineAgentRun(run, reason, registry));
+}
+
+async function declineAgentRun(existing: AgentExecutionRun, reason: string | undefined,
+  registry: CapabilityRegistry): Promise<AgentExecutionRun> {
 
   if (
     existing.pendingApproval?.stepId === 'skill_acquisition' &&
@@ -2035,11 +2098,10 @@ export async function rejectAgentRun(
   updated.pendingApproval = null;
   updated.state = 'CANCELLED';
   updated.error = reason || 'User declined approval for consequential action.';
-  updated.finalSummary =
-    'Execution halted: user declined approval for the requested high-risk action.';
+  updated.finalSummary = reason || 'Execution halted: user declined approval for the requested action.';
   updated.completedAt = new Date().toISOString();
   updated.updatedAt = new Date().toISOString();
-  await upsertAgentRun(updated);
+  await upsertAgentRun(updated, approvalKey(existing.pendingApproval));
   return updated;
 }
 
@@ -2059,6 +2121,13 @@ export async function cancelAgentRun(
     existing.state === 'CANCELLED'
   ) {
     return existing;
+  }
+
+  if (existing.pendingApproval?.stepId === 'skill_acquisition' && existing.proposedSkillRecordId) {
+    const skill = await getDynamicSkill(existing.proposedSkillRecordId);
+    if (skill?.status === 'AWAITING_APPROVAL' && skill.contentHash === existing.pendingApproval.args.contentHash) {
+      await rejectDynamicSkill(skill.id, 'Originating operation cancelled.', defaultCapabilityRegistry, skill);
+    }
   }
 
   const updated = structuredClone(existing);
@@ -2248,6 +2317,15 @@ export async function resumeAgentRunFromCheckpoint(
  * Verifies user approval integrity (SHA-256 hash match) and blocks unapproved or
  * non-sandboxed executable skills strictly.
  */
+function skillExecutionInputs(skill: DynamicSkillRecord, objective: string, input?: Record<string, unknown>) {
+  const args: Record<string, unknown> = input ? { ...input } : { topic: objective.slice(0, 200) };
+  if (skill.manifest.inputSchema.properties.expression && !('expression' in args)) {
+    const mathMatch = objective.match(/[\d(][\d+\-*/().\s%]+/);
+    if (mathMatch) args.expression = mathMatch[0].trim();
+  }
+  return args;
+}
+
 export async function resumeObjectiveWithApprovedSkill(params: {
   runId: string;
   skillIdOrRecordId: string;
@@ -2287,15 +2365,7 @@ export async function resumeObjectiveWithApprovedSkill(params: {
     };
   }
 
-  const stepArgs: Record<string, unknown> =
-    params.inputArgs ?? { topic: run.objective.slice(0, 200) };
-  if (
-    skill.manifest.inputSchema.properties.expression &&
-    !('expression' in stepArgs)
-  ) {
-    const mathMatch = run.objective.match(/[\d(][\d+\-*/().\s%]+/);
-    if (mathMatch) stepArgs.expression = mathMatch[0].trim();
-  }
+  const stepArgs = skillExecutionInputs(skill, run.objective, params.inputArgs);
 
   const updated = structuredClone(run);
   const step: AgentPlanStep = {
@@ -2323,7 +2393,7 @@ export async function resumeObjectiveWithApprovedSkill(params: {
       run: updated,
       registry,
       signal: controller.signal,
-      approvedStepId: step.stepId,
+      approvedStep: { stepId: step.stepId, toolName: step.toolName, args: step.args },
     });
     if (completedRun.state === 'COMPLETED') {
       await recordCompletedTurn({

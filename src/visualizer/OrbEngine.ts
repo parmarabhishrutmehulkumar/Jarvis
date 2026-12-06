@@ -272,6 +272,7 @@ export class OrbEngine {
     initialRefs: OrbLiveRefs,
     onContextLost?: () => void,
     onContextRestored?: () => void,
+    transparent = false,
   ) {
     this.container = container;
     this.liveRefs = initialRefs;
@@ -283,8 +284,8 @@ export class OrbEngine {
 
     this.renderer = new THREE.WebGLRenderer({
       antialias: !this.isSoftwareGl && !this.lightweight,
-      powerPreference: 'high-performance',
-      alpha: false,
+      powerPreference: transparent ? 'low-power' : 'high-performance',
+      alpha: transparent,
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -292,7 +293,7 @@ export class OrbEngine {
     const pixelRatio = this.getTargetPixelRatio();
     this.renderer.setPixelRatio(pixelRatio);
     this.renderer.setSize(width, height);
-    this.renderer.setClearColor(0x000000, 1);
+    this.renderer.setClearColor(0x000000, transparent ? 0 : 1);
 
     this.renderer.domElement.style.display = 'block';
     this.renderer.domElement.style.width = '100%';
@@ -300,10 +301,15 @@ export class OrbEngine {
     container.appendChild(this.renderer.domElement);
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x000000);
+    if (!transparent) this.scene.background = new THREE.Color(0x000000);
     this.scene.fog = new THREE.FogExp2(0x000000, 0.042);
 
     this.camera = new THREE.PerspectiveCamera(42, width / height, 0.1, 100);
+    if (transparent) {
+      // Keep the native rings inside the square frame at peak audio expansion.
+      this.camera.zoom = 0.90;
+      this.camera.updateProjectionMatrix();
+    }
     this.camera.position.set(0, 0, 5.4);
 
     // Procedural studio environment for silver gimbal reflections

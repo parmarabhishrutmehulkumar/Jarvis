@@ -12,6 +12,7 @@ import {
   deleteTask,
   deleteUploadedFile,
   getAgentRun,
+  getDynamicSkill,
   getGeneratedDocument,
   getSettings,
   listAgentRuns,
@@ -35,6 +36,8 @@ import {
   resumeObjectiveWithApprovedSkill,
   rollbackAgentRun,
 } from './server/agent/orchestrator.ts';
+import { approvalExpiresAt, approvalKey, ApprovalConflict } from './server/agent/approval.ts';
+import { getDesktopApprovals, resolveDesktopApproval } from './server/agent/desktopApprovals.ts';
 import {
   approveDynamicSkill,
   composeOrGenerateAndStageSkill,
@@ -137,6 +140,20 @@ function writeSseEvent(
 
 async function startServer() {
   const app = express();
+  const desktopToken = process.env.PROJECT_X_DESKTOP_TOKEN;
+  const host = process.env.PROJECT_X_BIND_HOST ?? '127.0.0.1';
+  const localHosts = new Set([`127.0.0.1:${PORT}`, `localhost:${PORT}`, `[::1]:${PORT}`]);
+  const isTrustedLocalRequest = (request: http.IncomingMessage) => {
+    const requestHost = request.headers.host ?? '';
+    return localHosts.has(requestHost) &&
+      (!request.headers.origin || request.headers.origin === `http://${requestHost}`);
+  };
+  if (host === '127.0.0.1') {
+    app.use((req, res, next) => {
+      if (isTrustedLocalRequest(req)) next();
+      else res.sendStatus(403);
+    });
+  }
   app.use(express.json({ limit: '16mb' }));
   await syncApprovedSkillsToRegistry(defaultCapabilityRegistry);
 
@@ -160,9 +177,7 @@ async function startServer() {
   const lockStatus = await processLock.acquire();
   defaultLifecycleCoordinator.setSingleInstanceLockActive(lockStatus.acquired);
   if (!lockStatus.acquired) {
-    console.warn(
-      `[lifecycle] Another PROJECT X server instance appears active (pid=${lockStatus.existingPid}); proceeding cautiously on configured port.`,
-    );
+    throw new Error(`Another PROJECT X server instance is active (pid=${lockStatus.existingPid}).`);
   }
 
   const unsubscribeCompanionLifecycle = defaultCompanionClient.subscribe((ev) => {
@@ -248,6 +263,9 @@ async function startServer() {
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, service: 'project-x' });
+  });
+  app.get('/api/desktop/ready', (req, res) => {
+    res.sendStatus(desktopToken && req.get('X-Project-X-Desktop') === desktopToken ? 204 : 404);
   });
 
   app.get('/api/system/capabilities', (_req, res) => {
@@ -1356,26 +1374,49 @@ async function startServer() {
   });
 
   app.post('/api/agent/runs/:id/approve', async (req, res) => {
-    const run = await approveAgentRun(req.params.id);
-    if (!run) {
-      res.status(404).json({ error: 'Agent execution run not found.' });
-      return;
+    try {
+      if (!req.body?.expectedApproval) throw new ApprovalConflict('Review the pending action before approving.');
+      const run = await approveAgentRun(req.params.id, undefined, approvalKey(req.body.expectedApproval));
+      if (!run) return res.status(404).json({ error: 'Agent execution run not found.' });
+      res.json({ item: run });
+    } catch (error) {
+      res.status(error instanceof ApprovalConflict ? 409 : 500).json({ error: error instanceof Error ? error.message : 'Approval failed.' });
     }
-    res.json({ item: run });
   });
 
   app.post('/api/agent/runs/:id/reject', async (req, res) => {
-    const body = (req.body ?? {}) as { reason?: unknown };
+    const body = (req.body ?? {}) as { reason?: unknown; expectedApproval?: unknown };
     const reason =
       typeof body.reason === 'string' && body.reason.trim()
         ? body.reason.trim().slice(0, 240)
         : undefined;
-    const run = await rejectAgentRun(req.params.id, reason);
-    if (!run) {
-      res.status(404).json({ error: 'Agent execution run not found.' });
-      return;
+    try {
+      if (!body.expectedApproval) throw new ApprovalConflict('Review the pending action before rejecting.');
+      const run = await rejectAgentRun(req.params.id, reason, undefined, approvalKey(body.expectedApproval));
+      if (!run) return res.status(404).json({ error: 'Agent execution run not found.' });
+      res.json({ item: run });
+    } catch (error) {
+      res.status(error instanceof ApprovalConflict ? 409 : 500).json({ error: error instanceof Error ? error.message : 'Rejection failed.' });
     }
-    res.json({ item: run });
+  });
+
+  app.get('/api/desktop/approvals', async (req, res) => {
+    if (!desktopToken || req.get('X-Project-X-Desktop') !== desktopToken) return res.sendStatus(403);
+    try { res.json({ items: await getDesktopApprovals() }); }
+    catch { res.status(503).json({ error: 'Approval queue unavailable.' }); }
+  });
+
+  app.post('/api/desktop/approvals/:kind/:id', async (req, res) => {
+    if (!desktopToken || req.get('X-Project-X-Desktop') !== desktopToken) return res.sendStatus(403);
+    const { key, approved, reason } = req.body ?? {};
+    if (typeof key !== 'string' || typeof approved !== 'boolean') return res.sendStatus(400);
+    try {
+      const result = await resolveDesktopApproval(req.params.kind, req.params.id, key, approved,
+        typeof reason === 'string' ? reason.slice(0, 240) : undefined);
+      res.json({ result });
+    } catch (error) {
+      res.status(error instanceof ApprovalConflict ? 409 : 503).json({ error: error instanceof Error ? error.message : 'Approval unavailable.' });
+    }
   });
 
   app.post('/api/agent/runs/:id/cancel', async (req, res) => {
@@ -1509,12 +1550,14 @@ async function startServer() {
 
     writeSseEvent(res, 'snapshot', {
       lifecycle: defaultLifecycleCoordinator.getSnapshot(),
+      nativeOverlay: Boolean(desktopToken),
     });
 
     const unsubscribe = defaultLifecycleCoordinator.subscribe((event) => {
       writeSseEvent(res, 'lifecycle_event', {
         event,
         lifecycle: defaultLifecycleCoordinator.getSnapshot(),
+        nativeOverlay: Boolean(desktopToken),
       });
     });
 
@@ -1530,6 +1573,15 @@ async function startServer() {
     });
   });
 
+  let issuedBrowserLease: string | null = null;
+  let microphoneHandoff = false;
+  let activeVoiceSocket: { socket: import('ws').WebSocket; lease: string } | null = null;
+  const traceMic = (event: string, owner: string) => {
+    if (process.env.OPHION_AUDIO_DIAGNOSTICS === '1') {
+      console.debug('[ophion-audio] ' + JSON.stringify({ timestamp: new Date().toISOString(),
+        surface: 'lifecycle', event, owner }));
+    }
+  };
   app.post('/api/lifecycle/command', async (req, res) => {
     const body = (req.body ?? {}) as {
       action?: unknown;
@@ -1548,13 +1600,15 @@ async function startServer() {
     switch (action) {
       case 'activate': {
         const snap = defaultLifecycleCoordinator.activateManual(source);
-        await defaultCompanionClient.sendLifecycleCommand('release_mic', {
-          reason: 'Browser live conversation activated',
-        });
         res.json({ ok: true, lifecycle: snap });
         return;
       }
       case 'standby': {
+        if (typeof body.leaseId === 'string' &&
+            body.leaseId !== defaultLifecycleCoordinator.getSnapshot().micLeaseId) {
+          res.status(409).json({ error: 'The microphone lease has changed.' });
+          return;
+        }
         const reasonRaw =
           body.reason === 'inactivity_timeout' ||
           body.reason === 'sleep_command' ||
@@ -1565,6 +1619,7 @@ async function startServer() {
           reasonRaw,
           typeof body.source === 'string' ? body.source.slice(0, 120) : undefined,
         );
+        traceMic('mic_standby', snap.micOwner);
         await defaultCompanionClient.sendLifecycleCommand('standby', {
           reason: reasonRaw,
           handBackMic: snap.micOwner === 'companion_wake_word',
@@ -1599,18 +1654,44 @@ async function startServer() {
         return;
       }
       case 'claim_browser_mic': {
-        await defaultCompanionClient.sendLifecycleCommand('release_mic', {
-          reason: 'Browser live audio requesting exclusive microphone lease',
-        });
-        const claim = defaultLifecycleCoordinator.claimMicOwnership('browser_live_audio', {
-          force: body.force === true,
-          reason: 'Browser live audio session claimed microphone.',
-        });
-        res.status(claim.granted ? 200 : 409).json({
-          ok: claim.granted,
-          claim,
-          lifecycle: defaultLifecycleCoordinator.getSnapshot(),
-        });
+        if (desktopToken && req.get('X-Project-X-Desktop') !== desktopToken) {
+          res.status(403).json({ error: 'The native orb owns the voice channel.' });
+          return;
+        }
+        const initial = defaultLifecycleCoordinator.getSnapshot();
+        if (microphoneHandoff || (issuedBrowserLease && issuedBrowserLease === initial.micLeaseId)) {
+          traceMic('mic_claim_blocked', initial.micOwner);
+          res.status(409).json({ error: 'A voice session already owns the microphone.' });
+          return;
+        }
+        microphoneHandoff = true;
+        traceMic('mic_claim_requested', initial.micOwner);
+        try {
+          const connected = defaultCompanionClient.isConnected();
+          const released = await defaultCompanionClient.sendLifecycleCommand('release_mic', {
+            reason: 'Browser live audio requesting exclusive microphone lease',
+          });
+          if (connected && !released) {
+            const standby = defaultLifecycleCoordinator.enterStandby('manual', 'Microphone handoff failed.');
+            traceMic('mic_handoff_failed', standby.micOwner);
+            res.status(503).json({ error: 'The Windows companion did not release the microphone.' });
+            return;
+          }
+          const claim = defaultLifecycleCoordinator.claimMicOwnership('browser_live_audio', {
+            force: body.force === true,
+            reason: 'Browser live audio session claimed microphone.',
+          });
+          if (claim.granted) issuedBrowserLease = claim.leaseId;
+          traceMic('mic_claim_result', claim.owner);
+          res.status(claim.granted ? 200 : 409).json({
+            ok: claim.granted,
+            claim,
+            audioDiagnostics: process.env.OPHION_AUDIO_DIAGNOSTICS === '1',
+            lifecycle: defaultLifecycleCoordinator.getSnapshot(),
+          });
+        } finally {
+          microphoneHandoff = false;
+        }
         return;
       }
       case 'release_browser_mic': {
@@ -1619,6 +1700,7 @@ async function startServer() {
           leaseId: typeof body.leaseId === 'string' ? body.leaseId : undefined,
           handBackToWakeWord: handBack,
         });
+        traceMic('mic_released', snap.micOwner);
         if (handBack && snap.micOwner === 'companion_wake_word') {
           await defaultCompanionClient.sendLifecycleCommand('acquire_mic', {});
         }
@@ -1886,11 +1968,21 @@ async function startServer() {
         activateImmediately?: unknown;
         resumeRunId?: unknown;
         inputArgs?: unknown;
+        contentHash?: unknown;
+        updatedAt?: unknown;
       };
+      const skill = await getDynamicSkill(req.params.id);
+      if (!skill || skill.status !== 'AWAITING_APPROVAL' || skill.contentHash !== body.contentHash ||
+          skill.updatedAt !== body.updatedAt || approvalExpiresAt(skill.updatedAt) <= Date.now()) {
+        res.status(409).json({ error: 'Skill approval is no longer pending or has expired.' });
+        return;
+      }
       const outcome = await approveDynamicSkill(req.params.id, {
         approvedBy: 'local_user',
         activateImmediately: body.activateImmediately !== false,
         registry: defaultCapabilityRegistry,
+        expectedContentHash: skill.contentHash,
+        expectedUpdatedAt: skill.updatedAt,
       });
 
       let resumedRun = null;
@@ -2400,9 +2492,37 @@ async function startServer() {
   const wss = new WebSocketServer({ noServer: true });
 
   server.on('upgrade', (request, socket, head) => {
+    if ((host === '127.0.0.1' && !isTrustedLocalRequest(request)) ||
+        (desktopToken && request.headers['x-project-x-desktop'] !== desktopToken)) {
+      socket.destroy();
+      return;
+    }
     const url = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`);
     if (url.pathname === '/ws/live' || url.pathname === '/ws/transcribe') {
+      const lease = url.searchParams.get('micLeaseId');
+      if (lease && (lease !== issuedBrowserLease || lease !== defaultLifecycleCoordinator.getSnapshot().micLeaseId ||
+          activeVoiceSocket?.lease === lease)) {
+        socket.destroy();
+        return;
+      }
       wss.handleUpgrade(request, socket, head, async (ws) => {
+        if (lease) {
+          activeVoiceSocket?.socket.close(1000, 'Microphone lease changed.');
+          activeVoiceSocket = { socket: ws, lease };
+          ws.once('close', () => {
+            if (activeVoiceSocket?.socket !== ws) return;
+            activeVoiceSocket = null;
+            // Give a normal client teardown time to report its specific standby reason.
+            setTimeout(() => {
+              if (activeVoiceSocket?.lease === lease || defaultLifecycleCoordinator.getSnapshot().micLeaseId !== lease) return;
+              const standby = defaultLifecycleCoordinator.enterStandby('manual', 'Voice socket closed.');
+              traceMic('mic_socket_closed', standby.micOwner);
+              void defaultCompanionClient.sendLifecycleCommand('standby', {
+                handBackMic: standby.micOwner === 'companion_wake_word',
+              });
+            }, 500).unref();
+          });
+        }
         if (url.pathname === '/ws/live') {
           const settings = await getSettings();
           const [memories, tasks] = await Promise.all([
@@ -2443,9 +2563,9 @@ async function startServer() {
     });
   }
 
-  server.listen(PORT, '0.0.0.0', () => {
-    console.log(`PROJECT X server listening on http://0.0.0.0:${PORT}`);
-    defaultCompanionClient.startMonitor();
+  server.listen(PORT, host, () => {
+    console.log(`PROJECT X server listening on http://${host}:${PORT}`);
+    defaultCompanionClient.startMonitor(desktopToken ? 5000 : undefined);
   });
 
   let shuttingDown = false;
@@ -2472,6 +2592,7 @@ async function startServer() {
 
   process.once('SIGINT', () => void shutdown('SIGINT'));
   process.once('SIGTERM', () => void shutdown('SIGTERM'));
+  if (process.send) process.once('disconnect', () => void shutdown('desktop closed'));
 }
 
 startServer().catch((err) => {

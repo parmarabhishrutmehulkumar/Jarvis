@@ -486,6 +486,8 @@ export async function approveDynamicSkill(
     approvedBy?: string;
     activateImmediately?: boolean;
     registry?: CapabilityRegistry;
+    expectedContentHash?: string;
+    expectedUpdatedAt?: string;
   },
 ): Promise<{
   skill: DynamicSkillRecord;
@@ -496,6 +498,12 @@ export async function approveDynamicSkill(
   const skill = await getDynamicSkill(idOrSkillId);
   if (!skill) {
     throw new Error(`Dynamic skill "${idOrSkillId}" not found.`);
+  }
+  const expected = { status: skill.status, contentHash: skill.contentHash, updatedAt: skill.updatedAt };
+  if (opts?.expectedContentHash !== undefined && (skill.status !== 'AWAITING_APPROVAL' ||
+      computeSkillVersionHash(skill.manifest, skill.implementation) !== opts.expectedContentHash ||
+      (opts.expectedUpdatedAt !== undefined && skill.updatedAt !== opts.expectedUpdatedAt))) {
+    throw new Error('The displayed skill approval is stale.');
   }
 
   // Re-verify validation right before approving
@@ -508,7 +516,7 @@ export async function approveDynamicSkill(
   if (!validation.valid) {
     skill.status = 'FAILED';
     skill.updatedAt = new Date().toISOString();
-    await upsertDynamicSkill(skill);
+    await upsertDynamicSkill(skill, expected);
     throw new Error(`Cannot approve invalid skill: ${validation.summary}`);
   }
 
@@ -520,7 +528,7 @@ export async function approveDynamicSkill(
     skill.status = 'DISABLED';
     skill.executionEnvironment = 'unverified_no_os_sandbox';
     skill.updatedAt = new Date().toISOString();
-    await upsertDynamicSkill(skill);
+    await upsertDynamicSkill(skill, expected);
     emitSkillEvent({
       type: 'skill_disabled',
       skillRecordId: skill.id,
@@ -553,6 +561,7 @@ export async function approveDynamicSkill(
   const activate = opts?.activateImmediately !== false;
   skill.status = activate ? 'ACTIVE' : 'APPROVED';
   skill.updatedAt = now;
+  await upsertDynamicSkill(skill, expected);
 
   // Store approved procedural workflow into Persistent Memory (Phase 4 integration)
   if (skill.implementation.type === 'declarative_workflow') {
@@ -571,10 +580,11 @@ export async function approveDynamicSkill(
       tags: ['dynamic_skill', skill.skillId, ...skill.manifest.triggerHints.slice(0, 4)],
       conflictKey: `skill:${skill.skillId}`,
     });
-    skill.proceduralMemoryId = memOutcome.record.id;
+    const updated = { ...skill, proceduralMemoryId: memOutcome.record.id };
+    await upsertDynamicSkill(updated, skill);
+    skill.proceduralMemoryId = updated.proceduralMemoryId;
   }
 
-  await upsertDynamicSkill(skill);
   await syncApprovedSkillsToRegistry(registry);
 
   emitSkillEvent({
@@ -600,6 +610,7 @@ export async function rejectDynamicSkill(
   idOrSkillId: string,
   reason = 'Rejected by user.',
   registry: CapabilityRegistry = defaultCapabilityRegistry,
+  expected?: Pick<DynamicSkillRecord, 'status' | 'contentHash' | 'updatedAt'>,
 ): Promise<DynamicSkillRecord> {
   const skill = await getDynamicSkill(idOrSkillId);
   if (!skill) throw new Error(`Dynamic skill "${idOrSkillId}" not found.`);
@@ -607,7 +618,7 @@ export async function rejectDynamicSkill(
   skill.approvedVersionHash = null;
   skill.rejectedReason = reason;
   skill.updatedAt = new Date().toISOString();
-  await upsertDynamicSkill(skill);
+  await upsertDynamicSkill(skill, expected);
   await syncApprovedSkillsToRegistry(registry);
   emitSkillEvent({
     type: 'skill_rejected',

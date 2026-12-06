@@ -66,6 +66,23 @@ def make_test_config(temp_dir: Path) -> CompanionConfig:
 
 
 class TestCompanionSecurityKernel(unittest.TestCase):
+    def test_approval_resolution_is_single_use_and_expires(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            db = AuditDatabase(str(Path(directory) / "approvals.db"))
+            try:
+                with patch("app.audit_db.time.time", return_value=10):
+                    db.save_pending_approval(approval_id="expired", request_id="request-1", tool_name="win_create_folder", args={"folderName": "Expired"}, reason="Test")
+                with patch("app.audit_db.time.time", return_value=131):
+                    self.assertEqual(db.resolve_pending_approval("expired", True)["status"], "rejected")
+                    self.assertIsNone(db.resolve_pending_approval("expired", True))
+                    db.save_pending_approval(approval_id="fresh", request_id="request-2", tool_name="win_create_folder", args={"folderName": "Exact"}, reason="Test")
+                    approved = db.resolve_pending_approval("fresh", True)
+                    self.assertEqual(approved["status"], "approved")
+                    self.assertEqual(approved["args"], {"folderName": "Exact"})
+                    self.assertIsNone(db.resolve_pending_approval("fresh", True))
+            finally:
+                db.close()
+
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.tmp_path = Path(self.tmp.name)
@@ -119,6 +136,8 @@ class TestCompanionSecurityKernel(unittest.TestCase):
             ("\\\\192.168.1.2\\share\\secret", "UNC_BLOCKED"),
             ("Desktop/CON.txt", "RESERVED_DEVICE_NAME"),
             ("Desktop/NUL", "RESERVED_DEVICE_NAME"),
+            ("Desktop/sample.txt:metadata", "INVALID_PATH"),
+            ("Desktop/.. /Windows", "INVALID_PATH"),
             ("/etc/passwd", "PATH_OUTSIDE_SANDBOX"),
             ("Desktop/payload.ps1", "EXECUTABLE_PATH_BLOCKED"),
         ]:
@@ -393,9 +412,10 @@ class TestCompanionFastAPIEndpoints(unittest.TestCase):
         self.config = make_test_config(Path(self.tmp.name))
         self.app = create_app(self.config)
         self.client = TestClient(self.app)
+        self.client.__enter__()
 
     def tearDown(self) -> None:
-        self.client.close()
+        self.client.__exit__(None, None, None)
         self.tmp.cleanup()
 
     def test_auth_capabilities_execute_and_emergency_stop_flow(self) -> None:
@@ -481,7 +501,7 @@ class TestCompanionFastAPIEndpoints(unittest.TestCase):
         # Phase 10 Lifecycle endpoints
         lc_status = self.client.get("/v1/lifecycle/status", headers=headers)
         self.assertEqual(lc_status.status_code, 200)
-        self.assertIn("mode", lc_status.json()["lifecycle"])
+        self.assertIn("micOwner", lc_status.json()["lifecycle"])
 
         lc_patch = self.client.patch(
             "/v1/lifecycle/config",
@@ -489,7 +509,7 @@ class TestCompanionFastAPIEndpoints(unittest.TestCase):
             json={"sensitivity": 0.65},
         )
         self.assertEqual(lc_patch.status_code, 200)
-        self.assertAlmostEqual(lc_patch.json()["lifecycle"]["wakeWord"]["sensitivity"], 0.65)
+        self.assertAlmostEqual(lc_patch.json()["lifecycle"]["sensitivity"], 0.65)
 
         lc_mute = self.client.post(
             "/v1/lifecycle/command",

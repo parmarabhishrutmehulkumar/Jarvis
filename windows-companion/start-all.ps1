@@ -1,62 +1,25 @@
 #Requires -Version 5.1
-param(
-    [switch]$Minimized = $false,
-    [switch]$CompanionOnly = $false
-)
+param([switch]$Minimized, [switch]$CompanionOnly)
 
-Set-StrictMode -Version Latest
-$ErrorActionPreference = "Stop"
-
-$CompanionRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
-$ProjectRoot = Split-Path -Parent $CompanionRoot
-
-$lockFile = Join-Path ([System.IO.Path]::GetTempPath()) "project-x-windows-companion.lock"
-if (Test-Path $lockFile) {
-    try {
-        $lockData = Get-Content $lockFile -Raw | ConvertFrom-Json
-        if ($lockData.pid) {
-            $proc = Get-Process -Id ([int]$lockData.pid) -ErrorAction SilentlyContinue
-            if ($proc) {
-                Write-Host "PROJECT X Windows Companion is already running (PID $($lockData.pid)). Single-instance policy preserved." -ForegroundColor Yellow
-                exit 0
-            }
-        }
-    } catch {
-        # Stale lockfile; companion will clean it up
-    }
+$ErrorActionPreference = 'Stop'
+$projectRoot = Split-Path -Parent $PSScriptRoot
+if ($CompanionOnly) {
+    & (Join-Path $PSScriptRoot 'start.ps1') -Minimized:$Minimized
+    exit $LASTEXITCODE
 }
 
-if (-not $CompanionOnly) {
-    $nodeListening = $false
-    try {
-        $conn = Test-NetConnection -ComputerName "127.0.0.1" -Port 3000 -InformationLevel Quiet -WarningAction SilentlyContinue
-        $nodeListening = [bool]$conn
-    } catch {
-        $nodeListening = $false
+Push-Location $projectRoot
+$originalRunAsNode = $env:ELECTRON_RUN_AS_NODE
+try {
+    $output = & node.exe -p "require('electron')"
+    $electron = $output | Select-Object -Last 1
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $electron -PathType Leaf)) {
+        throw 'Electron is unavailable. Run npm.cmd ci in the project directory first.'
     }
-
-    if (-not $nodeListening) {
-        $npmCmd = Get-Command npm.cmd -ErrorAction SilentlyContinue
-        if (-not $npmCmd) { $npmCmd = Get-Command npm -ErrorAction SilentlyContinue }
-        if ($npmCmd) {
-            Write-Host "Starting PROJECT X Node.js server in background on http://127.0.0.1:3000..." -ForegroundColor Cyan
-            $windowStyle = if ($Minimized) { "Hidden" } else { "Minimized" }
-            Start-Process -FilePath $npmCmd.Source `
-                -ArgumentList "run", "dev" `
-                -WorkingDirectory $ProjectRoot `
-                -WindowStyle $windowStyle
-        } else {
-            Write-Warning "npm not found; starting Windows Companion only."
-        }
-    } else {
-        Write-Host "PROJECT X Node.js server already active on port 3000." -ForegroundColor Gray
-    }
-}
-
-$startScript = Join-Path $CompanionRoot "start.ps1"
-if ($Minimized) {
-    & $startScript -Minimized
-} else {
-    Start-Process "http://127.0.0.1:3000" -ErrorAction SilentlyContinue
-    & $startScript
+    $entryPoint = Join-Path $projectRoot 'desktop\main.cjs'
+    Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
+    Start-Process -FilePath $electron -ArgumentList ('"{0}"' -f $entryPoint) -WorkingDirectory $projectRoot -WindowStyle Hidden
+} finally {
+    if ($null -ne $originalRunAsNode) { $env:ELECTRON_RUN_AS_NODE = $originalRunAsNode }
+    Pop-Location
 }

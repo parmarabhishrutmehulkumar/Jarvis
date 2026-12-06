@@ -313,9 +313,11 @@ def create_app(
             raise HTTPException(status_code=409, detail=f"Approval is already {existing['status']}")
 
         resolved = audit_db.resolve_pending_approval(approval_id, body.approved)
+        if not resolved:
+            raise HTTPException(status_code=409, detail="Approval has already been resolved")
         await ws_hub.broadcast({"type": "approval_resolved", "approval": resolved})
 
-        if not body.approved:
+        if resolved["status"] != "approved":
             audit_db.record_audit(
                 entry_id=f"aud_{uuid.uuid4().hex[:12]}",
                 request_id=existing["requestId"],
@@ -442,7 +444,10 @@ def create_app(
         body: LifecycleCommandRequest,
         _auth: Dict[str, Any] = Depends(require_auth),
     ) -> Dict[str, Any]:
-        status = await lifecycle.handle_command(body.action, body.payload)
+        try:
+            status = await lifecycle.handle_command(body.action, body.payload)
+        except TimeoutError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         return {"ok": True, "lifecycle": status}
 
     @app.websocket("/v1/ws")
@@ -450,11 +455,8 @@ def create_app(
         origin = websocket.headers.get("origin")
         try:
             security.validate_origin(origin)
-            token = websocket.query_params.get("token", "").strip()
-            if not token:
-                auth_header = websocket.headers.get("authorization", "")
-                if auth_header.startswith("Bearer "):
-                    token = auth_header[7:].strip()
+            auth_header = websocket.headers.get("authorization", "")
+            token = auth_header[7:].strip() if auth_header.startswith("Bearer ") else ""
             security.verify_session_token(token)
         except SecurityError as exc:
             await websocket.close(code=4401, reason=exc.message[:120])
@@ -496,10 +498,28 @@ def run_server() -> None:
     try:
         cfg = load_config(require_secret=True)
         app = create_app(cfg, enable_background_lifecycle=True)
-        uvicorn.run(app, host=cfg.host, port=cfg.port, log_level=os.environ.get("COMPANION_LOG_LEVEL", "info"))
+        server = uvicorn.Server(uvicorn.Config(app, host=cfg.host, port=cfg.port, log_level=os.environ.get("COMPANION_LOG_LEVEL", "info")))
+        parent_pid = os.environ.get("PROJECT_X_DESKTOP_PARENT_PID")
+        if parent_pid is not None:
+            import threading
+            import psutil
+
+            def watch_parent() -> None:
+                try:
+                    psutil.Process(int(parent_pid)).wait()
+                except psutil.NoSuchProcess:
+                    pass
+                finally:
+                    server.should_exit = True
+
+            threading.Thread(target=watch_parent, daemon=True).start()
+        server.run()
     finally:
         lock.release()
 
 
 if __name__ == "__main__":
+    from dotenv import load_dotenv
+
+    load_dotenv(encoding="utf-8-sig")
     run_server()

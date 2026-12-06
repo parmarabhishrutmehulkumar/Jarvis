@@ -18,10 +18,10 @@ cd windows-companion
 .\setup.ps1
 ```
 
-1. `setup.ps1` installs Python dependencies (`requirements.txt`), downloads the local `"Hey Jarvis"` wake-word ONNX model (`scripts/setup_wakeword_model.py`), and attempts to install Playwright's Chromium binary (`playwright install chromium`).
+1. `setup.ps1` creates a Python 3.11 environment, installs the hashed `requirements-win311.lock`, verifies the local ONNX models, and configures the shared secret in both private `.env` files.
 2. Optional for `win_local_ocr`: install **Tesseract OCR** (`winget install UB-Mannheim.TesseractOCR`).
-3. Copy the generated `WINDOWS_COMPANION_SECRET` into the root PROJECT X `.env` file (`WINDOWS_COMPANION_URL=http://127.0.0.1:8765`, `WINDOWS_COMPANION_SECRET=<secret>`).
-4. Start both services together with tray integration (recommended):
+3. Use `.\setup.ps1 -ProviderKeys` for masked Gemini and Groq key entry. Playwright uses an isolated Microsoft Edge session when bundled Chromium is absent. Use `.\setup.ps1 -InstallBundledChromium` to install the bundled browser.
+4. Start both services and the native tray after building the dashboard with `npm.cmd run build`:
 
 ```powershell
 .\start-all.ps1 -Minimized

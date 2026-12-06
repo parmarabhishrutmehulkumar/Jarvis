@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+from ctypes import wintypes
 import importlib.util
 import json
 import math
@@ -22,6 +23,15 @@ class DuplicateInstanceError(RuntimeError):
 def _is_pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
+    if sys.platform == "win32":
+        kernel32 = _windows_kernel()
+        handle = kernel32.OpenProcess(0x100000, False, pid)  # SYNCHRONIZE
+        if not handle:
+            return ctypes.get_last_error() == 5  # Access denied: treat as live.
+        try:
+            return kernel32.WaitForSingleObject(handle, 0) != 0
+        finally:
+            kernel32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
         return True
@@ -31,6 +41,19 @@ def _is_pid_alive(pid: int) -> bool:
         return True
     except OSError:
         return False
+
+
+def _windows_kernel():
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR)
+    kernel32.CreateMutexW.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    return kernel32
 
 
 class SingleInstanceLock:
@@ -54,17 +77,17 @@ class SingleInstanceLock:
             return
 
         if sys.platform == "win32":
-            kernel32 = ctypes.windll.kernel32
+            kernel32 = _windows_kernel()
             handle = kernel32.CreateMutexW(None, False, self.name)
-            last_error = kernel32.GetLastError()
-            if handle:
-                ERROR_ALREADY_EXISTS = 183
-                if last_error == ERROR_ALREADY_EXISTS:
-                    kernel32.CloseHandle(handle)
-                    raise DuplicateInstanceError(
-                        "Another PROJECT X Windows Companion instance is already running."
-                    )
-                self._mutex_handle = handle
+            last_error = ctypes.get_last_error()
+            if not handle:
+                raise ctypes.WinError(last_error)
+            if last_error == 183:  # ERROR_ALREADY_EXISTS
+                kernel32.CloseHandle(handle)
+                raise DuplicateInstanceError(
+                    "Another PROJECT X Windows Companion instance is already running."
+                )
+            self._mutex_handle = handle
 
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
         if self.lock_path.exists():
@@ -73,7 +96,7 @@ class SingleInstanceLock:
                 existing_pid = int(data.get("pid", 0))
                 if existing_pid != os.getpid() and _is_pid_alive(existing_pid):
                     if self._mutex_handle and sys.platform == "win32":
-                        ctypes.windll.kernel32.CloseHandle(self._mutex_handle)
+                        _windows_kernel().CloseHandle(self._mutex_handle)
                         self._mutex_handle = None
                     raise DuplicateInstanceError(
                         f"Another PROJECT X Windows Companion instance (pid={existing_pid}) is already active."
@@ -96,13 +119,6 @@ class SingleInstanceLock:
             return
         self._acquired = False
 
-        if self._mutex_handle and sys.platform == "win32":
-            try:
-                ctypes.windll.kernel32.CloseHandle(self._mutex_handle)
-            except Exception:
-                pass
-            self._mutex_handle = None
-
         try:
             if self.lock_path.exists():
                 data = json.loads(self.lock_path.read_text(encoding="utf-8"))
@@ -110,6 +126,10 @@ class SingleInstanceLock:
                     self.lock_path.unlink(missing_ok=True)
         except Exception:
             pass
+        finally:
+            if self._mutex_handle and sys.platform == "win32":
+                _windows_kernel().CloseHandle(self._mutex_handle)
+                self._mutex_handle = None
 
 
 @dataclass
@@ -185,12 +205,14 @@ class WakeWordEngine:
         ownership: AudioOwnershipManager,
         on_wake: Optional[Callable[[WakeDetectionResult], None]] = None,
         on_mic_error: Optional[Callable[[str], None]] = None,
+        on_mic_ready: Optional[Callable[[], None]] = None,
         score_fn: Optional[Callable[[Any], float]] = None,
     ) -> None:
         self.config = config
         self.ownership = ownership
         self.on_wake = on_wake
         self.on_mic_error = on_mic_error
+        self.on_mic_ready = on_mic_ready
         self._custom_score_fn = score_fn
 
         self._lock = threading.RLock()
@@ -203,6 +225,8 @@ class WakeWordEngine:
         self._backend = "uninitialized"
         self._model: Any = None
         self._stream: Any = None
+        self._audio_released = threading.Event()
+        self._audio_released.set()
         self._stop_event = threading.Event()
         self._worker: Optional[threading.Thread] = None
         self._mic_device_ok = True
@@ -259,14 +283,10 @@ class WakeWordEngine:
     def set_paused(self, paused: bool) -> None:
         with self._lock:
             self._paused = paused
-        if paused:
-            self._close_audio_stream()
 
     def set_muted(self, muted: bool) -> None:
         with self._lock:
             self._muted = muted
-        if muted:
-            self._close_audio_stream()
 
     def update_config(self, **kwargs: Any) -> None:
         with self._lock:
@@ -395,8 +415,6 @@ class WakeWordEngine:
             for p in model_root.glob("*.onnx")
             if "hey_jarvis" in p.name.lower() or "jarvis" in p.name.lower()
         ]
-        if not found:
-            found = [str(p) for p in model_root.glob("*.tflite") if "jarvis" in p.name.lower()]
         return found
 
     def _load_backend(self) -> None:
@@ -427,10 +445,15 @@ class WakeWordEngine:
 
             local_models = self._find_model_paths()
             if local_models:
-                self._model = Model(wakeword_models=local_models, inference_framework="onnx")
+                model_dir = Path(self.config.model_dir)
+                self._model = Model(
+                    wakeword_models=local_models,
+                    inference_framework="onnx",
+                    melspec_model_path=str(model_dir / "melspectrogram.onnx"),
+                    embedding_model_path=str(model_dir / "embedding_model.onnx"),
+                )
             else:
-                # Default pretrained openWakeWord model key ("hey_jarvis")
-                self._model = Model(wakeword_models=["hey_jarvis"])
+                raise FileNotFoundError("Run setup.ps1 to install the local Hey Jarvis ONNX models.")
             self._backend = "openwakeword"
             self._last_error = None
         except Exception as exc:
@@ -449,6 +472,10 @@ class WakeWordEngine:
                 stream.close()
             except Exception:
                 pass
+        self._audio_released.set()
+
+    def wait_for_audio_release(self) -> bool:
+        return self._audio_released.wait(1.5)
 
     def _run_loop(self) -> None:
         self._load_backend()
@@ -477,6 +504,10 @@ class WakeWordEngine:
 
             if self._stream is None:
                 try:
+                    self._audio_released.clear()
+                    if self.ownership.owner != "companion_wake_word":
+                        self._audio_released.set()
+                        continue
                     self._stream = sd.InputStream(
                         samplerate=self.config.sample_rate,
                         channels=1,
@@ -486,6 +517,8 @@ class WakeWordEngine:
                     self._stream.start()
                     self._mic_device_ok = True
                     self._last_error = None
+                    if self.on_mic_ready:
+                        self.on_mic_ready()
                 except Exception as exc:
                     self._mic_device_ok = False
                     self._last_error = f"Microphone stream unavailable: {exc}"
@@ -527,7 +560,6 @@ class WakeWordEngine:
         with self._lock:
             self._running = False
             self._stop_event.set()
-        self._close_audio_stream()
         if self._worker and self._worker.is_alive():
             self._worker.join(timeout=2.0)
         self._worker = None
@@ -611,6 +643,7 @@ class CompanionLifecycleService:
             self.ownership,
             on_wake=self._handle_wake_sync,
             on_mic_error=self._handle_mic_error_sync,
+            on_mic_ready=self._handle_mic_ready_sync,
             score_fn=score_fn,
         )
         self.power_watcher = PowerAndHealthWatcher(
@@ -647,6 +680,12 @@ class CompanionLifecycleService:
                 "timestamp": time.time(),
             }
         )
+
+    def _handle_mic_ready_sync(self) -> None:
+        if self._mic_lost:
+            self._mic_lost = False
+            self._emit_sync({"type": "mic_device_restored", "timestamp": time.time()})
+        self._emit_sync({"type": "lifecycle_updated", "lifecycle": self.get_status(), "timestamp": time.time()})
 
     def _handle_power_suspend_sync(self, detail: str) -> None:
         self.ownership.release_companion_wake()
@@ -711,7 +750,9 @@ class CompanionLifecycleService:
     async def handle_command(self, action: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         if action == "release_mic":
             self.ownership.grant_browser_live()
-            self.wake_engine._close_audio_stream()
+            if not await asyncio.to_thread(self.wake_engine.wait_for_audio_release):
+                self.ownership.release_browser_live(hand_back_to_wake=self.wake_config.enabled)
+                raise TimeoutError("The wake listener could not release the microphone.")
         elif action == "acquire_mic":
             if self.wake_config.enabled and not self.wake_engine.get_status()["muted"]:
                 self.ownership.release_browser_live(hand_back_to_wake=True)

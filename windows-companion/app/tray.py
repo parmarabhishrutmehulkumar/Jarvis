@@ -107,7 +107,7 @@ class CompanionSystemTray:
                     self.on_exit()
 
             menu = pystray.Menu(
-                pystray.MenuItem('Activate ("Hey Jarvis")', on_activate, default=True),
+                pystray.MenuItem('Activate ("Hey Ophion")', on_activate, default=True),
                 pystray.MenuItem("Return to Standby", on_standby),
                 pystray.MenuItem(
                     "Mute Microphone",
@@ -128,7 +128,7 @@ class CompanionSystemTray:
             self._icon = pystray.Icon(
                 "project_x_companion",
                 image,
-                "PROJECT X — Always-Available Assistant",
+                "Ophion — Always-Available Assistant",
                 menu,
             )
 

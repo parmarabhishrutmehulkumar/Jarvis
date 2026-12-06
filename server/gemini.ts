@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   GoogleGenAI,
   LiveServerMessage,
@@ -8,6 +9,7 @@ import {
 import type { WebSocket } from 'ws';
 import {
   getSettings,
+  getAgentRun,
   upsertAgentRun,
   type StoredMemory,
   type StoredTask,
@@ -25,6 +27,24 @@ import { extractLongTermMemoriesFromTurn } from './memory/extractor.ts';
 import { defaultCapabilityRegistry } from './agent/registry.ts';
 import { getDynamicToolDescriptors } from './tools.ts';
 import type { AgentExecutionRun } from './agent/types.ts';
+import { approvalExpiresAt, approvalKey } from './agent/approval.ts';
+import { rejectAgentRun } from './agent/orchestrator.ts';
+
+async function waitForVoiceApproval(run: AgentExecutionRun, signal: AbortSignal) {
+  const pending = run.pendingApproval!;
+  const deadline = approvalExpiresAt(pending.requestedAt);
+  const key = approvalKey(pending);
+  for (;;) {
+    const current = await getAgentRun(run.id);
+    if (!current || ['COMPLETED', 'CANCELLED', 'FAILED', 'PARTIALLY_COMPLETED'].includes(current.state)) return current;
+    if (current.state === 'AWAITING_APPROVAL' && (signal.aborted || Date.now() >= deadline)) {
+      return rejectAgentRun(run.id, signal.aborted ? 'Voice operation cancelled.' : 'Approval expired.', undefined, key)
+        .catch(() => getAgentRun(run.id));
+    }
+    if (signal.aborted) return current;
+    await delay(500, undefined, { signal }).catch(() => {});
+  }
+}
 
 function getApiKey(): string | undefined {
   const key = process.env.GEMINI_API_KEY?.trim();
@@ -225,17 +245,20 @@ export async function executeLiveVoiceToolCalls(params: {
     }>;
   }) => void;
   notifyClient: (msg: Record<string, unknown>) => void;
+  approvalSignal?: (id: string | undefined) => AbortSignal;
 }): Promise<void> {
   const responses: Array<{
     id?: string;
     name: string;
     response: Record<string, unknown>;
   }> = [];
+  const pendingReplies: Promise<void>[] = [];
 
   for (const call of params.functionCalls) {
     const toolName = call.name;
     if (!toolName) continue;
     const rawArgs = call.args ?? {};
+    const approvalSignal = params.approvalSignal?.(call.id);
     params.notifyClient({ type: 'toolCall', name: toolName, args: rawArgs });
 
     const governed = await defaultCapabilityRegistry.executeWithGovernance(
@@ -248,6 +271,7 @@ export async function executeLiveVoiceToolCalls(params: {
     );
 
     if (governed.requiresApproval) {
+      if (approvalSignal?.aborted) continue;
       const nowIso = new Date().toISOString();
       const cap = defaultCapabilityRegistry.get(toolName);
       const pendingRun: AgentExecutionRun = {
@@ -296,6 +320,19 @@ export async function executeLiveVoiceToolCalls(params: {
       };
       await upsertAgentRun(pendingRun);
       params.notifyClient({ type: 'approvalRequired', run: pendingRun });
+      if (approvalSignal) {
+        pendingReplies.push(waitForVoiceApproval(pendingRun, approvalSignal).then((resolved) => {
+          if (approvalSignal.aborted) return;
+          const observation = resolved?.observations.find((entry) => entry.stepId === 'step_0');
+          responses.push({ id: call.id, name: toolName, response: {
+            status: resolved?.state ?? 'CANCELLED', ok: observation?.ok === true && observation.verificationPassed,
+            verified: observation?.verificationPassed === true,
+            summary: sanitizeForCloudProvider(observation?.summary || resolved?.finalSummary || 'Approval ended without execution.').sanitizedText,
+          } });
+          if (resolved) params.notifyClient({ type: 'approvalResolved', run: resolved });
+        }));
+        continue;
+      }
       responses.push({
         id: call.id,
         name: toolName,
@@ -341,6 +378,7 @@ export async function executeLiveVoiceToolCalls(params: {
     });
   }
 
+  await Promise.all(pendingReplies);
   if (responses.length > 0) {
     params.sendToolResponse({ functionResponses: responses });
   }
@@ -422,6 +460,18 @@ export async function handleLiveVoiceSocket(
   let liveInputAccum = '';
   let liveOutputAccum = '';
   let liveToolsUsed: string[] = [];
+  let audioTurn = 1;
+  let audioSequence = 0;
+  const approvalCalls = new Map<string, AbortController>();
+  const sessionApproval = new AbortController();
+  let inputSequence = 0;
+  let interrupted = false;
+  const diagnostics = process.env.OPHION_AUDIO_DIAGNOSTICS === '1';
+  const trace = (event: string, fields: Record<string, string | number | boolean> = {}) => {
+    if (diagnostics) console.debug('[ophion-audio] ' + JSON.stringify({
+      timestamp: new Date().toISOString(), surface: 'gemini-bridge', event, turn: audioTurn, ...fields,
+    }));
+  };
 
   try {
     const session = await liveAi.live.connect({
@@ -445,21 +495,34 @@ export async function handleLiveVoiceSocket(
         onmessage: (message: LiveServerMessage) => {
           if (closed || clientWs.readyState !== 1) return;
           const content = message.serverContent;
+          for (const id of message.toolCallCancellation?.ids ?? []) approvalCalls.get(id)?.abort();
+          if (message.voiceActivity || message.voiceActivityDetectionSignal) {
+            trace('vad', {
+              activity: message.voiceActivity?.voiceActivityType ?? message.voiceActivityDetectionSignal?.vadSignalType ?? 'unknown',
+              offset: message.voiceActivity?.audioOffset ?? '',
+            });
+          }
+          if (content?.inputTranscription?.text) {
+            trace('input_transcription', { finished: content.inputTranscription.finished === true });
+          }
 
           if (message.toolCall?.functionCalls?.length) {
             for (const fc of message.toolCall.functionCalls) {
               if (fc.name) liveToolsUsed.push(fc.name);
             }
+            const calls = message.toolCall.functionCalls.filter((call) => !call.id || !approvalCalls.has(call.id));
+            for (const call of calls) if (call.id) approvalCalls.set(call.id, new AbortController());
             void executeLiveVoiceToolCalls({
-              functionCalls: message.toolCall.functionCalls,
+              functionCalls: calls,
               sessionId: workingMemory.sessionId,
-              sendToolResponse: (payload) => session.sendToolResponse(payload),
+              approvalSignal: (id) => id ? AbortSignal.any([sessionApproval.signal, approvalCalls.get(id)!.signal]) : sessionApproval.signal,
+              sendToolResponse: (payload) => { if (!closed) session.sendToolResponse(payload); },
               notifyClient: (msg) => {
                 if (!closed && clientWs.readyState === 1) {
                   clientWs.send(JSON.stringify(msg));
                 }
               },
-            });
+            }).catch(() => undefined);
           }
 
           if (content?.inputTranscription?.text) {
@@ -468,6 +531,7 @@ export async function handleLiveVoiceSocket(
               JSON.stringify({
                 type: 'inputTranscript',
                 text: content.inputTranscription.text,
+                finished: content.inputTranscription.finished,
               }),
             );
           }
@@ -483,17 +547,36 @@ export async function handleLiveVoiceSocket(
           }
 
           for (const part of content?.modelTurn?.parts ?? []) {
-            if (part.inlineData?.data) {
+            const audio = part.inlineData;
+            if (audio?.data && !content?.interrupted && !interrupted) {
+              const mimeType = audio.mimeType ?? 'audio/pcm;rate=24000';
+              if (!/^audio\/pcm(?:\s*;|$)/i.test(mimeType)) {
+                trace('unsupported_audio_format', { mimeType });
+                continue;
+              }
+              const rate = Number(/(?:^|;)\s*rate=(\d+)/i.exec(mimeType)?.[1] ?? 24000);
+              const channels = Number(/(?:^|;)\s*channels=(\d+)/i.exec(mimeType)?.[1] ?? 1);
+              const bytes = Buffer.byteLength(audio.data, 'base64');
+              if (channels !== 1 || rate < 8000 || rate > 96000 || !bytes || bytes % 2) {
+                trace('unsupported_audio_format', { mimeType, bytes });
+                continue;
+              }
+              trace('chunk_received', { sequence: ++audioSequence, bytes, sampleRate: rate });
               clientWs.send(
                 JSON.stringify({
                   type: 'audio',
-                  data: part.inlineData.data,
+                  data: audio.data,
+                  turn: audioTurn,
+                  sequence: audioSequence,
+                  sampleRate: rate,
                 }),
               );
             }
           }
 
           if (content?.interrupted) {
+            interrupted = true;
+            trace('interrupted', { sequence: audioSequence });
             const promptSnapshot = liveInputAccum.trim() || '(voice input)';
             const partialSnapshot = liveOutputAccum.trim();
             liveInputAccum = '';
@@ -505,7 +588,11 @@ export async function handleLiveVoiceSocket(
               partialResponse: partialSnapshot,
               source: 'live-voice',
             });
-            clientWs.send(JSON.stringify({ type: 'interrupted' }));
+            clientWs.send(JSON.stringify({ type: 'interrupted', turn: audioTurn }));
+          }
+
+          if (content?.generationComplete && !interrupted) {
+            trace('generation_complete', { sequence: audioSequence });
           }
 
           if (content?.turnComplete) {
@@ -532,7 +619,10 @@ export async function handleLiveVoiceSocket(
                 }),
               );
             }
-            clientWs.send(JSON.stringify({ type: 'turnComplete' }));
+            trace('turn_complete', { sequence: audioSequence, interrupted });
+            clientWs.send(JSON.stringify({ type: 'turnComplete', turn: audioTurn++ }));
+            audioSequence = 0;
+            interrupted = false;
           }
         },
         onerror: (err: unknown) => {
@@ -554,7 +644,11 @@ export async function handleLiveVoiceSocket(
     });
 
     if (clientWs.readyState === 1) {
-      clientWs.send(JSON.stringify({ type: 'ready', model: 'gemini-4-live' }));
+      clientWs.send(JSON.stringify({ type: 'ready', model: 'gemini-4-live', diagnostics }));
+    } else {
+      closed = true;
+      session.close();
+      return;
     }
 
     clientWs.on('message', (raw) => {
@@ -564,6 +658,9 @@ export async function handleLiveVoiceSocket(
           text?: string;
         };
         if (payload.audio) {
+          if (diagnostics) trace('mic_forwarded', {
+            sequence: ++inputSequence, bytes: Buffer.byteLength(payload.audio, 'base64'), sampleRate: 16000,
+          });
           session.sendRealtimeInput({
             audio: { data: payload.audio, mimeType: 'audio/pcm;rate=16000' },
           });
@@ -579,6 +676,7 @@ export async function handleLiveVoiceSocket(
 
     clientWs.on('close', () => {
       closed = true;
+      sessionApproval.abort();
       try {
         session.close();
       } catch {
@@ -665,7 +763,8 @@ export async function handleLiveTranscribeSocket(clientWs: WebSocket): Promise<v
     });
 
     if (clientWs.readyState === 1) {
-      clientWs.send(JSON.stringify({ type: 'ready', model: 'gemini-3.5-transcribe-live' }));
+      clientWs.send(JSON.stringify({ type: 'ready', model: 'gemini-3.5-transcribe-live',
+        diagnostics: process.env.OPHION_AUDIO_DIAGNOSTICS === '1' }));
     }
 
     clientWs.on('message', (raw) => {

@@ -47,6 +47,10 @@ class TestPhase10WindowsLifecycle(unittest.TestCase):
             lock.acquire()
             self.assertTrue(lock.is_acquired())
             self.assertTrue(lock_path.exists())
+            if os.name == "nt":
+                duplicate = SingleInstanceLock(name=lock.name, lock_path=lock_path)
+                with self.assertRaises(DuplicateInstanceError):
+                    duplicate.acquire()
             lock.release()
             self.assertFalse(lock.is_acquired())
             self.assertFalse(lock_path.exists())

@@ -7,6 +7,7 @@ import hmac
 import ipaddress
 import json
 import os
+import sys
 import re
 import secrets
 import stat
@@ -246,7 +247,9 @@ class SecurityKernel:
         for seg in segments:
             if seg == ".." or seg == ".":
                 raise SecurityError("PATH_TRAVERSAL", "Path traversal segments ('.', '..') are not allowed.", 403)
-            stem = seg.split(".", 1)[0].upper()
+            if (":" in seg and not (seg == segments[0] and re.fullmatch(r"[A-Za-z]:", seg))) or seg.endswith((" ", ".")):
+                raise SecurityError("INVALID_PATH", "Windows streams and ambiguous path segments are not allowed.", 403)
+            stem = seg.split(".", 1)[0].rstrip().upper()
             if stem in WINDOWS_RESERVED_DEVICE_NAMES:
                 raise SecurityError(
                     "RESERVED_DEVICE_NAME",
@@ -267,7 +270,7 @@ class SecurityKernel:
         authorized: Dict[str, Path] = {}
         for key, root_str in self.config.authorized_folders.items():
             root_path = Path(root_str).expanduser()
-            authorized[key] = Path(os.path.realpath(root_path))
+            authorized[key] = Path(os.path.abspath(root_path))
 
         candidate: Optional[Path] = None
         matched_key: Optional[str] = None
@@ -276,23 +279,26 @@ class SecurityKernel:
         normalized_slashes = trimmed.replace("\\", "/")
         parts = [p for p in normalized_slashes.split("/") if p]
         first_lower = parts[0].lower() if parts else ""
-        if first_lower in authorized:
+        if sys.platform == "win32" and PureWindowsPath(trimmed).root and not PureWindowsPath(trimmed).drive:
+            raise SecurityError("PATH_OUTSIDE_SANDBOX", "Drive-root-relative paths are not allowed.", 403)
+        if PureWindowsPath(trimmed).is_absolute() or Path(trimmed).is_absolute():
+            candidate = Path(trimmed)
+        elif first_lower in authorized:
             matched_key = first_lower
             base = authorized[first_lower]
             candidate = base.joinpath(*parts[1:]) if len(parts) > 1 else base
-        elif PureWindowsPath(trimmed).is_absolute() or Path(trimmed).is_absolute():
-            candidate = Path(trimmed)
         else:
             fallback_key = default_root_key if default_root_key in authorized else next(iter(authorized))
             matched_key = fallback_key
             candidate = authorized[fallback_key].joinpath(*parts)
 
         # Ensure candidate resolves cleanly inside one of the authorized roots
-        candidate_real = Path(os.path.realpath(candidate))
+        candidate_path = Path(os.path.abspath(candidate))
+        candidate_real = Path(os.path.realpath(candidate_path))
         chosen_root: Optional[Path] = None
         for key, root_real in authorized.items():
             try:
-                if os.path.commonpath([str(root_real), str(candidate_real)]) == str(root_real):
+                if candidate_path.is_relative_to(root_real) and candidate_real.is_relative_to(root_real):
                     chosen_root = root_real
                     matched_key = key
                     break
@@ -307,7 +313,7 @@ class SecurityKernel:
             )
 
         # Walk every existing segment from chosen_root down to candidate to reject symlinks & NTFS junctions
-        rel_parts = candidate_real.relative_to(chosen_root).parts
+        rel_parts = candidate_path.relative_to(chosen_root).parts
         walker = chosen_root
         if walker.exists() and self._is_reparse_point_or_symlink(walker):
             raise SecurityError("REPARSE_BLOCKED", f"Authorized root '{walker}' is a symlink or junction.", 403)

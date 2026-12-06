@@ -10,6 +10,7 @@ import type {
 } from './memory/types.ts';
 
 import type { AgentExecutionRun } from './agent/types.ts';
+import { approvalKey, ApprovalConflict } from './agent/approval.ts';
 import type { CapabilityGapReport, DynamicSkillRecord } from './skills/types.ts';
 import type {
   ExecutionCheckpoint,
@@ -107,7 +108,7 @@ interface StoreSchema {
   settings: StoredSettings;
 }
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const DATA_DIR = path.resolve(process.env.PROJECT_X_DATA_DIR ?? 'data');
 const STORE_PATH = path.join(DATA_DIR, 'project-x-store.json');
 
 const DEFAULT_STORE: StoreSchema = {
@@ -154,7 +155,91 @@ const DEFAULT_STORE: StoreSchema = {
   },
 };
 
-let writeQueue: Promise<void> = Promise.resolve();
+let writeQueue: Promise<unknown> = Promise.resolve();
+
+const STORE_LOCK_PATH = path.join(DATA_DIR, 'store.lock');
+const STORE_LOCK_STALE_MS = 15_000;
+
+/**
+ * Acquires a cross-process advisory lock so that concurrent PROJECT X
+ * processes (dev server, Electron desktop app, parallel test workers) can
+ * safely read-modify-write the JSON store without clobbering each other.
+ */
+async function acquireStoreLock(): Promise<() => Promise<void>> {
+  const token = `${process.pid}-${crypto.randomUUID()}`;
+  for (;;) {
+    try {
+      await fs.mkdir(DATA_DIR, { recursive: true });
+      const handle = await fs.open(STORE_LOCK_PATH, 'wx');
+      await handle.writeFile(token, 'utf-8');
+      return async () => {
+        try {
+          await handle.close();
+          // Only remove the lock when it is still ours.
+          const current = await fs.readFile(STORE_LOCK_PATH, 'utf-8').catch(() => '');
+          if (current === token) await fs.unlink(STORE_LOCK_PATH).catch(() => {});
+        } catch {
+          /* best effort cleanup */
+        }
+      };
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'EEXIST' && code !== 'EPERM' && code !== 'EACCES' && code !== 'EBUSY') {
+        throw error;
+      }
+      // Break stale locks left behind by a crashed process.
+      try {
+        const stat = await fs.stat(STORE_LOCK_PATH);
+        if (Date.now() - stat.mtimeMs > STORE_LOCK_STALE_MS) {
+          await fs.unlink(STORE_LOCK_PATH).catch(() => {});
+        }
+      } catch {
+        /* lock vanished, retry */
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20 + Math.floor(Math.random() * 30)));
+    }
+  }
+}
+
+/**
+ * Applies a mutation to the durable store. The mutation always receives the
+ * freshest on-disk snapshot (read under a cross-process lock), so no caller
+ * can silently discard writes made by another process in the meantime.
+ * In-process writes are additionally serialized through `writeQueue`.
+ */
+function mutateStore<T>(
+  mutate: (store: StoreSchema) => T,
+): Promise<T> {
+  const run = async (): Promise<T> => {
+    const release = await acquireStoreLock();
+    try {
+      const store = await ensureStore();
+      const result = mutate(store);
+      const tmpPath = `${STORE_PATH}.${crypto.randomUUID()}.tmp`;
+      try {
+        await fs.writeFile(tmpPath, JSON.stringify(store, null, 2), 'utf-8');
+        for (let attempt = 0; ; attempt++) {
+          try {
+            await fs.rename(tmpPath, STORE_PATH);
+            break;
+          } catch (error) {
+            const code = (error as NodeJS.ErrnoException).code;
+            // A concurrent reader or scanner can briefly prevent replacement on Windows.
+            if (process.platform !== 'win32' || attempt >= 7 || !['EPERM', 'EACCES', 'EBUSY'].includes(code ?? '')) throw error;
+            await new Promise((resolve) => setTimeout(resolve, 12 * 2 ** attempt));
+          }
+        }
+      } finally {
+        await fs.unlink(tmpPath).catch(() => {});
+      }
+      return result;
+    } finally {
+      await release();
+    }
+  };
+  writeQueue = (writeQueue as Promise<unknown>).catch(() => undefined).then(run, run);
+  return writeQueue as Promise<T>;
+}
 
 function defaultMemoryTypeForCategory(category: MemoryCategory): MemoryType {
   if (category === 'procedure') return 'procedural';
@@ -285,15 +370,7 @@ async function ensureStore(): Promise<StoreSchema> {
   }
 }
 
-async function saveStore(store: StoreSchema): Promise<void> {
-  writeQueue = writeQueue.then(async () => {
-    await fs.mkdir(DATA_DIR, { recursive: true });
-    const tmpPath = `${STORE_PATH}.${crypto.randomUUID().slice(0, 8)}.tmp`;
-    await fs.writeFile(tmpPath, JSON.stringify(store, null, 2), 'utf-8');
-    await fs.rename(tmpPath, STORE_PATH);
-  });
-  return writeQueue;
-}
+
 
 export async function listMemories(): Promise<StoredMemory[]> {
   const store = await ensureStore();
@@ -301,9 +378,9 @@ export async function listMemories(): Promise<StoredMemory[]> {
 }
 
 export async function replaceMemories(records: StoredMemory[]): Promise<void> {
-  const store = await ensureStore();
-  store.memories = records.map((r) => hydrateMemoryRecord(r));
-  await saveStore(store);
+  await mutateStore((store) => {
+    store.memories = records.map((r) => hydrateMemoryRecord(r));
+  });
 }
 
 export async function createMemory(input: {
@@ -321,7 +398,6 @@ export async function createMemory(input: {
   conflictKey?: string;
   expiresAt?: string | null;
 }): Promise<StoredMemory> {
-  const store = await ensureStore();
   const now = new Date().toISOString();
   const entry = hydrateMemoryRecord({
     id: crypto.randomUUID(),
@@ -344,8 +420,9 @@ export async function createMemory(input: {
     createdAt: now,
     updatedAt: now,
   });
-  store.memories.unshift(entry);
-  await saveStore(store);
+  await mutateStore((store) => {
+    store.memories.unshift(entry);
+  });
   return entry;
 }
 
@@ -371,7 +448,7 @@ export async function updateMemory(
     lastAccessedAt: string;
   }>,
 ): Promise<StoredMemory | null> {
-  const store = await ensureStore();
+  return mutateStore((store) => {
   const idx = store.memories.findIndex((item) => item.id === id);
   if (idx === -1) return null;
   const existing = store.memories[idx];
@@ -401,17 +478,17 @@ export async function updateMemory(
     updated.embeddingHash = undefined;
   }
   store.memories[idx] = updated;
-  await saveStore(store);
   return updated;
+  });
 }
 
 export async function deleteMemory(id: string): Promise<boolean> {
-  const store = await ensureStore();
+  return mutateStore((store) => {
   const next = store.memories.filter((item) => item.id !== id);
   if (next.length === store.memories.length) return false;
   store.memories = next;
-  await saveStore(store);
   return true;
+  });
 }
 
 export async function listTasks(): Promise<StoredTask[]> {
@@ -424,7 +501,6 @@ export async function createTask(input: {
   notes: string;
   priority: 'low' | 'normal' | 'high';
 }): Promise<StoredTask> {
-  const store = await ensureStore();
   const now = new Date().toISOString();
   const task: StoredTask = {
     id: crypto.randomUUID(),
@@ -435,8 +511,9 @@ export async function createTask(input: {
     createdAt: now,
     updatedAt: now,
   };
-  store.tasks.unshift(task);
-  await saveStore(store);
+  await mutateStore((store) => {
+    store.tasks.unshift(task);
+  });
   return task;
 }
 
@@ -444,22 +521,22 @@ export async function updateTaskStatus(
   id: string,
   status: 'pending' | 'in_progress' | 'completed',
 ): Promise<StoredTask | null> {
-  const store = await ensureStore();
+  return mutateStore((store) => {
   const found = store.tasks.find((task) => task.id === id);
   if (!found) return null;
   found.status = status;
   found.updatedAt = new Date().toISOString();
-  await saveStore(store);
   return found;
+  });
 }
 
 export async function deleteTask(id: string): Promise<boolean> {
-  const store = await ensureStore();
+  return mutateStore((store) => {
   const next = store.tasks.filter((task) => task.id !== id);
   if (next.length === store.tasks.length) return false;
   store.tasks = next;
-  await saveStore(store);
   return true;
+  });
 }
 
 export async function getSettings(): Promise<StoredSettings> {
@@ -470,13 +547,13 @@ export async function getSettings(): Promise<StoredSettings> {
 export async function updateSettings(
   patch: Partial<StoredSettings>,
 ): Promise<StoredSettings> {
-  const store = await ensureStore();
+  return mutateStore((store) => {
   store.settings = {
     ...store.settings,
     ...patch,
   };
-  await saveStore(store);
   return store.settings;
+  });
 }
 
 // --- Notes CRUD ---
@@ -492,7 +569,6 @@ export async function createNote(input: {
   tags?: string[];
   pinned?: boolean;
 }): Promise<StoredNote> {
-  const store = await ensureStore();
   const now = new Date().toISOString();
   const note: StoredNote = {
     id: crypto.randomUUID(),
@@ -503,8 +579,9 @@ export async function createNote(input: {
     createdAt: now,
     updatedAt: now,
   };
-  store.notes.unshift(note);
-  await saveStore(store);
+  await mutateStore((store) => {
+    store.notes.unshift(note);
+  });
   return note;
 }
 
@@ -512,7 +589,7 @@ export async function updateNote(
   id: string,
   patch: Partial<Pick<StoredNote, 'title' | 'content' | 'tags' | 'pinned'>>,
 ): Promise<StoredNote | null> {
-  const store = await ensureStore();
+  return mutateStore((store) => {
   const found = store.notes.find((n) => n.id === id);
   if (!found) return null;
   if (patch.title !== undefined) found.title = patch.title;
@@ -520,17 +597,17 @@ export async function updateNote(
   if (patch.tags !== undefined) found.tags = patch.tags.slice(0, 10);
   if (patch.pinned !== undefined) found.pinned = patch.pinned;
   found.updatedAt = new Date().toISOString();
-  await saveStore(store);
   return found;
+  });
 }
 
 export async function deleteNote(id: string): Promise<boolean> {
-  const store = await ensureStore();
+  return mutateStore((store) => {
   const next = store.notes.filter((n) => n.id !== id);
   if (next.length === store.notes.length) return false;
   store.notes = next;
-  await saveStore(store);
   return true;
+  });
 }
 
 // --- Generated Documents CRUD ---
@@ -554,7 +631,6 @@ export async function createGeneratedDocument(input: {
   mimeType: string;
   content: string;
 }): Promise<StoredGeneratedDocument> {
-  const store = await ensureStore();
   const doc: StoredGeneratedDocument = {
     id: crypto.randomUUID(),
     filename: input.filename,
@@ -565,21 +641,22 @@ export async function createGeneratedDocument(input: {
     sizeBytes: Buffer.byteLength(input.content, 'utf8'),
     createdAt: new Date().toISOString(),
   };
-  store.generatedDocuments.unshift(doc);
-  if (store.generatedDocuments.length > 50) {
-    store.generatedDocuments = store.generatedDocuments.slice(0, 50);
-  }
-  await saveStore(store);
+  await mutateStore((store) => {
+    store.generatedDocuments.unshift(doc);
+    if (store.generatedDocuments.length > 50) {
+      store.generatedDocuments = store.generatedDocuments.slice(0, 50);
+    }
+  });
   return doc;
 }
 
 export async function deleteGeneratedDocument(id: string): Promise<boolean> {
-  const store = await ensureStore();
+  return mutateStore((store) => {
   const next = store.generatedDocuments.filter((d) => d.id !== id);
   if (next.length === store.generatedDocuments.length) return false;
   store.generatedDocuments = next;
-  await saveStore(store);
   return true;
+  });
 }
 
 // --- Uploaded Files CRUD ---
@@ -600,7 +677,6 @@ export async function createUploadedFile(input: {
   textContent: string;
   promptInjectionSignals: string[];
 }): Promise<StoredUploadedFile> {
-  const store = await ensureStore();
   const file: StoredUploadedFile = {
     id: crypto.randomUUID(),
     filename: input.filename,
@@ -610,21 +686,22 @@ export async function createUploadedFile(input: {
     promptInjectionSignals: input.promptInjectionSignals,
     createdAt: new Date().toISOString(),
   };
-  store.uploadedFiles.unshift(file);
-  if (store.uploadedFiles.length > 30) {
-    store.uploadedFiles = store.uploadedFiles.slice(0, 30);
-  }
-  await saveStore(store);
+  await mutateStore((store) => {
+    store.uploadedFiles.unshift(file);
+    if (store.uploadedFiles.length > 30) {
+      store.uploadedFiles = store.uploadedFiles.slice(0, 30);
+    }
+  });
   return file;
 }
 
 export async function deleteUploadedFile(id: string): Promise<boolean> {
-  const store = await ensureStore();
+  return mutateStore((store) => {
   const next = store.uploadedFiles.filter((f) => f.id !== id);
   if (next.length === store.uploadedFiles.length) return false;
   store.uploadedFiles = next;
-  await saveStore(store);
   return true;
+  });
 }
 
 // --- Agent Execution Runs CRUD ---
@@ -644,29 +721,31 @@ export async function getAgentRun(id: string): Promise<AgentExecutionRun | null>
 
 export async function upsertAgentRun(
   run: AgentExecutionRun,
+  expectedApprovalKey?: string,
 ): Promise<AgentExecutionRun> {
-  const store = await ensureStore();
-  const idx = store.agentRuns.findIndex((r) => r.id === run.id);
   const copy = structuredClone(run);
-  if (idx >= 0) {
-    store.agentRuns[idx] = copy;
-  } else {
-    store.agentRuns.unshift(copy);
-  }
-  if (store.agentRuns.length > 40) {
-    store.agentRuns = store.agentRuns.slice(0, 40);
-  }
-  await saveStore(store);
+  await mutateStore((store) => {
+    const idx = store.agentRuns.findIndex((r) => r.id === run.id);
+    const current = store.agentRuns[idx];
+    if (expectedApprovalKey !== undefined && (current?.state !== 'AWAITING_APPROVAL' ||
+        approvalKey(current.pendingApproval) !== expectedApprovalKey)) {
+      throw new ApprovalConflict('This approval is no longer pending.');
+    }
+    if (idx >= 0) store.agentRuns[idx] = copy;
+    else store.agentRuns.unshift(copy);
+    // Keep all pending requests, even when there are more than 40 runs.
+    store.agentRuns = store.agentRuns.filter((entry, index) => index < 40 || entry.state === 'AWAITING_APPROVAL');
+  });
   return copy;
 }
 
 export async function deleteAgentRun(id: string): Promise<boolean> {
-  const store = await ensureStore();
-  const next = store.agentRuns.filter((r) => r.id !== id);
-  if (next.length === store.agentRuns.length) return false;
-  store.agentRuns = next;
-  await saveStore(store);
-  return true;
+  return mutateStore((store) => {
+    const next = store.agentRuns.filter((r) => r.id !== id);
+    const deleted = next.length !== store.agentRuns.length;
+    store.agentRuns = next;
+    return deleted;
+  });
 }
 
 // --- Phase 8: Dynamic Skills & Capability Gaps CRUD ---
@@ -687,33 +766,28 @@ export async function getDynamicSkill(idOrSkillId: string): Promise<DynamicSkill
 
 export async function upsertDynamicSkill(
   record: DynamicSkillRecord,
+  expected?: Pick<DynamicSkillRecord, 'status' | 'contentHash' | 'updatedAt'>,
 ): Promise<DynamicSkillRecord> {
-  const store = await ensureStore();
-  const idx = store.dynamicSkills.findIndex(
-    (s) => s.id === record.id || s.skillId === record.skillId,
-  );
   const copy = structuredClone(record);
-  if (idx >= 0) {
-    store.dynamicSkills[idx] = copy;
-  } else {
-    store.dynamicSkills.unshift(copy);
-  }
-  if (store.dynamicSkills.length > 80) {
-    store.dynamicSkills = store.dynamicSkills.slice(0, 80);
-  }
-  await saveStore(store);
+  await mutateStore((store) => {
+    const idx = store.dynamicSkills.findIndex((s) => s.id === copy.id || s.skillId === copy.skillId);
+    const previous = store.dynamicSkills[idx];
+    if (expected && (!previous || previous.status !== expected.status || previous.contentHash !== expected.contentHash ||
+        previous.updatedAt !== expected.updatedAt)) throw new Error('The displayed skill approval is stale.');
+    if (idx >= 0) store.dynamicSkills[idx] = copy;
+    else store.dynamicSkills.unshift(copy);
+    store.dynamicSkills = store.dynamicSkills.filter((entry, index) => index < 80 || entry.status === 'AWAITING_APPROVAL');
+  });
   return copy;
 }
 
 export async function deleteDynamicSkill(idOrSkillId: string): Promise<boolean> {
-  const store = await ensureStore();
-  const next = store.dynamicSkills.filter(
-    (s) => s.id !== idOrSkillId && s.skillId !== idOrSkillId,
-  );
-  if (next.length === store.dynamicSkills.length) return false;
-  store.dynamicSkills = next;
-  await saveStore(store);
-  return true;
+  return mutateStore((store) => {
+    const next = store.dynamicSkills.filter((s) => s.id !== idOrSkillId && s.skillId !== idOrSkillId);
+    const deleted = next.length !== store.dynamicSkills.length;
+    store.dynamicSkills = next;
+    return deleted;
+  });
 }
 
 export async function listCapabilityGaps(): Promise<CapabilityGapReport[]> {
@@ -724,28 +798,28 @@ export async function listCapabilityGaps(): Promise<CapabilityGapReport[]> {
 export async function upsertCapabilityGap(
   gap: CapabilityGapReport,
 ): Promise<CapabilityGapReport> {
-  const store = await ensureStore();
-  const idx = store.capabilityGaps.findIndex((g) => g.id === gap.id);
   const copy = structuredClone(gap);
-  if (idx >= 0) {
-    store.capabilityGaps[idx] = copy;
-  } else {
-    store.capabilityGaps.unshift(copy);
-  }
-  if (store.capabilityGaps.length > 60) {
-    store.capabilityGaps = store.capabilityGaps.slice(0, 60);
-  }
-  await saveStore(store);
+  await mutateStore((store) => {
+    const idx = store.capabilityGaps.findIndex((g) => g.id === gap.id);
+    if (idx >= 0) {
+      store.capabilityGaps[idx] = copy;
+    } else {
+      store.capabilityGaps.unshift(copy);
+    }
+    if (store.capabilityGaps.length > 60) {
+      store.capabilityGaps = store.capabilityGaps.slice(0, 60);
+    }
+  });
   return copy;
 }
 
 export async function deleteCapabilityGap(id: string): Promise<boolean> {
-  const store = await ensureStore();
+  return mutateStore((store) => {
   const next = store.capabilityGaps.filter((g) => g.id !== id);
   if (next.length === store.capabilityGaps.length) return false;
   store.capabilityGaps = next;
-  await saveStore(store);
   return true;
+  });
 }
 
 export async function listExecutionCheckpoints(
@@ -766,28 +840,28 @@ export async function getExecutionCheckpoint(
 export async function upsertExecutionCheckpoint(
   checkpoint: ExecutionCheckpoint,
 ): Promise<ExecutionCheckpoint> {
-  const store = await ensureStore();
-  const idx = store.checkpoints.findIndex((c) => c.runId === checkpoint.runId);
   const copy = structuredClone(checkpoint);
-  if (idx >= 0) {
-    store.checkpoints[idx] = copy;
-  } else {
-    store.checkpoints.unshift(copy);
-  }
-  if (store.checkpoints.length > 60) {
-    store.checkpoints = store.checkpoints.slice(0, 60);
-  }
-  await saveStore(store);
+  await mutateStore((store) => {
+    const idx = store.checkpoints.findIndex((c) => c.runId === checkpoint.runId);
+    if (idx >= 0) {
+      store.checkpoints[idx] = copy;
+    } else {
+      store.checkpoints.unshift(copy);
+    }
+    if (store.checkpoints.length > 60) {
+      store.checkpoints = store.checkpoints.slice(0, 60);
+    }
+  });
   return copy;
 }
 
 export async function deleteExecutionCheckpoint(runId: string): Promise<boolean> {
-  const store = await ensureStore();
+  return mutateStore((store) => {
   const next = store.checkpoints.filter((c) => c.runId !== runId);
   if (next.length === store.checkpoints.length) return false;
   store.checkpoints = next;
-  await saveStore(store);
   return true;
+  });
 }
 
 export async function getIdempotencyRecord(
@@ -800,49 +874,44 @@ export async function getIdempotencyRecord(
 export async function upsertIdempotencyRecord(
   record: IdempotencyRecord,
 ): Promise<IdempotencyRecord> {
-  const store = await ensureStore();
-  const idx = store.idempotencyRecords.findIndex((r) => r.key === record.key);
   const copy = structuredClone(record);
-  if (idx >= 0) {
-    store.idempotencyRecords[idx] = copy;
-  } else {
-    store.idempotencyRecords.unshift(copy);
-  }
-  if (store.idempotencyRecords.length > 250) {
-    store.idempotencyRecords = store.idempotencyRecords.slice(0, 250);
-  }
-  await saveStore(store);
+  await mutateStore((store) => {
+    const idx = store.idempotencyRecords.findIndex((r) => r.key === record.key);
+    if (idx >= 0) {
+      store.idempotencyRecords[idx] = copy;
+    } else {
+      store.idempotencyRecords.unshift(copy);
+    }
+    if (store.idempotencyRecords.length > 250) {
+      store.idempotencyRecords = store.idempotencyRecords.slice(0, 250);
+    }
+  });
   return copy;
 }
 
 export async function markIdempotencyRolledBack(runId: string): Promise<number> {
-  const store = await ensureStore();
-  let updated = 0;
-  for (const rec of store.idempotencyRecords) {
-    if (rec.runId === runId && !rec.rolledBack) {
-      rec.rolledBack = true;
-      updated += 1;
+  return mutateStore((store) => {
+    let updated = 0;
+    for (const rec of store.idempotencyRecords) {
+      if (rec.runId === runId && !rec.rolledBack) {
+        rec.rolledBack = true;
+        updated += 1;
+      }
     }
-  }
-  if (updated > 0) {
-    await saveStore(store);
-  }
-  return updated;
+    return updated;
+  });
 }
 
 export async function deleteIdempotencyRecordsForRun(
   runId: string,
 ): Promise<number> {
-  const store = await ensureStore();
-  const before = store.idempotencyRecords.length;
-  store.idempotencyRecords = store.idempotencyRecords.filter(
-    (r) => r.runId !== runId,
-  );
-  const removed = before - store.idempotencyRecords.length;
-  if (removed > 0) {
-    await saveStore(store);
-  }
-  return removed;
+  return mutateStore((store) => {
+    const before = store.idempotencyRecords.length;
+    store.idempotencyRecords = store.idempotencyRecords.filter(
+      (r) => r.runId !== runId,
+    );
+    return before - store.idempotencyRecords.length;
+  });
 }
 
 export async function listRecoveryDiagnoses(): Promise<RootCauseDiagnosis[]> {
@@ -853,28 +922,28 @@ export async function listRecoveryDiagnoses(): Promise<RootCauseDiagnosis[]> {
 export async function recordPersistedDiagnosis(
   diagnosis: RootCauseDiagnosis,
 ): Promise<RootCauseDiagnosis> {
-  const store = await ensureStore();
-  const idx = store.recoveryDiagnoses.findIndex((d) => d.id === diagnosis.id);
   const copy = structuredClone(diagnosis);
-  if (idx >= 0) {
-    store.recoveryDiagnoses[idx] = copy;
-  } else {
-    store.recoveryDiagnoses.unshift(copy);
-  }
-  if (store.recoveryDiagnoses.length > 80) {
-    store.recoveryDiagnoses = store.recoveryDiagnoses.slice(0, 80);
-  }
-  await saveStore(store);
+  await mutateStore((store) => {
+    const idx = store.recoveryDiagnoses.findIndex((d) => d.id === diagnosis.id);
+    if (idx >= 0) {
+      store.recoveryDiagnoses[idx] = copy;
+    } else {
+      store.recoveryDiagnoses.unshift(copy);
+    }
+    if (store.recoveryDiagnoses.length > 80) {
+      store.recoveryDiagnoses = store.recoveryDiagnoses.slice(0, 80);
+    }
+  });
   return copy;
 }
 
 export async function deleteRecoveryDiagnosis(id: string): Promise<boolean> {
-  const store = await ensureStore();
+  return mutateStore((store) => {
   const next = store.recoveryDiagnoses.filter((d) => d.id !== id);
   if (next.length === store.recoveryDiagnoses.length) return false;
   store.recoveryDiagnoses = next;
-  await saveStore(store);
   return true;
+  });
 }
 
 

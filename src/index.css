@@ -1,5 +1,64 @@
 @import "tailwindcss";
 
+html.native-orb-host, .native-orb-host body, .native-orb-host #root,
+html.native-approval-host, .native-approval-host body, .native-approval-host #root { background: transparent; }
+.native-orb {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  user-select: none;
+  -webkit-app-region: drag;
+  animation: orb-appear 300ms ease-out both;
+}
+.native-orb-departing { animation: orb-disappear 300ms ease-in both; }
+.native-orb-canvas { position: absolute; inset: 0; pointer-events: none; }
+.native-orb-status {
+  position: absolute;
+  inset-inline: 24px;
+  bottom: 8.6%;
+  width: fit-content;
+  max-width: calc(100% - 48px);
+  margin-inline: auto;
+  border: 1px solid #e2e8f055;
+  border-radius: 14px;
+  padding: 4px 10px;
+  background: #10141cef;
+  color: #f8fafc;
+  font: 600 11px/1.4 system-ui, sans-serif;
+  text-transform: capitalize;
+  text-align: center;
+}
+.native-orb-status small { display: block; font-size: 11px; font-weight: 400; text-transform: none; }
+.native-orb-resize { position: absolute; right: 0; bottom: 0; width: 24px; height: 24px; cursor: nwse-resize; touch-action: none; -webkit-app-region: no-drag; }
+.native-orb-resize:hover::after { content: ''; position: absolute; inset: 10px 4px 4px 10px; border-right: 1px solid #e5e7eb; border-bottom: 1px solid #e5e7eb; }
+.native-orb[data-phase="error"] .native-orb-status { border-color: #fb7185; }
+@keyframes orb-appear { from { opacity: 0; transform: scale(.78); } to { opacity: 1; transform: scale(1); } }
+@keyframes orb-disappear { to { opacity: 0; transform: scale(.8); } }
+@media (prefers-reduced-motion: reduce) { .native-orb { animation-duration: 1ms; } }
+
+.desktop-approval { position: absolute; inset: 8px; display: flex; flex-direction: column; overflow: hidden; border-radius: 16px; border: 1px solid #bfc4ce66; background: #0a0b0ef2; color: #eef0f4; font: 13px/1.45 system-ui, sans-serif; animation: approval-in 150ms ease-out both; }
+.desktop-approval-leaving { animation: approval-out 150ms ease-in both; pointer-events: none; }
+.desktop-approval header, .desktop-approval footer { display: flex; align-items: center; gap: 8px; padding: 11px 14px; }
+.desktop-approval header { justify-content: space-between; border-bottom: 1px solid #ffffff22; color: #c3c8d2; }
+.desktop-approval-details { padding: 12px 14px 6px; flex: 1; overflow: auto; overflow-wrap: anywhere; }
+.desktop-approval h1 { font-size: 17px; font-weight: 650; margin-bottom: 9px; }
+.desktop-approval dt { font-size: 11px; font-weight: 650; color: #bfc4ce; margin-top: 8px; }
+.desktop-approval dd { margin: 2px 0 0; }
+.desktop-approval dd dl { padding-left: 8px; border-left: 1px solid #ffffff30; }
+.desktop-approval code { white-space: pre-wrap; font-size: 11px; }
+.desktop-approval-risk { text-transform: capitalize; }
+.desktop-approval footer { border-top: 1px solid #ffffff22; }
+.desktop-approval footer span { margin-right: auto; color: #bfc4ce; font-size: 11px; }
+.desktop-approval button { cursor: pointer; border: 1px solid #ffffff38; border-radius: 8px; padding: 6px 10px; font-weight: 650; }
+.desktop-approval header button { border: 0; padding: 0 6px; font-size: 20px; line-height: 1; }
+.desktop-approval footer button:last-child { background: #e2e5eb; color: #0a0b0e; }
+.desktop-approval button:hover:not(:disabled) { box-shadow: inset 0 0 0 1px #a0a8b9; }
+.desktop-approval button:disabled { opacity: .48; cursor: default; }
+.desktop-approval-error { padding: 4px 14px; color: #f4c8c8; }
+@keyframes approval-in { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: none; } }
+@keyframes approval-out { to { opacity: 0; transform: translateY(5px); } }
+@media (prefers-reduced-motion: reduce) { .desktop-approval { animation-duration: 1ms; } }
+
 @theme {
   --font-display: "Outfit", system-ui, sans-serif;
   --font-sans: "Plus Jakarta Sans", system-ui, sans-serif;

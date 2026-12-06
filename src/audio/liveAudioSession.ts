@@ -55,76 +55,166 @@ export function base64Pcm16ToFloat32(base64: string): {
   };
 }
 
+export type AudioTrace = (event: string, fields?: Record<string, string | number | boolean>) => void;
+
+export const AUDIO_TRACE_PREFIX = '[ophion-audio] ';
+
+export function createAudioTrace(surface: 'electron' | 'dashboard') {
+  let enabled = false;
+  const trace: AudioTrace = (event, fields = {}) => {
+    if (!enabled) return;
+    console.debug(AUDIO_TRACE_PREFIX + JSON.stringify({
+      timestamp: new Date().toISOString(),
+      monotonicMs: Math.round(performance.now()),
+      surface,
+      event,
+      ...fields,
+    }));
+  };
+  return { trace, enable: () => { enabled = true; } };
+}
+
+const START_LEAD_SECONDS = 0.12;
+const SCHEDULE_MARGIN_SECONDS = 0.005;
+
 export class GaplessPcmPlayer {
   private ctx: AudioContext | null = null;
   private nextStartTime = 0;
   private activeSources = new Set<AudioBufferSourceNode>();
-  private onLevel: (level: number) => void;
-  private onPlaybackIdle?: () => void;
+  private pending: Promise<unknown> = Promise.resolve();
+  private generation = 0;
+  private turn = 0;
+  private finishRequested = false;
+  private completed = false;
+  private cancelledThrough = 0;
+  private sequence = 0;
+  private disposed = false;
 
-  constructor(onLevel: (level: number) => void, onPlaybackIdle?: () => void) {
-    this.onLevel = onLevel;
-    this.onPlaybackIdle = onPlaybackIdle;
+  constructor(
+    private readonly onLevel: (level: number) => void,
+    private readonly onPlaybackIdle?: () => void,
+    private readonly trace?: AudioTrace,
+  ) {}
+
+  public enqueueBase64Pcm(base64: string, turn = 1, sequence?: number, sampleRate = 24000): Promise<void> {
+    if (this.disposed || turn <= this.cancelledThrough || turn < this.turn) return Promise.resolve();
+    if (turn !== this.turn) {
+      this.turn = turn;
+      this.finishRequested = false;
+      this.completed = false;
+      this.sequence = 0;
+    }
+    if (this.finishRequested || (sequence !== undefined && sequence <= this.sequence)) {
+      this.trace?.('chunk_discarded', { turn, sequence: sequence ?? 0 });
+      return Promise.resolve();
+    }
+    if (sequence !== undefined && this.sequence && sequence !== this.sequence + 1) {
+      this.trace?.('sequence_gap', { turn, expected: this.sequence + 1, actual: sequence });
+    }
+    this.sequence = sequence ?? this.sequence + 1;
+    const generation = this.generation;
+    const operation = this.pending.then(async () => {
+      if (generation !== this.generation || this.disposed) return;
+      const ctx = this.ctx ??= new AudioContext();
+      if (ctx.state === 'suspended') await ctx.resume();
+      if (generation !== this.generation || this.disposed) return;
+
+      const { samples, rms } = base64Pcm16ToFloat32(base64);
+      if (!samples.length) return;
+      const buffer = ctx.createBuffer(1, samples.length, sampleRate);
+      buffer.getChannelData(0).set(samples);
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+      source.connect(ctx.destination);
+
+      const now = ctx.currentTime;
+      const queueDepthMs = Math.round(Math.max(0, this.nextStartTime - now) * 1000);
+      const hasSchedule = this.nextStartTime > 0;
+      const missedDeadline = hasSchedule && this.nextStartTime < now + SCHEDULE_MARGIN_SECONDS;
+      if (missedDeadline) this.trace?.('underrun', {
+        turn, lateMs: Math.round((now - this.nextStartTime) * 1000), queuedSources: this.activeSources.size,
+      });
+      const startAt = !hasSchedule || missedDeadline ? now + START_LEAD_SECONDS : this.nextStartTime;
+      this.nextStartTime = startAt + buffer.duration;
+      this.activeSources.add(source);
+      this.trace?.('chunk_scheduled', {
+        turn, sequence: sequence ?? 0, queueDepthMs, frames: samples.length, sampleRate,
+        outputSampleRate: ctx.sampleRate, leadMs: Math.round((startAt - now) * 1000),
+      });
+      this.onLevel(Math.min(1, rms * 3.2));
+
+      source.onended = () => {
+        source.disconnect();
+        if (generation !== this.generation || !this.activeSources.delete(source)) return;
+        if (!this.activeSources.size) {
+          this.onLevel(0);
+          this.markDrained();
+        }
+      };
+      source.start(startAt);
+    });
+    this.pending = operation.catch(() => {});
+    return operation;
   }
 
-  public async enqueueBase64Pcm(base64: string): Promise<void> {
-    if (!this.ctx || this.ctx.state === 'closed') {
-      this.ctx = new AudioContext({ sampleRate: 24000 });
-      this.nextStartTime = this.ctx.currentTime;
-    }
-    if (this.ctx.state === 'suspended') {
-      await this.ctx.resume();
-    }
-
-    const { samples, rms } = base64Pcm16ToFloat32(base64);
-    if (samples.length === 0) return;
-
-    const audioBuffer = this.ctx.createBuffer(1, samples.length, 24000);
-    audioBuffer.getChannelData(0).set(samples);
-
-    const source = this.ctx.createBufferSource();
-    source.buffer = audioBuffer;
-    source.connect(this.ctx.destination);
-
-    const startAt = Math.max(this.ctx.currentTime + 0.015, this.nextStartTime);
-    this.nextStartTime = startAt + audioBuffer.duration;
-    this.activeSources.add(source);
-
-    this.onLevel(Math.min(1, rms * 3.2));
-
-    source.onended = () => {
-      this.activeSources.delete(source);
-      if (this.activeSources.size === 0) {
-        this.onLevel(0);
-        this.onPlaybackIdle?.();
+  public finishTurn(turn: number): boolean {
+    if (turn !== this.turn || turn <= this.cancelledThrough || this.finishRequested) return false;
+    this.finishRequested = true;
+    const generation = this.generation;
+    void this.pending.then(() => {
+      if (generation === this.generation && turn === this.turn) {
+        this.completed = true;
+        this.markDrained();
       }
-    };
+    });
+    return true;
+  }
 
-    source.start(startAt);
+  public isPlaying(): boolean {
+    return this.turn !== 0;
+  }
+
+  private markDrained(): void {
+    if (!this.completed || this.activeSources.size || !this.turn) return;
+    this.trace?.('turn_drained', { turn: this.turn });
+    this.cancelledThrough = Math.max(this.cancelledThrough, this.turn);
+    this.turn = 0;
+    this.finishRequested = false;
+    this.completed = false;
+    this.nextStartTime = 0;
+    this.onPlaybackIdle?.();
+  }
+
+  public stopTurn(turn: number): boolean {
+    this.cancelledThrough = Math.max(this.cancelledThrough, turn);
+    if (this.turn > turn) return false;
+    const stopped = this.turn !== 0;
+    this.stopAll();
+    return stopped;
   }
 
   public stopAll(): void {
-    for (const src of this.activeSources) {
-      try {
-        src.stop();
-        src.disconnect();
-      } catch {
-        // Ignore already stopped
-      }
+    this.generation++;
+    this.pending = Promise.resolve();
+    this.turn = 0;
+    this.finishRequested = false;
+    this.completed = false;
+    this.nextStartTime = 0;
+    for (const source of this.activeSources) {
+      source.onended = null;
+      source.stop();
+      source.disconnect();
     }
     this.activeSources.clear();
-    if (this.ctx && this.ctx.state !== 'closed') {
-      this.nextStartTime = this.ctx.currentTime;
-    }
     this.onLevel(0);
   }
 
   public async dispose(): Promise<void> {
+    this.disposed = true;
     this.stopAll();
-    if (this.ctx && this.ctx.state !== 'closed') {
-      await this.ctx.close().catch(() => undefined);
-    }
+    const ctx = this.ctx;
     this.ctx = null;
+    if (ctx && ctx.state !== 'closed') await ctx.close().catch(() => undefined);
   }
 }
 

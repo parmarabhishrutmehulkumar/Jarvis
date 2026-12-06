@@ -18,7 +18,7 @@ import {
 } from './retrieval.ts';
 import { isExplicitlyPrivateText, sanitizeForCloudProvider } from './privacy.ts';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const DATA_DIR = path.resolve(process.env.PROJECT_X_DATA_DIR ?? 'data');
 const SESSIONS_PATH = path.join(DATA_DIR, 'context-sessions.json');
 const MAX_STORED_SESSIONS = 25;
 const VERBATIM_WINDOW_FOR_COMPRESSION = 4;

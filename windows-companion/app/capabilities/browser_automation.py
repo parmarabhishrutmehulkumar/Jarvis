@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import sys
 import urllib.parse
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -76,7 +77,17 @@ class BrowserSessionManager:
             if self._context is not None and self._browser is not None and self._browser.is_connected():
                 return self._context
             self._pw = await async_playwright().start()
-            self._browser = await self._pw.chromium.launch(headless=self.config.browser_headless)
+            chromium = self._pw.chromium
+            try:
+                use_edge = sys.platform == "win32" and not Path(chromium.executable_path).is_file()
+                self._browser = await chromium.launch(
+                    headless=self.config.browser_headless,
+                    channel="msedge" if use_edge else None,
+                )
+            except Exception:
+                await self._pw.stop()
+                self._pw = None
+                raise
             downloads_path = self.config.authorized_folders.get("downloads") or str(Path.home() / "Downloads")
             self._context = await self._browser.new_context(
                 accept_downloads=True,

@@ -6,3 +6,9 @@ coverage/
 *.log
 .env*
 !.env.example
+.venv/
+__pycache__/
+windows-companion/models/
+*.db
+*.db-shm
+*.db-wal

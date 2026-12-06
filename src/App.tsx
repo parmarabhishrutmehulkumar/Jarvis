@@ -7,6 +7,7 @@ import { MemoryView } from './components/MemoryView';
 import { TasksView } from './components/TasksView';
 import { SkillsView } from './components/SkillsView';
 import { SettingsView } from './components/SettingsView';
+import { NativeOrb } from './components/NativeOrb';
 
 function WorkspaceShell() {
   const { activeSection } = useAssistant();
@@ -40,9 +41,10 @@ function WorkspaceShell() {
 }
 
 export default function App() {
+  const nativeOrb = window.projectXOrb;
   return (
-    <AssistantProvider>
-      <WorkspaceShell />
+    <AssistantProvider nativeOrb={Boolean(nativeOrb)}>
+      {nativeOrb ? <NativeOrb bridge={nativeOrb} /> : <WorkspaceShell />}
     </AssistantProvider>
   );
 }

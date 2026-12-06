@@ -1,0 +1,247 @@
+const { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, screen, session, shell, Tray } = require('electron');
+const { spawn } = require('node:child_process');
+const { randomBytes } = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+const { startApprovalWindow } = require('./approvalWindow.cjs');
+
+const root = path.resolve(__dirname, '..');
+const origin = 'http://127.0.0.1:3000';
+const orbUrl = `${origin}/orb`;
+const minOrbSize = 150;
+const maxOrbSize = 500;
+const defaultOrbSize = 320;
+const desktopToken = randomBytes(32).toString('hex');
+const children = [];
+let orb;
+let tray;
+let quitting = false;
+let saveTimer;
+
+app.setName('Project X');
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+
+function trayIcon() {
+  const size = 24;
+  const pixels = Buffer.alloc(size * size * 4);
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const radius = Math.hypot(x - 11.5, y - 11.5);
+      const offset = (y * size + x) * 4;
+      pixels.fill(255, offset, offset + 3);
+      pixels[offset + 3] = radius < 4 || (radius > 8 && radius < 10) ? 255 : 0;
+    }
+  }
+  return nativeImage.createFromBitmap(pixels, { width: size, height: size });
+}
+
+function getOrbBounds(area, maxSize) {
+  let size = Math.min(defaultOrbSize, maxSize);
+  try {
+    const bounds = JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'orb-position.json'), 'utf8'));
+    if (bounds.version === 3 && Number.isInteger(bounds.size)) {
+      size = Math.max(minOrbSize, Math.min(bounds.size, maxSize));
+      if (Number.isInteger(bounds.x) && Number.isInteger(bounds.y)) {
+        return { x: bounds.x, y: bounds.y, width: size, height: size };
+      }
+    }
+    if (bounds.version === 2 && Number.isInteger(bounds.x) && Number.isInteger(bounds.y)) {
+      const offset = Math.round((440 - size) / 2);
+      return { x: bounds.x + offset, y: bounds.y + offset, width: size, height: size };
+    }
+  } catch { /* The first run has no saved position. */ }
+  return {
+    x: area.x + Math.round((area.width - size) / 2),
+    y: area.y + Math.round((area.height - size) / 2),
+    width: size, height: size,
+  };
+}
+
+function clampPosition(bounds) {
+  const area = screen.getDisplayMatching(bounds).workArea;
+  return [
+    Math.max(area.x, Math.min(bounds.x, area.x + area.width - bounds.width)),
+    Math.max(area.y, Math.min(bounds.y, area.y + area.height - bounds.height)),
+  ];
+}
+
+function startChild(executable, args, cwd, env, ipc = false) {
+  const log = fs.openSync(path.join(app.getPath('logs'), ipc ? 'server.log' : 'companion.log'), 'w');
+  const childEnv = { ...process.env, ...env };
+  if (!ipc) {
+    delete childEnv.GEMINI_API_KEY;
+    delete childEnv.GROQ_API_KEY;
+    delete childEnv.PROJECT_X_SANDBOX_ATTESTATION_SECRET;
+  }
+  let child;
+  try {
+    child = spawn(executable, args, {
+      cwd, env: childEnv, windowsHide: true,
+      stdio: ipc ? ['ignore', log, log, 'ipc'] : ['ignore', log, log],
+    });
+  } finally {
+    fs.closeSync(log);
+  }
+  children.push(child);
+  child.on('error', (error) => {
+    if (!quitting) dialog.showErrorBox('Project X startup', error.message);
+  });
+  child.on('exit', () => {
+    if (!quitting) tray?.setToolTip('Project X · Service offline. See logs.');
+  });
+  return child;
+}
+
+async function command(action) {
+  const response = await fetch(`${origin}/api/lifecycle/command`, {
+    method: 'POST', signal: AbortSignal.timeout(5000),
+    headers: { 'Content-Type': 'application/json', 'X-Project-X-Desktop': desktopToken },
+    body: JSON.stringify({ action, source: 'tray' }),
+  });
+  if (!response.ok) throw new Error(`Lifecycle request failed (${response.status}).`);
+}
+
+function trayCommand(action) {
+  void command(action).catch(() => tray?.setToolTip('Project X · Service unavailable'));
+}
+
+async function start() {
+  app.setAppUserModelId('ProjectX.Assistant');
+  app.setAppLogsPath();
+  if (!fs.existsSync(path.join(root, 'dist', 'index.html'))) throw new Error('Build Project X with npm run build first.');
+  const companionRoot = path.join(root, 'windows-companion');
+  const python = path.join(companionRoot, '.venv', 'Scripts', 'python.exe');
+  if (!fs.existsSync(python)) throw new Error('Run windows-companion\\setup.ps1 first.');
+  const dataDir = process.env.PROJECT_X_DATA_DIR ?? path.join(app.getPath('userData'), 'data');
+  fs.mkdirSync(dataDir, { recursive: true });
+  for (const name of ['project-x-store.json', 'context-sessions.json']) {
+    const legacy = path.join(root, 'data', name);
+    if (fs.existsSync(legacy)) {
+      try {
+        fs.copyFileSync(legacy, path.join(dataDir, name), fs.constants.COPYFILE_EXCL);
+      } catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+      }
+    }
+  }
+  const server = startChild(process.execPath, ['--import', 'tsx', 'server.ts'], root, {
+    ELECTRON_RUN_AS_NODE: '1', NODE_ENV: 'production', PROJECT_X_BIND_HOST: '127.0.0.1',
+    PROJECT_X_DESKTOP_TOKEN: desktopToken, PROJECT_X_DATA_DIR: dataDir,
+  }, true);
+
+  for (let attempt = 0; ; attempt++) {
+    if (server.exitCode !== null || attempt === 80) throw new Error('The local server failed to start. See server.log.');
+    const ready = await fetch(`${origin}/api/desktop/ready`, {
+      headers: { 'X-Project-X-Desktop': desktopToken }, signal: AbortSignal.timeout(500),
+    }).then((response) => response.status === 204, () => false);
+    if (ready) break;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+
+  const isolated = session.fromPartition('project-x-orb');
+  isolated.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] }, (details, callback) => {
+    const endpoint = new URL(details.url);
+    callback({ cancel: endpoint.origin !== origin && endpoint.origin !== 'ws://127.0.0.1:3000' });
+  });
+  isolated.setPermissionCheckHandler((contents, permission, requestingOrigin, details) =>
+    contents === orb?.webContents && permission === 'media' && requestingOrigin === origin && details.mediaType === 'audio');
+  isolated.setPermissionRequestHandler((contents, permission, callback, details) =>
+    callback(contents === orb?.webContents && permission === 'media' &&
+      contents.getURL() === orbUrl && details.mediaTypes?.length === 1 && details.mediaTypes[0] === 'audio'));
+  isolated.webRequest.onBeforeSendHeaders({ urls: [`${origin}/*`, 'ws://127.0.0.1:3000/*'] }, (details, callback) => {
+    callback({ requestHeaders: { ...details.requestHeaders, 'X-Project-X-Desktop': desktopToken } });
+  });
+  const { bounds, workArea } = screen.getPrimaryDisplay();
+  const maxSize = Math.min(maxOrbSize, workArea.width, workArea.height);
+  orb = new BrowserWindow({
+    ...getOrbBounds(bounds, maxSize), show: false,
+    frame: false, transparent: true, backgroundColor: '#00000000', alwaysOnTop: true,
+    skipTaskbar: true, focusable: false, resizable: false, hasShadow: false,
+    webPreferences: { session: isolated, preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true, sandbox: true, nodeIntegration: false, backgroundThrottling: false },
+  });
+  orb.setPosition(...clampPosition(orb.getBounds()));
+  function saveOrbBounds() {
+    if (orb.isDestroyed()) return;
+    const { x, y, width } = orb.getBounds();
+    fs.writeFileSync(path.join(app.getPath('userData'), 'orb-position.json'), JSON.stringify({ version: 3, x, y, size: width }));
+  }
+  function scheduleSave() {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(saveOrbBounds, 180);
+  }
+  orb.on('move', scheduleSave);
+  orb.on('resize', scheduleSave);
+  orb.on('close', () => {
+    clearTimeout(saveTimer);
+    saveOrbBounds();
+  });
+  orb.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  if (process.env.OPHION_AUDIO_DIAGNOSTICS === '1') {
+    const audioLog = fs.createWriteStream(path.join(app.getPath('logs'), 'audio-renderer.log'), { flags: 'a' });
+    audioLog.on('error', () => {});
+    orb.webContents.on('console-message', (details, _level, legacyMessage) => {
+      const message = details.message ?? legacyMessage;
+      if (message?.startsWith('[ophion-audio] ')) audioLog.write(message + '\n');
+    });
+    app.once('before-quit', () => audioLog.end());
+  }
+  orb.webContents.on('will-navigate', (event) => event.preventDefault());
+  orb.webContents.on('render-process-gone', () => {
+    if (!quitting) {
+      orb.hide();
+      trayCommand('standby');
+      void orb.loadURL(orbUrl).catch(() => {});
+    }
+  });
+  function trusted(event) {
+    return event.sender === orb.webContents && event.senderFrame === orb.webContents.mainFrame && event.senderFrame.url === orbUrl;
+  }
+  ipcMain.on('orb:visibility', (event, visible) => {
+    if (!trusted(event)) return;
+    if (visible === true) orb.showInactive();
+    else if (visible === false) orb.hide();
+  });
+  ipcMain.handle('orb:size', (event) => trusted(event) ? orb.getBounds().width : null);
+  ipcMain.on('orb:resize', (event, value) => {
+    if (!trusted(event) || !Number.isFinite(value)) return;
+    const current = orb.getBounds();
+    const area = screen.getDisplayMatching(current).workArea;
+    const size = Math.max(minOrbSize, Math.min(maxOrbSize, area.width, area.height, Math.round(value)));
+    if (size === current.width) return;
+    const next = { ...current, width: size, height: size };
+    const [x, y] = clampPosition(next);
+    orb.setBounds({ ...next, x, y });
+  });
+  await orb.loadURL(orbUrl);
+  startApprovalWindow({ app, orb, origin, desktopToken, session: isolated });
+  tray = new Tray(trayIcon());
+  tray.setToolTip('Project X');
+  tray.setContextMenu(Menu.buildFromTemplate([
+    { label: 'Activate Jarvis', click: () => trayCommand('activate') },
+    { label: 'Return to standby', click: () => trayCommand('standby') },
+    { label: 'Mute microphone', click: () => trayCommand('mute') },
+    { label: 'Unmute microphone', click: () => trayCommand('unmute') },
+    { label: 'Open dashboard', click: () => shell.openExternal(`${origin}/#settings`) },
+    { label: 'Open logs', click: () => shell.openPath(app.getPath('logs')) },
+    { type: 'separator' }, { label: 'Quit Project X', click: () => app.quit() },
+  ]));
+  startChild(python, ['-m', 'app.main'], companionRoot, {
+    PROJECT_X_DESKTOP_PARENT_PID: String(process.pid), COMPANION_TRAY_ENABLED: 'false', PYTHONUNBUFFERED: '1',
+  });
+}
+
+if (!app.requestSingleInstanceLock()) app.quit();
+else {
+  app.on('before-quit', () => {
+    quitting = true;
+    for (const child of children) {
+      if (child.connected) child.disconnect();
+      child.unref();
+    }
+  });
+  void app.whenReady().then(start).catch((error) => {
+    dialog.showErrorBox('Project X startup', error.message);
+    app.quit();
+  });
+}
