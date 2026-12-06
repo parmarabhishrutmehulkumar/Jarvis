@@ -95,6 +95,8 @@ class UiClickArgs(StrictModel):
     role: Optional[str] = Field(default=None, max_length=60)
     automationId: Optional[str] = Field(default=None, max_length=100)
     windowTitle: Optional[str] = Field(default=None, max_length=140)
+    processHint: Optional[str] = Field(default=None, max_length=80, description="Target process name e.g. whatsapp, chrome")
+    hwnd: Optional[int] = Field(default=None, description="Explicit window handle for unambiguous targeting")
     allowCoordinateFallback: bool = Field(default=False)
     x: Optional[int] = Field(default=None, ge=0, le=10000)
     y: Optional[int] = Field(default=None, ge=0, le=10000)
@@ -105,6 +107,8 @@ class UiTypeArgs(StrictModel):
     elementName: Optional[str] = Field(default=None, max_length=120)
     automationId: Optional[str] = Field(default=None, max_length=100)
     windowTitle: Optional[str] = Field(default=None, max_length=140)
+    processHint: Optional[str] = Field(default=None, max_length=80, description="Target process name e.g. whatsapp, chrome")
+    hwnd: Optional[int] = Field(default=None, description="Explicit window handle for unambiguous targeting")
     pressEnter: bool = Field(default=False)
 
 
@@ -112,11 +116,45 @@ class UiScrollArgs(StrictModel):
     direction: Literal["up", "down", "left", "right"] = Field(default="down")
     amount: int = Field(default=3, ge=1, le=12)
     windowTitle: Optional[str] = Field(default=None, max_length=140)
+    processHint: Optional[str] = Field(default=None, max_length=80)
+    hwnd: Optional[int] = Field(default=None)
 
 
 class UiShortcutArgs(StrictModel):
     shortcut: str = Field(min_length=1, max_length=40)
     windowTitle: Optional[str] = Field(default=None, max_length=140)
+    processHint: Optional[str] = Field(default=None, max_length=80, description="Target process name e.g. chrome, whatsapp")
+    hwnd: Optional[int] = Field(default=None)
+
+
+class SwitchAppArgs(StrictModel):
+    appName: str = Field(min_length=1, max_length=120, description="Application name or alias whose window should be focused")
+    action: Literal["focus", "minimize", "maximize", "restore"] = Field(default="focus")
+
+
+class CloseAppArgs(StrictModel):
+    appName: str = Field(min_length=1, max_length=120)
+    mode: Literal["graceful"] = Field(default="graceful", description="Only graceful WM_CLOSE is supported")
+
+
+class UserBrowserTabsArgs(StrictModel):
+    action: Literal["list", "select", "close"] = Field(default="list")
+    browser: Optional[str] = Field(default=None, max_length=40, description="chrome, edge, brave or firefox; defaults to the focused browser window")
+    tabTitle: Optional[str] = Field(default=None, max_length=200, description="Open tab title (substring match) to select or close")
+
+
+class VolumeArgs(StrictModel):
+    action: Literal["get", "set", "mute", "unmute"] = Field(default="get")
+    level: Optional[float] = Field(default=None, ge=0, le=100, description="Volume percent for action=set")
+
+
+class DisplayInfoArgs(StrictModel):
+    pass
+
+
+class BrightnessArgs(StrictModel):
+    action: Literal["get", "set"] = Field(default="get")
+    level: Optional[float] = Field(default=None, ge=0, le=100)
 
 
 class BrowserNavigateArgs(StrictModel):

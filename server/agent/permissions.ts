@@ -31,6 +31,7 @@ export const ALLOWED_RUNTIME_PERMISSIONS = new Set<CapabilityPermission>([
   'win_files_read',
   'win_files_write',
   'win_system_metrics',
+  'win_system',
   'win_windows_ui',
   'win_screen_capture',
   'win_gui_automation',

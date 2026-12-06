@@ -11,10 +11,12 @@ from ..audit_db import AuditDatabase
 from ..config import CompanionConfig
 from ..security import SecurityError, SecurityKernel
 from .apps import (
+    handle_close_app,
     handle_discover_apps,
     handle_is_app_running,
     handle_launch_app,
     handle_list_running_apps,
+    handle_switch_app,
 )
 from .browser import handle_open_website
 from .browser_automation import (
@@ -49,6 +51,7 @@ from .gui_automation import (
     handle_ui_scroll,
     handle_ui_shortcut,
     handle_ui_type,
+    handle_user_browser_tabs,
 )
 from .schemas import (
     ActiveWindowArgs,
@@ -58,10 +61,13 @@ from .schemas import (
     BrowserReadPageArgs,
     BrowserSearchArgs,
     BrowserTabsArgs,
+    BrightnessArgs,
     CaptureScreenArgs,
+    CloseAppArgs,
     CompanionCapabilitySpec,
     CreateFolderArgs,
     DiscoverAppsArgs,
+    DisplayInfoArgs,
     FileMetadataArgs,
     FocusWindowArgs,
     InspectUiTreeArgs,
@@ -81,14 +87,18 @@ from .schemas import (
     ReadDocumentArgs,
     RunDevPresetArgs,
     SearchFilesArgs,
+    SwitchAppArgs,
     SystemMetricsArgs,
     UiClickArgs,
     UiScrollArgs,
     UiShortcutArgs,
     UiTypeArgs,
     UndoFileActionArgs,
+    UserBrowserTabsArgs,
+    VolumeArgs,
     WriteFileArgs,
 )
+from .system_control import handle_brightness, handle_display_info, handle_volume
 from .system_info import handle_system_metrics
 from .windows_ui import handle_active_window, handle_list_windows
 from .workspace_dev import (
@@ -139,7 +149,7 @@ class CapabilityRegistry:
             # --- Apps & Process Control ---
             CompanionCapabilitySpec(
                 name="win_discover_apps",
-                description="Discover installed Windows applications from registry, App Paths, Start Menu, and built-in apps.",
+                description="Dynamically discover installed Windows applications from the registry, App Paths, Start Menu shortcuts, Microsoft Store / packaged apps (AUMIDs), per-user execution aliases, and running processes. Supports fuzzy and alias matching; newly installed applications are found without code changes.",
                 category="windows",
                 permission="win_apps",
                 risk_level="low",
@@ -298,7 +308,7 @@ class CapabilityRegistry:
             ),
             CompanionCapabilitySpec(
                 name="win_browser_tabs",
-                description="List, switch, or close tabs in the managed Playwright browser.",
+                description="List, switch, or close tabs in the ISOLATED Playwright browser session only. This does not see or touch the user's real Chrome/Edge/Brave/Firefox windows - use win_user_browser_tabs for those.",
                 category="windows",
                 permission="win_browser",
                 risk_level="low",
@@ -730,7 +740,7 @@ class CapabilityRegistry:
             ),
             CompanionCapabilitySpec(
                 name="win_ui_click",
-                description="Find a Windows UI element by semantic name, role, or automationId and click/invoke it.",
+                description="Find a Windows UI element by semantic name, role, or automationId inside a target window and click/invoke it. The target window (windowTitle, processHint or hwnd) must be resolved and verified foreground before any input.",
                 category="windows",
                 permission="win_gui_automation",
                 risk_level="high",
@@ -746,6 +756,8 @@ class CapabilityRegistry:
                         "role": {"type": "string", "description": "Control role e.g. Button, MenuItem, TabItem", "maxLength": 60},
                         "automationId": {"type": "string", "description": "UIA AutomationId", "maxLength": 100},
                         "windowTitle": {"type": "string", "description": "Target window title", "maxLength": 140},
+                        "processHint": {"type": "string", "description": "Target process name e.g. whatsapp, chrome", "maxLength": 80},
+                        "hwnd": {"type": "number", "description": "Explicit window handle for unambiguous targeting"},
                         "allowCoordinateFallback": {"type": "boolean", "description": "Allow x,y click only if UIA fails"},
                         "x": {"type": "number", "description": "Fallback X coordinate", "minimum": 0, "maximum": 10000},
                         "y": {"type": "number", "description": "Fallback Y coordinate", "minimum": 0, "maximum": 10000},
@@ -756,7 +768,7 @@ class CapabilityRegistry:
             ),
             CompanionCapabilitySpec(
                 name="win_ui_type",
-                description="Enter text into a semantic non-password Windows UI element or focused control.",
+                description="Enter text into a semantic non-password UI element. REQUIRES an explicit target: windowTitle/processHint/hwnd plus elementName or automationId. Never types into an unspecified or merely focused window; validates the foreground window immediately before every keystroke.",
                 category="windows",
                 permission="win_gui_automation",
                 risk_level="high",
@@ -769,9 +781,11 @@ class CapabilityRegistry:
                     "type": "object",
                     "properties": {
                         "text": {"type": "string", "description": "Text to type", "minLength": 1, "maxLength": 2000},
-                        "elementName": {"type": "string", "description": "Target input name", "maxLength": 120},
+                        "elementName": {"type": "string", "description": "Target input element name", "maxLength": 120},
                         "automationId": {"type": "string", "description": "Target AutomationId", "maxLength": 100},
                         "windowTitle": {"type": "string", "description": "Target window title", "maxLength": 140},
+                        "processHint": {"type": "string", "description": "Target process name e.g. whatsapp, chrome", "maxLength": 80},
+                        "hwnd": {"type": "number", "description": "Explicit window handle for unambiguous targeting"},
                         "pressEnter": {"type": "boolean", "description": "Press Enter after typing"},
                     },
                     "required": ["text"],
@@ -780,7 +794,7 @@ class CapabilityRegistry:
             ),
             CompanionCapabilitySpec(
                 name="win_ui_scroll",
-                description="Scroll an active or named Windows application window.",
+                description="Scroll an explicitly named Windows application window.",
                 category="windows",
                 permission="win_gui_automation",
                 risk_level="low",
@@ -794,7 +808,9 @@ class CapabilityRegistry:
                     "properties": {
                         "direction": {"type": "string", "description": "Scroll direction", "enum": ["up", "down", "left", "right"]},
                         "amount": {"type": "number", "description": "Scroll steps (1-12)", "minimum": 1, "maximum": 12},
-                        "windowTitle": {"type": "string", "description": "Optional target window", "maxLength": 140},
+                        "windowTitle": {"type": "string", "description": "Target window", "maxLength": 140},
+                        "processHint": {"type": "string", "description": "Target process name", "maxLength": 80},
+                        "hwnd": {"type": "number", "description": "Explicit window handle"},
                     },
                     "required": [],
                 },
@@ -802,7 +818,7 @@ class CapabilityRegistry:
             ),
             CompanionCapabilitySpec(
                 name="win_ui_shortcut",
-                description="Send a safe allowlisted navigation/editing keyboard shortcut (e.g. ctrl+f, ctrl+s, escape, enter).",
+                description="Send a safe allowlisted keyboard shortcut (e.g. ctrl+f, ctrl+s, escape) to an EXPLICITLY named target window (windowTitle, processHint or hwnd). The foreground window is verified before keys are sent; never fires into an unrelated window.",
                 category="windows",
                 permission="win_gui_automation",
                 risk_level="medium",
@@ -815,11 +831,140 @@ class CapabilityRegistry:
                     "type": "object",
                     "properties": {
                         "shortcut": {"type": "string", "description": "Allowlisted shortcut combo", "minLength": 1, "maxLength": 40},
-                        "windowTitle": {"type": "string", "description": "Optional target window", "maxLength": 140},
+                        "windowTitle": {"type": "string", "description": "Target window title", "maxLength": 140},
+                        "processHint": {"type": "string", "description": "Target process name e.g. chrome, whatsapp", "maxLength": 80},
+                        "hwnd": {"type": "number", "description": "Explicit window handle"},
                     },
                     "required": ["shortcut"],
                 },
                 handler=lambda args: handle_ui_shortcut(args, self.security, self.audit_db),
+            ),
+            # --- Application-level management (generic, target-aware) ---
+            CompanionCapabilitySpec(
+                name="win_switch_app",
+                description="Switch to, focus, minimize, maximize, or restore the open window of a named application (e.g. whatsapp, brave, vs code). Resolves the application's actual window first and verifies the foreground afterwards.",
+                category="windows",
+                permission="win_apps",
+                risk_level="medium",
+                read_only=False,
+                default_enabled=True,
+                default_require_confirmation=False,
+                timeout_seconds=10.0,
+                args_model=SwitchAppArgs,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "appName": {"type": "string", "description": "Application name or alias", "minLength": 1, "maxLength": 120},
+                        "action": {"type": "string", "description": "focus, minimize, maximize or restore", "enum": ["focus", "minimize", "maximize", "restore"]},
+                    },
+                    "required": ["appName"],
+                },
+                handler=lambda args: handle_switch_app(args, self.config),
+            ),
+            CompanionCapabilitySpec(
+                name="win_close_app",
+                description="Gracefully close all open windows of a named application (WM_CLOSE, never force-kill) and verify the windows are gone.",
+                category="windows",
+                permission="win_apps",
+                risk_level="medium",
+                read_only=False,
+                default_enabled=True,
+                default_require_confirmation=False,
+                timeout_seconds=12.0,
+                args_model=CloseAppArgs,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "appName": {"type": "string", "description": "Application name or alias", "minLength": 1, "maxLength": 120},
+                        "mode": {"type": "string", "description": "Close mode (graceful only)", "enum": ["graceful"]},
+                    },
+                    "required": ["appName"],
+                },
+                handler=lambda args: handle_close_app(args, self.config),
+            ),
+            # --- User browser tab management (real browser session, not Playwright) ---
+            CompanionCapabilitySpec(
+                name="win_user_browser_tabs",
+                description="Manage tabs in the user's EXISTING browser session (Chrome, Edge, Brave, Firefox): list open tabs, select/activate a tab by title, or close one. Uses Windows UI Automation tab selection - it never types into webpage inputs and never touches the isolated Playwright session used by win_browser_* tools.",
+                category="windows",
+                permission="win_gui_automation",
+                risk_level="medium",
+                read_only=False,
+                default_enabled=True,
+                default_require_confirmation=False,
+                timeout_seconds=14.0,
+                args_model=UserBrowserTabsArgs,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "description": "list, select or close", "enum": ["list", "select", "close"]},
+                        "browser": {"type": "string", "description": "chrome, edge, brave or firefox; defaults to the focused browser window", "maxLength": 40},
+                        "tabTitle": {"type": "string", "description": "Open tab title (substring match) for select/close", "maxLength": 200},
+                    },
+                    "required": ["action"],
+                },
+                handler=lambda args: handle_user_browser_tabs(args, self.security, self.audit_db),
+            ),
+            # --- Volume, display and brightness controls ---
+            CompanionCapabilitySpec(
+                name="win_volume",
+                description="Get, set, mute or unmute the Windows master output volume (0-100) via the Core Audio API, with verification.",
+                category="windows",
+                permission="win_system",
+                risk_level="low",
+                read_only=False,
+                default_enabled=True,
+                default_require_confirmation=False,
+                timeout_seconds=8.0,
+                args_model=VolumeArgs,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "description": "get, set, mute or unmute", "enum": ["get", "set", "mute", "unmute"]},
+                        "level": {"type": "number", "description": "Volume percent (0-100) for action=set", "minimum": 0, "maximum": 100},
+                    },
+                    "required": [],
+                },
+                handler=lambda args: handle_volume(args, self.config),
+            ),
+            CompanionCapabilitySpec(
+                name="win_display_info",
+                description="List attached displays with resolution, DPI and scaling percentage.",
+                category="windows",
+                permission="win_system",
+                risk_level="low",
+                read_only=True,
+                default_enabled=True,
+                default_require_confirmation=False,
+                timeout_seconds=8.0,
+                args_model=DisplayInfoArgs,
+                input_schema={
+                    "type": "object",
+                    "properties": {},
+                    "required": [],
+                },
+                handler=lambda args: handle_display_info(args, self.config),
+            ),
+            CompanionCapabilitySpec(
+                name="win_brightness",
+                description="Get or set display brightness (0-100) through WMI. Reports UNSUPPORTED honestly on external monitors without software brightness control.",
+                category="windows",
+                permission="win_system",
+                risk_level="low",
+                read_only=False,
+                default_enabled=True,
+                default_require_confirmation=False,
+                timeout_seconds=14.0,
+                args_model=BrightnessArgs,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "description": "get or set", "enum": ["get", "set"]},
+                        "level": {"type": "number", "description": "Brightness percent (0-100) for action=set", "minimum": 0, "maximum": 100},
+                    },
+                    "required": [],
+                },
+                handler=lambda args: handle_brightness(args, self.config),
             ),
             # --- Development Workspace Control ---
             CompanionCapabilitySpec(
