@@ -35,16 +35,17 @@ const VALID_WIN_PERMISSIONS = new Set<CapabilityPermission>([
   'win_files_read',
   'win_files_write',
   'win_system_metrics',
+  'win_system',
   'win_windows_ui',
   'win_screen_capture',
   'win_gui_automation',
   'win_dev_workspace',
 ]);
 
-function normalizePermission(raw: string): CapabilityPermission {
+function normalizePermission(raw: string): CapabilityPermission | undefined {
   return VALID_WIN_PERMISSIONS.has(raw as CapabilityPermission)
     ? (raw as CapabilityPermission)
-    : 'win_apps';
+    : undefined;
 }
 
 function mapSchemaProperties(
@@ -404,6 +405,7 @@ export class WindowsCompanionClient {
     this.registry.unregisterPrefix('win_');
     for (const cap of items) {
       const permission = normalizePermission(cap.permission);
+      if (!permission || !/^win_[a-z0-9_]+$/.test(cap.name) || this.registry.get(cap.name)) continue;
       const def: CapabilityDefinition = {
         name: cap.name,
         description: `${cap.description} (Live Windows Companion)`,
@@ -415,7 +417,8 @@ export class WindowsCompanionClient {
             ? cap.inputSchema.required
             : [],
         },
-        outputDescription: `Verified Windows Companion result for ${cap.name}.`,
+        outputDescription: cap.outputDescription || `Verified Windows Companion result for ${cap.name}.`,
+        ...(cap.outputSchema ? { outputSchema: cap.outputSchema } : {}),
         requiredPermissions: [permission],
         riskLevel:
           cap.riskLevel === 'high'
@@ -430,9 +433,10 @@ export class WindowsCompanionClient {
         timeoutMs: Math.max(4000, cap.timeoutMs || 15000),
         mutating: !cap.readOnly,
         cloudExposureSafe: true,
-        requiresApproval: () => {
+        requiresApproval: (args) => {
           const latest = this.capabilities.find((c) => c.name === cap.name);
-          return Boolean(latest ? latest.requireConfirmation : cap.requireConfirmation);
+          return Boolean(latest ? latest.requireConfirmation : cap.requireConfirmation) ||
+            (['win_focus_window', 'win_user_browser_tabs'].includes(cap.name) && args.action === 'close');
         },
         handler: async (args, ctx) => {
           return this.executeTool(cap.name, args, {
@@ -448,7 +452,7 @@ export class WindowsCompanionClient {
               evidence: outcome.summary || 'Windows Companion reported failure.',
             };
           }
-          const verifiedFlag = outcome.data.verified !== false;
+          const verifiedFlag = outcome.data.verified === true;
           return {
             verified: verifiedFlag,
             evidence: verifiedFlag
@@ -666,7 +670,7 @@ export class WindowsCompanionClient {
         mutatedStore: 'windows' as const,
         data: {
           ...(payload.data ?? {}),
-          verified: payload.verified !== false,
+          verified: payload.verified === true,
           auditId: payload.auditId,
           requestId: payload.requestId,
         },

@@ -1,6 +1,6 @@
 # PROJECT X — Secure Windows Companion (Local Agent Runtime)
 
-Independently runnable Python 3.11+ local runtime (**Protocol `1.1.0`**, **36 capabilities**) for Windows 11 that gives **PROJECT X** verified desktop awareness, structured UI/browser automation, confined document workflows, and workspace diagnostics under a deterministic security and permission kernel.
+Independently runnable Python 3.11+ local runtime (**Protocol `1.1.0`**, **42 capabilities**) for Windows 11 that gives **PROJECT X** verified desktop awareness, structured UI/browser automation, confined document workflows, and workspace diagnostics under a deterministic security and permission kernel.
 
 ## Security & Privacy Boundaries
 - **Loopback-only binding**: Refuses non-loopback hosts (`127.0.0.1`, `localhost`, `::1` only).

@@ -29,6 +29,7 @@ import { getDynamicToolDescriptors } from './tools.ts';
 import type { AgentExecutionRun } from './agent/types.ts';
 import { approvalExpiresAt, approvalKey } from './agent/approval.ts';
 import { rejectAgentRun } from './agent/orchestrator.ts';
+import { windowsTargetingError, WINDOWS_TARGETING_GUIDANCE } from './agent/windowsIntent.ts';
 
 async function waitForVoiceApproval(run: AgentExecutionRun, signal: AbortSignal) {
   const pending = run.pendingApproval!;
@@ -246,6 +247,7 @@ export async function executeLiveVoiceToolCalls(params: {
   }) => void;
   notifyClient: (msg: Record<string, unknown>) => void;
   approvalSignal?: (id: string | undefined) => AbortSignal;
+  userRequest?: string;
 }): Promise<void> {
   const responses: Array<{
     id?: string;
@@ -259,6 +261,12 @@ export async function executeLiveVoiceToolCalls(params: {
     if (!toolName) continue;
     const rawArgs = call.args ?? {};
     const approvalSignal = params.approvalSignal?.(call.id);
+    const targetingError = params.userRequest === undefined ? undefined : windowsTargetingError(toolName, params.userRequest);
+    if (targetingError) {
+      responses.push({ id: call.id, name: toolName, response: { ok: false, verified: false,
+        errorCode: 'WINDOWS_TARGET_REQUIRED', summary: targetingError } });
+      continue;
+    }
     params.notifyClient({ type: 'toolCall', name: toolName, args: rawArgs });
 
     const governed = await defaultCapabilityRegistry.executeWithGovernance(
@@ -489,7 +497,7 @@ export async function handleLiveVoiceSocket(
           liveDeclarations.length > 0
             ? [{ functionDeclarations: liveDeclarations }]
             : undefined,
-        systemInstruction: `${engineered.systemInstruction || SYSTEM_BASE_PROMPT}${recentVoiceHistory}`,
+        systemInstruction: `${engineered.systemInstruction || SYSTEM_BASE_PROMPT}\n${WINDOWS_TARGETING_GUIDANCE}${recentVoiceHistory}`,
       },
       callbacks: {
         onmessage: (message: LiveServerMessage) => {
@@ -515,6 +523,7 @@ export async function handleLiveVoiceSocket(
             void executeLiveVoiceToolCalls({
               functionCalls: calls,
               sessionId: workingMemory.sessionId,
+              userRequest: liveInputAccum + (content?.inputTranscription?.text ?? ''),
               approvalSignal: (id) => id ? AbortSignal.any([sessionApproval.signal, approvalCalls.get(id)!.signal]) : sessionApproval.signal,
               sendToolResponse: (payload) => { if (!closed) session.sendToolResponse(payload); },
               notifyClient: (msg) => {
@@ -665,6 +674,7 @@ export async function handleLiveVoiceSocket(
             audio: { data: payload.audio, mimeType: 'audio/pcm;rate=16000' },
           });
         } else if (payload.text) {
+          liveInputAccum = payload.text;
           session.sendRealtimeInput({
             text: payload.text,
           });

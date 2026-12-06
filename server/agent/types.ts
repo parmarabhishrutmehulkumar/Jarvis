@@ -114,6 +114,7 @@ export interface CapabilityDefinition {
     | 'windows_companion';
   inputSchema: CapabilityInputSchema;
   outputDescription: string;
+  outputSchema?: Record<string, unknown>;
   requiredPermissions: CapabilityPermission[];
   riskLevel: CapabilityRiskLevel;
   availability: CapabilityAvailability | (() => CapabilityAvailability);
@@ -143,6 +144,7 @@ export interface PublicCapabilityMetadata {
   category: CapabilityDefinition['category'];
   inputSchema: CapabilityInputSchema;
   outputDescription: string;
+  outputSchema?: Record<string, unknown>;
   requiredPermissions: CapabilityPermission[];
   riskLevel: CapabilityRiskLevel;
   availability: CapabilityAvailability;
@@ -282,6 +284,8 @@ export interface CompanionRemoteCapabilityInfo {
   enabled: boolean;
   requireConfirmation: boolean;
   timeoutMs: number;
+  outputDescription?: string;
+  outputSchema?: Record<string, unknown>;
   inputSchema?: {
     type?: string;
     properties?: Record<string, unknown>;

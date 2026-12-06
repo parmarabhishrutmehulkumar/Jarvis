@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import difflib
 import json
 import os
-import shutil
+import re
 import subprocess
 import sys
 import time
@@ -12,7 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ..config import CompanionConfig
-from ..security import SecurityError
+from ..security import SecurityError, SecurityKernel
 
 try:
     import psutil  # type: ignore
@@ -116,11 +117,14 @@ APP_NAME_ALIASES: Dict[str, str] = {
 _SOURCE_PRIORITY = {
     "configured_allowlist": 0,
     "windows_builtin": 1,
+    "known_browser": 1,
+    "known_dev": 1,
+    "known_media": 1,
     "app_paths": 2,
     "windows_registry": 3,
     "start_menu_shortcut": 4,
-    "execution_alias": 5,
-    "packaged_app": 6,
+    "packaged_app": 5,
+    "execution_alias": 6,
     "running_process": 7,
 }
 
@@ -155,13 +159,14 @@ def _known_exe_locations() -> List[Path]:
 
 
 def _resolve_known_exe(exe_name: str) -> str:
-    """Resolve an executable via PATH then known install locations."""
+    """Prefer known installations over PATH lookup."""
     if sys.platform != "win32":
         return ""
-    resolved = shutil.which(exe_name)
-    if resolved:
-        return resolved
     target_lower = exe_name.lower()
+    windows = Path(os.environ['SystemRoot'])
+    for folder in (windows / 'System32', windows):
+        if (folder / exe_name).is_file():
+            return str(folder / exe_name)
     for candidate in _known_exe_locations():
         if candidate.name.lower() == target_lower and candidate.is_file():
             return str(candidate)
@@ -283,7 +288,8 @@ def _is_blocked_binary(name_or_path: str) -> bool:
     cleaned = name_or_path.strip().lower()
     base = Path(cleaned).name
     stem = Path(cleaned).stem
-    return cleaned in BLOCKED_BINARIES or base in BLOCKED_BINARIES or stem in BLOCKED_BINARIES
+    return (cleaned in BLOCKED_BINARIES or base in BLOCKED_BINARIES or stem in BLOCKED_BINARIES
+            or bool(re.fullmatch(r'(?:unins(?:tall)?\d*|pythonw?[\d.]*|bash|wsl|msiexec|node|ruby|perl|javaw?)', stem)))
 
 
 def _scan_packaged_apps() -> List[Dict[str, str]]:
@@ -301,15 +307,14 @@ def _scan_packaged_apps() -> List[Dict[str, str]]:
                 "powershell.exe",
                 "-NoProfile",
                 "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
                 "-Command",
-                "Get-StartApps | ConvertTo-Json -Compress",
+                "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); Get-StartApps | ConvertTo-Json -Compress",
             ],
             capture_output=True,
-            text=True,
-            timeout=12,
+            encoding="utf-8",
+            timeout=4,
             shell=False,
+            creationflags=subprocess.CREATE_NO_WINDOW,
         )
         if proc.returncode != 0 or not proc.stdout.strip():
             return []
@@ -342,9 +347,12 @@ def _scan_execution_aliases() -> List[Dict[str, str]]:
     out: List[Dict[str, str]] = []
     try:
         for entry in alias_dir.iterdir():
-            if not entry.is_file() or entry.suffix.lower() != ".exe":
+            if entry.suffix.lower() != ".exe" or _is_blocked_binary(entry.name):
                 continue
-            if _is_blocked_binary(entry.name):
+            try:
+                if getattr(entry.lstat(), 'st_reparse_tag', 0) != 0x8000001B:
+                    continue
+            except OSError:
                 continue
             out.append(
                 {
@@ -363,11 +371,12 @@ def _scan_running_apps() -> List[Dict[str, str]]:
     if psutil is None:
         return []
     out: Dict[str, Dict[str, str]] = {}
+    window_pids = {window.get('pid') for window in _enumerate_windows_enriched_sync(200).get('openWindows', [])}
     for proc in psutil.process_iter(["pid", "name", "exe"]):
         try:
             name = (proc.info.get("name") or "").strip()
             exe = (proc.info.get("exe") or "").strip()
-            if not name or not exe or _is_blocked_binary(name) or _is_blocked_binary(exe):
+            if proc.info['pid'] not in window_pids or not name or not exe or _is_blocked_binary(name) or _is_blocked_binary(exe):
                 continue
             lowered = _normalize_name(Path(name).stem)
             if lowered not in out:
@@ -380,16 +389,17 @@ def _scan_running_apps() -> List[Dict[str, str]]:
 def discover_installed_apps_sync(config: CompanionConfig) -> List[Dict[str, str]]:
     """Merged, deduplicated application inventory across every Windows source.
 
-    A single entry per normalized name wins, preferring the highest-priority
-    launch mechanism (explicit config > builtin > App Paths > registry > Start
-    Menu shortcut > execution alias > packaged AUMID > running process).
+    Prefer the strongest install source per name. Keep distinct entries from
+    equally strong sources so a name collision can be reported.
     """
     global _app_discovery_cache
     now = time.monotonic()
-    if _app_discovery_cache is not None and now - _app_discovery_cache["at"] < APP_DISCOVERY_CACHE_TTL:
+    scope = tuple(sorted(config.extra_approved_app_paths.items()))
+    if (_app_discovery_cache is not None and _app_discovery_cache['scope'] == scope
+            and now - _app_discovery_cache["at"] < APP_DISCOVERY_CACHE_TTL):
         return _app_discovery_cache["apps"]
 
-    ranked: Dict[str, Dict[str, str]] = {}
+    ranked: Dict[str, List[Dict[str, str]]] = {}
 
     def _offer(entry: Dict[str, str]) -> None:
         key = _normalize_name(entry.get("name") or "")
@@ -399,17 +409,14 @@ def discover_installed_apps_sync(config: CompanionConfig) -> List[Dict[str, str]
             return  # unusable for launching or switching
         if _is_blocked_binary(entry.get("path") or ""):
             return
-        current = ranked.get(key)
-        if current is None or _SOURCE_PRIORITY.get(
-            entry.get("source", ""), 99
-        ) < _SOURCE_PRIORITY.get(current.get("source", ""), 99):
-            ranked[key] = entry
-        else:
-            # Keep secondary identifiers (e.g. AUMID) on the surviving entry.
-            if entry.get("aumid") and not ranked[key].get("aumid"):
-                ranked[key]["aumid"] = entry["aumid"]
-            if entry.get("pid") and not ranked[key].get("pid"):
-                ranked[key]["pid"] = entry["pid"]
+        current = ranked.get(key, [])
+        priority = _SOURCE_PRIORITY.get(entry.get("source", ""), 99)
+        if not current or priority < _SOURCE_PRIORITY.get(current[0].get("source", ""), 99):
+            ranked[key] = [entry]
+        elif priority == _SOURCE_PRIORITY.get(current[0].get("source", ""), 99) and all(
+            other['path'].casefold() != entry['path'].casefold() for other in current
+        ):
+            current.append(entry)
 
     for key, spec in BUILTIN_SAFE_APPS.items():
         resolved = _resolve_known_exe(spec["exe"])
@@ -432,8 +439,8 @@ def discover_installed_apps_sync(config: CompanionConfig) -> List[Dict[str, str]
     for entry in _scan_running_apps():
         _offer(entry)
 
-    apps = sorted(ranked.values(), key=lambda item: _normalize_name(item["name"]))
-    _app_discovery_cache = {"at": now, "apps": apps}
+    apps = sorted((entry for group in ranked.values() for entry in group), key=lambda item: _normalize_name(item["name"]))
+    _app_discovery_cache = {"at": now, "apps": apps, 'scope': scope}
     return apps
 
 
@@ -441,6 +448,8 @@ async def handle_discover_apps(args: Dict[str, Any], config: CompanionConfig) ->
     query = (args.get("query") or "").strip()
     limit = int(args.get("limit", 40))
 
+    if args.get('refreshCache'):
+        invalidate_app_discovery_cache()
     apps = await asyncio.to_thread(discover_installed_apps_sync, config)
     if query:
         alias_target = APP_NAME_ALIASES.get(_normalize_name(query), "")
@@ -512,15 +521,16 @@ def _fuzzy_resolve(app_name: str, discovered: List[Dict[str, str]]) -> Dict[str,
     scored.sort(key=lambda pair: pair[0], reverse=True)
     top_score, top_entry = scored[0]
     if top_score < 0.55:
-        return {"candidates": [e for _s, e in scored[:5]]}
-    runner_up = scored[1][0] if len(scored) > 1 else 0.0
+        return {"candidates": []}
+    distinct_matches = [(score, entry) for score, entry in scored if entry['path'].casefold() != top_entry['path'].casefold()]
+    runner_up = distinct_matches[0][0] if distinct_matches else 0.0
     # Distinct applications with near-identical scores are ambiguous.
-    if top_score - runner_up < 0.15 and top_score < 0.95:
+    if runner_up >= 0.55 and top_score - runner_up < 0.15 and (top_score < 0.95 or runner_up == top_score):
         distinct: List[Dict[str, str]] = []
         seen: set[str] = set()
-        for _s, e in scored[:5]:
-            key = _normalize_name(e.get("name") or "")
-            if key and key not in seen:
+        for _s, e in [(top_score, top_entry), *distinct_matches[:4]]:
+            key = e["path"].casefold()
+            if key not in seen:
                 seen.add(key)
                 distinct.append(e)
         return {"candidates": distinct[:4]}
@@ -530,6 +540,8 @@ def _fuzzy_resolve(app_name: str, discovered: List[Dict[str, str]]) -> Dict[str,
 def _resolve_launch_target(app_name: str, config: CompanionConfig) -> Dict[str, str]:
     cleaned = app_name.strip()
     lower = cleaned.lower()
+    if any(char in cleaned for char in '\\/:') or not cleaned:
+        raise SecurityError('APP_NAME_REQUIRED', 'Provide the installed application name instead of a path or command.', 400)
     if _is_blocked_binary(lower):
         raise SecurityError(
             "SHELL_BINARY_BLOCKED",
@@ -545,7 +557,7 @@ def _resolve_launch_target(app_name: str, config: CompanionConfig) -> Dict[str, 
         return {"name": cleaned, "path": target, "source": "configured_allowlist"}
 
     # 2. Discovered installed apps (registry + App Paths + Start Menu + Store + aliases + running)
-    discovered = discover_installed_apps_sync(config)
+    discovered = [item for item in discover_installed_apps_sync(config) if item['source'] != 'running_process']
     resolution = _fuzzy_resolve(cleaned, discovered)
     entry = resolution.get("entry")
     if entry and (entry.get("path") or entry.get("aumid")):
@@ -557,11 +569,12 @@ def _resolve_launch_target(app_name: str, config: CompanionConfig) -> Dict[str, 
             _normalize_name(a) for a in spec["aliases"]
         ] + [_normalize_name(spec["name"])]:
             resolved = _resolve_known_exe(spec["exe"])
-            return {"name": spec["name"], "path": resolved or spec["exe"], "source": spec["source"]}
+            if resolved and not resolution.get('candidates'):
+                return {"name": spec["name"], "path": resolved, "source": spec["source"]}
 
     candidates = resolution.get("candidates") or []
     if candidates:
-        listed = ", ".join(sorted({c.get("name") or "?" for c in candidates[:5]}))
+        listed = ", ".join(f"{c['name']} ({c['source']}: {Path(c['path']).name})" for c in candidates[:5])
         raise SecurityError(
             "APP_AMBIGUOUS",
             f"Multiple installed applications matched '{cleaned}'. Candidates: {listed}. Ask the user to be more specific.",
@@ -574,7 +587,59 @@ def _resolve_launch_target(app_name: str, config: CompanionConfig) -> Dict[str, 
     )
 
 
-async def handle_launch_app(args: Dict[str, Any], config: CompanionConfig) -> Dict[str, Any]:
+def _launchable_executable(target: Dict[str, str]) -> Path:
+    path = Path(target['path'])
+    if path.suffix.lower() == '.lnk':
+        import pythoncom
+        from win32com.client import Dispatch
+        pythoncom.CoInitialize()
+        try:
+            shortcut = Dispatch('WScript.Shell').CreateShortcut(str(path))
+            if shortcut.Arguments.strip():
+                raise SecurityError('APP_SHORTCUT_UNSUPPORTED', 'Shortcuts with command arguments are not launched.', 403)
+            path = Path(os.path.expandvars(shortcut.TargetPath))
+        finally:
+            pythoncom.CoUninitialize()
+    if not path.is_absolute() or str(path).startswith('\\\\') or path.suffix.lower() != '.exe' or _is_blocked_binary(str(path)):
+        raise SecurityError('APP_EXECUTABLE_BLOCKED', 'The application did not resolve to a supported local executable.', 403)
+    local = Path(os.environ['LOCALAPPDATA'])
+    aliases = local / 'Microsoft' / 'WindowsApps'
+    if target['source'] == 'execution_alias' and path.parent == aliases:
+        stat = path.lstat()
+        if getattr(stat, 'st_reparse_tag', 0) == 0x8000001B:  # IO_REPARSE_TAG_APPEXECLINK
+            return path
+    resolved = path.resolve(strict=True)
+    install_roots = [Path(os.environ[key]).resolve() for key in ('ProgramFiles', 'ProgramFiles(x86)') if os.environ.get(key)]
+    install_roots += [local / 'Programs', local / 'Microsoft' / 'WindowsApps', local / 'BraveSoftware', local / 'Spotify']
+    builtin = target['source'] == 'windows_builtin' and resolved.parent in {
+        Path(os.environ['SystemRoot']), Path(os.environ['SystemRoot']) / 'System32',
+    }
+    if _is_blocked_binary(str(resolved)) or not resolved.is_file() or (not builtin and target['source'] != 'configured_allowlist'
+            and not any(resolved.is_relative_to(root.resolve()) for root in install_roots)):
+        raise SecurityError('APP_EXECUTABLE_BLOCKED', 'The executable is outside recognized installation locations. Configure it explicitly to approve a custom location.', 403)
+    return resolved
+
+
+def _process_aumid(pid: int) -> str:
+    from ctypes import wintypes
+    kernel = ctypes.windll.kernel32
+    kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.GetApplicationUserModelId.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.UINT), wintypes.LPWSTR)
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    handle = kernel.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return ''
+    try:
+        buffer = ctypes.create_unicode_buffer(512)
+        length = wintypes.UINT(len(buffer))
+        return buffer.value if kernel.GetApplicationUserModelId(handle, ctypes.byref(length), buffer) == 0 else ''
+    finally:
+        kernel.CloseHandle(handle)
+
+
+async def handle_launch_app(args: Dict[str, Any], config: CompanionConfig, security: Optional[SecurityKernel] = None,
+                            policy: Optional[Dict[str, object]] = None) -> Dict[str, Any]:
     if sys.platform != "win32":
         raise SecurityError(
             "WINDOWS_REQUIRED",
@@ -582,56 +647,47 @@ async def handle_launch_app(args: Dict[str, Any], config: CompanionConfig) -> Di
             501,
         )
 
-    invalidate_on_missing = bool(args.get("refreshCache", False))
+    if args.get('refreshCache'):
+        invalidate_app_discovery_cache()
+
+    target = await asyncio.to_thread(_resolve_launch_target, args["appName"], config)
 
     def _attempt() -> Dict[str, Any]:
-        target = _resolve_launch_target(args["appName"], config)
         target_path = target.get("path", "")
+        if security:
+            security.check_app_allowed(target['name'], target_path, policy=policy)
         aumid = target.get("aumid") or (target_path if "!" in target_path and not target_path.lower().endswith((".exe", ".lnk")) else None)
         if _is_blocked_binary(target_path):
             raise SecurityError("SHELL_BINARY_BLOCKED", "Blocked binary target.", 403)
 
         launched_pid: Optional[int] = None
-        expected_stem = ""
+        executable = None
 
         if aumid:
-            if "!" not in aumid or len(aumid) > 512 or any(ch in aumid for ch in " ;&|<>\"'"):
+            if not re.fullmatch(r'[A-Za-z0-9._-]+![A-Za-z0-9._-]+', aumid):
                 raise SecurityError("INVALID_AUMID", "Packaged application identifier failed validation.", 400)
             os.startfile(f"shell:AppsFolder\\{aumid}")  # noqa: S606 - OS-validated AUMID launch
-            expected_stem = _normalize_name(target.get("name") or "")
-        elif target_path.lower().endswith(".lnk"):
-            if not os.path.isfile(target_path):
-                raise SecurityError("APP_SHORTCUT_MISSING", f"Shortcut '{target_path}' does not exist.", 404)
-            os.startfile(target_path)  # noqa: S606 - validated Start Menu .lnk only
-            expected_stem = Path(target["name"]).stem.lower()
         else:
-            resolved_exe = shutil.which(target_path) or target_path
-            if not os.path.isfile(resolved_exe):
-                raise SecurityError("APP_EXECUTABLE_MISSING", f"Executable '{resolved_exe}' was not found on disk.", 404)
-            proc = subprocess.Popen([resolved_exe], shell=False)  # noqa: S603 - allowlisted path
+            try:
+                executable = _launchable_executable(target)
+            except OSError as exc:
+                raise SecurityError('APP_EXECUTABLE_MISSING', 'The resolved executable is no longer available.', 404) from exc
+            if security:
+                security.check_app_allowed(executable.name, target['name'], policy=policy)
+            proc = subprocess.Popen([str(executable)], shell=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             launched_pid = proc.pid
-            expected_stem = Path(resolved_exe).stem.lower()
 
         verified = False
         verified_process_name: Optional[str] = None
         if psutil is not None:
             deadline = time.monotonic() + 3.5
             while time.monotonic() < deadline:
-                if launched_pid is not None:
-                    try:
-                        p = psutil.Process(launched_pid)
-                        if p.is_running():
-                            verified = True
-                            verified_process_name = p.name()
-                            break
-                    except psutil.Error:
-                        pass
-                # Also check matching process name (e.g. UWP Calculator or .lnk spawns child process)
-                for p in psutil.process_iter(["pid", "name"]):
-                    pname = (p.info.get("name") or "").lower()
-                    if expected_stem and (expected_stem in pname or expected_stem in pname.replace(" ", "")):
+                for p in psutil.process_iter(['pid', 'name', 'exe']):
+                    same_app = (_process_aumid(p.pid).casefold() == aumid.casefold() if aumid else
+                                bool(executable and p.info.get('exe') and Path(p.info['exe']) == executable))
+                    if same_app:
                         verified = True
-                        launched_pid = launched_pid or p.info.get("pid")
+                        launched_pid = p.pid
                         verified_process_name = p.info.get("name")
                         break
                 if verified:
@@ -652,9 +708,9 @@ async def handle_launch_app(args: Dict[str, Any], config: CompanionConfig) -> Di
     try:
         return await asyncio.to_thread(_attempt)
     except SecurityError as exc:
-        if exc.code == "APP_NOT_APPROVED_OR_FOUND" or exc.code == "APP_AMBIGUOUS":
+        if exc.code == "APP_NOT_APPROVED_OR_FOUND":
             # A newly installed app may not be in the cache yet.
-            if not invalidate_on_missing:
+            if not args.get('refreshCache'):
                 invalidate_app_discovery_cache()
                 return await asyncio.to_thread(_attempt)
         raise
@@ -747,161 +803,141 @@ from .environment import _enumerate_windows_enriched_sync  # noqa: E402
 BROWSER_PROCESS_NAMES = {"chrome.exe", "msedge.exe", "brave.exe", "firefox.exe", "opera.exe", "vivaldi.exe"}
 
 
-def _windows_for_app(app_name: str, config: CompanionConfig, limit: int = 60) -> tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """Resolve the open windows belonging to a named application.
+def _windows_for_app(app_name: str, config: CompanionConfig) -> List[Dict[str, Any]]:
+    # Resolve the application identity before looking at windows. A page title
+    # in Chrome must never be treated as the name of a Windows application.
+    if not app_name or any(char in app_name for char in '\\/:') or _is_blocked_binary(app_name):
+        raise SecurityError('APP_NAME_REQUIRED', 'Provide an allowed application name.', 400)
+    windows = _enumerate_windows_enriched_sync(200).get('openWindows', [])
+    resolution = _fuzzy_resolve(app_name, discover_installed_apps_sync(config))
+    if resolution.get('candidates'):
+        names = ', '.join(item['name'] for item in resolution['candidates'])
+        raise SecurityError('APP_AMBIGUOUS', f'Choose an application: {names}.', 409)
+    target = resolution.get('entry')
+    if not target:
+        return []
+    aumid = target.get('aumid')
+    executable = Path(target['path'])
+    if not aumid and executable.suffix.lower() == '.lnk':
+        executable = _launchable_executable(target)
 
-    Matching is done on the window's process executable stem and the window
-    title, using the same normalization and alias map as app discovery.
-    """
-    win_data = _enumerate_windows_enriched_sync(limit)
-    open_windows: List[Dict[str, Any]] = list(win_data.get("openWindows") or [])
+    def matches(window: Dict[str, Any]) -> bool:
+        pid = window.get('pid')
+        if not pid:
+            return False
+        if aumid:
+            return _process_aumid(int(pid)).casefold() == aumid.casefold()
+        if not psutil:
+            return False
+        try:
+            return Path(psutil.Process(pid).exe()) == executable
+        except (OSError, psutil.Error):
+            return False
 
-    normalized_query = _normalize_name(app_name)
-    alias_target = APP_NAME_ALIASES.get(normalized_query, "")
-    alias_normalized = _normalize_name(alias_target)
-
-    def _window_score(win: Dict[str, Any]) -> float:
-        process_name = _normalize_name(Path(win.get("processName") or "").stem)
-        title = _normalize_name(win.get("title") or "")
-        score = max(
-            _score_match(app_name, Path(win.get("processName") or "").stem),
-            _score_match(app_name, win.get("title") or ""),
-            _score_match(process_name, normalized_query) * 0.8,
-        )
-        if alias_normalized:
-            score = max(score, _score_match(alias_target, win.get("title") or ""))
-            if alias_normalized == process_name:
-                score = max(score, 0.95)
-        return score
-
-    scored = sorted(
-        ((w, _window_score(w)) for w in open_windows),
-        key=lambda pair: pair[1],
-        reverse=True,
-    )
-    relevant = [w for w, s in scored if s >= 0.55]
-    if not relevant:
-        # Fall back to discovery: is the app even installed/running as a process?
-        discovered = discover_installed_apps_sync(config)
-        resolution = _fuzzy_resolve(app_name, discovered)
-        entry = resolution.get("entry")
-        if entry:
-            stem = _normalize_name(Path(entry.get("path") or entry.get("name") or "").stem)
-            relevant = [
-                w
-                for w in open_windows
-                if stem and stem in _normalize_name(Path(w.get("processName") or "").stem)
-            ]
-    return relevant, win_data
+    return [window for window in windows if matches(window)]
 
 
 def _set_foreground(hwnd: int) -> bool:
     user32 = ctypes_win32()
-    if user32 is None:
-        return False
     if user32.IsIconic(hwnd):
-        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        user32.ShowWindow(hwnd, 9)
     user32.SetForegroundWindow(hwnd)
-    time.sleep(0.2)
-    fg = user32.GetForegroundWindow()
-    return int(fg) == int(hwnd)
+    return _wait_for_window(lambda: user32.GetForegroundWindow() == hwnd)
+
+
+def _wait_for_window(predicate, seconds: float = 1.0) -> bool:
+    deadline = time.monotonic() + seconds
+    while True:
+        if predicate():
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
 
 
 def ctypes_win32():
-    if sys.platform != "win32":
-        return None
-    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    for name in ('IsWindow', 'IsIconic', 'IsZoomed', 'SetForegroundWindow'):
+        getattr(user32, name).argtypes = (wintypes.HWND,)
+    user32.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
+    user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+    user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+    return user32
 
-    return ctypes.windll.user32
+
+def _validate_app_window(window: Dict[str, Any], user32: Any, security: Optional[SecurityKernel],
+                         policy: Optional[Dict[str, object]]) -> int:
+    from ctypes import wintypes
+    hwnd = int(window['hwnd'])
+    actual_pid = wintypes.DWORD()
+    if not user32.IsWindow(hwnd) or not user32.GetWindowThreadProcessId(hwnd, ctypes.byref(actual_pid)) or actual_pid.value != window.get('pid'):
+        raise SecurityError('WINDOW_TARGET_CHANGED', 'The selected window is no longer owned by the intended application.', 409)
+    if security:
+        security.check_app_allowed(str(window.get('processName') or ''), str(window.get('title') or ''), policy=policy)
+    return hwnd
 
 
-async def handle_switch_app(args: Dict[str, Any], config: CompanionConfig) -> Dict[str, Any]:
-    if sys.platform != "win32":
-        raise SecurityError("WINDOWS_REQUIRED", f"Switching applications requires Windows ({sys.platform}).", 501)
+async def handle_switch_app(args: Dict[str, Any], config: CompanionConfig, security: Optional[SecurityKernel] = None,
+                            policy: Optional[Dict[str, object]] = None) -> Dict[str, Any]:
+    if sys.platform != 'win32':
+        raise SecurityError('WINDOWS_REQUIRED', 'Switching applications requires Windows.', 501)
+    if policy is not None and not policy.get('allowGuiAutomation', True):
+        raise SecurityError('GUI_AUTOMATION_DISABLED', 'GUI automation is disabled by privacy policy.', 403)
+    name, action = args['appName'], args.get('action', 'focus')
 
-    app_name = str(args["appName"]).strip()
-    action = str(args.get("action", "focus")).lower()  # focus|minimize|maximize|restore
-
-    def _switch() -> Dict[str, Any]:
-        matches, win_data = _windows_for_app(app_name, config)
+    def switch() -> Dict[str, Any]:
+        matches = _windows_for_app(name, config)
+        if args.get('hwnd') is not None:
+            matches = [window for window in matches if window['hwnd'] == args['hwnd']]
         if not matches:
-            raise SecurityError(
-                "APP_WINDOW_NOT_FOUND",
-                f"No open window matched application '{app_name}'. Launch it first with win_launch_app.",
-                404,
-            )
+            raise SecurityError('APP_WINDOW_NOT_FOUND', 'No open window belongs to the requested application.', 404)
+        if len(matches) != 1:
+            titles = ', '.join(str(w['title']) for w in matches[:6])
+            raise SecurityError('WINDOW_AMBIGUOUS', f'Choose a specific window: {titles}.', 409)
         target = matches[0]
-        hwnd = int(target["hwnd"])
         user32 = ctypes_win32()
-        if action == "minimize":
-            user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE
-        elif action == "maximize":
-            user32.ShowWindow(hwnd, 3)  # SW_MAXIMIZE
-            _set_foreground(hwnd)
-        elif action == "restore":
-            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-            _set_foreground(hwnd)
+        hwnd = _validate_app_window(target, user32, security, policy)
+        if action == 'focus':
+            verified = _set_foreground(hwnd)
+            if not verified:
+                raise SecurityError('FOREGROUND_DENIED', 'Windows did not let the companion focus that window. Bring it to the foreground and try again.', 409)
         else:
-            _set_foreground(hwnd)
+            user32.ShowWindow(hwnd, {'minimize': 6, 'maximize': 3, 'restore': 9}[action])
+            verified = _wait_for_window(lambda: {
+                'minimize': bool(user32.IsIconic(hwnd)),
+                'maximize': bool(user32.IsZoomed(hwnd)),
+                'restore': not user32.IsIconic(hwnd) and not user32.IsZoomed(hwnd),
+            }[action] and bool(user32.IsWindow(hwnd)))
+        return {'switched': verified, 'verified': verified, 'action': action, 'appName': name,
+                'targetWindow': target, 'foregroundAfter': int(user32.GetForegroundWindow() or 0)}
 
-        time.sleep(0.3)
-        after = _enumerate_windows_enriched_sync(40)
-        target_after = next(
-            (w for w in after.get("openWindows", []) if int(w["hwnd"]) == hwnd), None
-        )
-        fg = after.get("activeWindow")
-        if action == "minimize":
-            verified = bool(target_after and target_after.get("state") == "minimized")
-        else:
-            verified = bool(fg and int(fg.get("hwnd", -1)) == hwnd)
-        return {
-            "switched": verified,
-            "verified": verified,
-            "action": action,
-            "appName": app_name,
-            "matchedWindows": len(matches),
-            "targetWindow": target,
-            "foregroundAfter": fg,
-        }
-
-    return await asyncio.to_thread(_switch)
+    return await asyncio.to_thread(switch)
 
 
-async def handle_close_app(args: Dict[str, Any], config: CompanionConfig) -> Dict[str, Any]:
-    if sys.platform != "win32":
-        raise SecurityError("WINDOWS_REQUIRED", f"Closing applications requires Windows ({sys.platform}).", 501)
+async def handle_close_app(args: Dict[str, Any], config: CompanionConfig, security: Optional[SecurityKernel] = None,
+                           policy: Optional[Dict[str, object]] = None) -> Dict[str, Any]:
+    if sys.platform != 'win32':
+        raise SecurityError('WINDOWS_REQUIRED', 'Closing applications requires Windows.', 501)
 
-    app_name = str(args["appName"]).strip()
-    mode = str(args.get("mode", "graceful")).lower()  # graceful only; never force-kill
+    if policy is not None and not policy.get('allowGuiAutomation', True):
+        raise SecurityError('GUI_AUTOMATION_DISABLED', 'GUI automation is disabled by privacy policy.', 403)
 
-    if mode != "graceful":
-        raise SecurityError("CLOSE_MODE_NOT_ALLOWED", "Only graceful window-close is supported.", 400)
-
-    def _close() -> Dict[str, Any]:
-        matches, _win_data = _windows_for_app(app_name, config)
+    def close() -> Dict[str, Any]:
+        matches = _windows_for_app(args['appName'], config)
+        if args.get('hwnd') is not None:
+            matches = [window for window in matches if window['hwnd'] == args['hwnd']]
         if not matches:
-            raise SecurityError("APP_WINDOW_NOT_FOUND", f"No open window matched application '{app_name}'.", 404)
+            raise SecurityError('APP_WINDOW_NOT_FOUND', 'No open window belongs to the requested application.', 404)
+        if len(matches) != 1:
+            raise SecurityError('WINDOW_AMBIGUOUS', 'Provide the handle of the specific window to close.', 409)
         user32 = ctypes_win32()
-        closed = 0
-        for win in matches:
-            user32.PostMessageW(int(win["hwnd"]), 0x0010, 0, 0)  # WM_CLOSE
-            closed += 1
+        hwnd = _validate_app_window(matches[0], user32, security, policy)
+        if not user32.PostMessageW(hwnd, 0x10, 0, 0):
+            raise SecurityError('APP_CLOSE_FAILED', 'Windows did not accept the graceful close request.', 409)
+        verified = _wait_for_window(lambda: not user32.IsWindow(hwnd), seconds=4.0)
+        return {'closed': int(verified), 'verified': verified, 'remainingWindows': int(not verified),
+                'appName': args['appName'], 'targetWindow': matches[0]}
 
-        deadline = time.monotonic() + 4.0
-        remaining = len(matches)
-        while time.monotonic() < deadline:
-            after = _enumerate_windows_enriched_sync(60)
-            hwnds = {int(w["hwnd"]) for w in after.get("openWindows", [])}
-            remaining = sum(1 for w in matches if int(w["hwnd"]) in hwnds)
-            if remaining == 0:
-                break
-            time.sleep(0.4)
-
-        return {
-            "closed": closed,
-            "verified": remaining == 0,
-            "remainingWindows": remaining,
-            "appName": app_name,
-        }
-
-    return await asyncio.to_thread(_close)
+    return await asyncio.to_thread(close)

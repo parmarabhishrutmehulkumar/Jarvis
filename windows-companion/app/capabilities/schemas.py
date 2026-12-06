@@ -11,11 +11,13 @@ class StrictModel(BaseModel):
 
 
 class DiscoverAppsArgs(StrictModel):
+    refreshCache: bool = False
     query: Optional[str] = Field(default=None, max_length=100, description="Optional case-insensitive app name filter")
     limit: int = Field(default=40, ge=1, le=200)
 
 
 class LaunchAppArgs(StrictModel):
+    refreshCache: bool = False
     appName: str = Field(min_length=1, max_length=120, description="Approved application name or alias to launch")
 
 
@@ -86,7 +88,8 @@ class OcrScreenArgs(StrictModel):
 
 
 class FocusWindowArgs(StrictModel):
-    target: str = Field(min_length=1, max_length=140)
+    hwnd: Optional[int] = Field(default=None, gt=0)
+    target: Optional[str] = Field(default=None, min_length=1, max_length=140)
     action: Literal["focus", "minimize", "maximize", "restore", "close"] = Field(default="focus")
 
 
@@ -128,19 +131,22 @@ class UiShortcutArgs(StrictModel):
 
 
 class SwitchAppArgs(StrictModel):
+    hwnd: Optional[int] = Field(default=None, gt=0)
     appName: str = Field(min_length=1, max_length=120, description="Application name or alias whose window should be focused")
     action: Literal["focus", "minimize", "maximize", "restore"] = Field(default="focus")
 
 
 class CloseAppArgs(StrictModel):
+    hwnd: Optional[int] = Field(default=None, gt=0)
     appName: str = Field(min_length=1, max_length=120)
     mode: Literal["graceful"] = Field(default="graceful", description="Only graceful WM_CLOSE is supported")
 
 
 class UserBrowserTabsArgs(StrictModel):
+    hwnd: Optional[int] = Field(default=None, gt=0)
     action: Literal["list", "select", "close"] = Field(default="list")
     browser: Optional[str] = Field(default=None, max_length=40, description="chrome, edge, brave or firefox; defaults to the focused browser window")
-    tabTitle: Optional[str] = Field(default=None, max_length=200, description="Open tab title (substring match) to select or close")
+    tabTitle: Optional[str] = Field(default=None, max_length=200, description="Tab title, exact when closing")
 
 
 class VolumeArgs(StrictModel):
@@ -257,3 +263,5 @@ class CompanionCapabilitySpec:
     handler_with_ctx: Optional[Callable[[Dict[str, Any], bool], Coroutine[Any, Any, Dict[str, Any]]]] = field(
         default=None, repr=False
     )
+    output_description: str = ''
+    output_schema: Optional[Dict[str, Any]] = None

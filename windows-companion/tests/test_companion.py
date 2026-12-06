@@ -438,8 +438,17 @@ class TestCompanionFastAPIEndpoints(unittest.TestCase):
 
         caps = self.client.get("/v1/capabilities", headers=headers)
         self.assertEqual(caps.status_code, 200)
-        names = [c["name"] for c in caps.json()["capabilities"]]
-        self.assertEqual(len(names), 36)
+        specs = caps.json()["capabilities"]
+        names = [c["name"] for c in specs]
+        self.assertEqual(len(names), 42)
+        self.assertEqual(len(set(names)), len(names))
+        self.assertTrue({"win_switch_app", "win_close_app", "win_user_browser_tabs",
+                         "win_volume", "win_display_info", "win_brightness"}.issubset(names))
+        by_name = {spec["name"]: spec for spec in specs}
+        for name in ("win_volume", "win_display_info", "win_brightness"):
+            self.assertEqual(by_name[name]["permission"], "win_system")
+            self.assertIn("verified", by_name[name]["outputSchema"]["required"])
+        self.assertTrue(by_name["win_close_app"]["requireConfirmation"])
         self.assertIn("win_create_folder", names)
         self.assertIn("win_observe_environment", names)
         self.assertIn("win_browser_navigate", names)

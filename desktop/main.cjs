@@ -35,34 +35,45 @@ function trayIcon() {
   return nativeImage.createFromBitmap(pixels, { width: size, height: size });
 }
 
-function getOrbBounds(area, maxSize) {
-  let size = Math.min(defaultOrbSize, maxSize);
+function centeredOrb(display, preferredSize = defaultOrbSize) {
+  const { bounds, workArea } = display;
+  const size = Math.min(preferredSize, maxOrbSize, workArea.width, workArea.height);
+  return { x: bounds.x + Math.round((bounds.width - size) / 2),
+    y: bounds.y + Math.round((bounds.height - size) / 2), width: size, height: size };
+}
+
+function activeDisplay() {
+  // Electron display points and window bounds are both device-independent pixels.
+  return screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+}
+
+function fitOrb(bounds) {
+  const visible = screen.getAllDisplays().some(({ workArea: area }) =>
+    bounds.x < area.x + area.width && bounds.y < area.y + area.height &&
+    bounds.x + bounds.width > area.x && bounds.y + bounds.height > area.y);
+  if (!visible) return centeredOrb(activeDisplay(), bounds.width);
+  const area = screen.getDisplayMatching(bounds).workArea;
+  const size = Math.min(bounds.width, area.width, area.height);
+  return { x: Math.max(area.x, Math.min(bounds.x, area.x + area.width - size)),
+    y: Math.max(area.y, Math.min(bounds.y, area.y + area.height - size)), width: size, height: size };
+}
+
+function getOrbBounds() {
+  let size = defaultOrbSize;
   try {
     const bounds = JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'orb-position.json'), 'utf8'));
     if (bounds.version === 3 && Number.isInteger(bounds.size)) {
-      size = Math.max(minOrbSize, Math.min(bounds.size, maxSize));
-      if (Number.isInteger(bounds.x) && Number.isInteger(bounds.y)) {
-        return { x: bounds.x, y: bounds.y, width: size, height: size };
+      size = Math.max(minOrbSize, Math.min(bounds.size, maxOrbSize));
+      if (Number.isSafeInteger(bounds.x) && Number.isSafeInteger(bounds.y)) {
+        return fitOrb({ x: bounds.x, y: bounds.y, width: size, height: size });
       }
     }
-    if (bounds.version === 2 && Number.isInteger(bounds.x) && Number.isInteger(bounds.y)) {
+    if (bounds.version === 2 && Number.isSafeInteger(bounds.x) && Number.isSafeInteger(bounds.y)) {
       const offset = Math.round((440 - size) / 2);
-      return { x: bounds.x + offset, y: bounds.y + offset, width: size, height: size };
+      return fitOrb({ x: bounds.x + offset, y: bounds.y + offset, width: size, height: size });
     }
   } catch { /* The first run has no saved position. */ }
-  return {
-    x: area.x + Math.round((area.width - size) / 2),
-    y: area.y + Math.round((area.height - size) / 2),
-    width: size, height: size,
-  };
-}
-
-function clampPosition(bounds) {
-  const area = screen.getDisplayMatching(bounds).workArea;
-  return [
-    Math.max(area.x, Math.min(bounds.x, area.x + area.width - bounds.width)),
-    Math.max(area.y, Math.min(bounds.y, area.y + area.height - bounds.height)),
-  ];
+  return centeredOrb(activeDisplay(), size);
 }
 
 function startChild(executable, args, cwd, env, ipc = false) {
@@ -151,16 +162,13 @@ async function start() {
   isolated.webRequest.onBeforeSendHeaders({ urls: [`${origin}/*`, 'ws://127.0.0.1:3000/*'] }, (details, callback) => {
     callback({ requestHeaders: { ...details.requestHeaders, 'X-Project-X-Desktop': desktopToken } });
   });
-  const { bounds, workArea } = screen.getPrimaryDisplay();
-  const maxSize = Math.min(maxOrbSize, workArea.width, workArea.height);
   orb = new BrowserWindow({
-    ...getOrbBounds(bounds, maxSize), show: false,
+    ...getOrbBounds(), show: false,
     frame: false, transparent: true, backgroundColor: '#00000000', alwaysOnTop: true,
     skipTaskbar: true, focusable: false, resizable: false, hasShadow: false,
     webPreferences: { session: isolated, preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true, sandbox: true, nodeIntegration: false, backgroundThrottling: false },
   });
-  orb.setPosition(...clampPosition(orb.getBounds()));
   function saveOrbBounds() {
     if (orb.isDestroyed()) return;
     const { x, y, width } = orb.getBounds();
@@ -172,6 +180,11 @@ async function start() {
   }
   orb.on('move', scheduleSave);
   orb.on('resize', scheduleSave);
+  function recoverDisplayBounds() {
+    if (!orb.isDestroyed()) orb.setBounds(fitOrb(orb.getBounds()));
+  }
+  screen.on('display-removed', recoverDisplayBounds);
+  screen.on('display-metrics-changed', recoverDisplayBounds);
   orb.on('close', () => {
     clearTimeout(saveTimer);
     saveOrbBounds();
@@ -209,9 +222,7 @@ async function start() {
     const area = screen.getDisplayMatching(current).workArea;
     const size = Math.max(minOrbSize, Math.min(maxOrbSize, area.width, area.height, Math.round(value)));
     if (size === current.width) return;
-    const next = { ...current, width: size, height: size };
-    const [x, y] = clampPosition(next);
-    orb.setBounds({ ...next, x, y });
+    orb.setBounds(fitOrb({ ...current, width: size, height: size }));
   });
   await orb.loadURL(orbUrl);
   startApprovalWindow({ app, orb, origin, desktopToken, session: isolated });
@@ -222,6 +233,10 @@ async function start() {
     { label: 'Return to standby', click: () => trayCommand('standby') },
     { label: 'Mute microphone', click: () => trayCommand('mute') },
     { label: 'Unmute microphone', click: () => trayCommand('unmute') },
+    { label: 'Reset Orb Position', click: () => {
+      orb.setBounds(centeredOrb(activeDisplay(), orb.getBounds().width));
+      saveOrbBounds();
+    } },
     { label: 'Open dashboard', click: () => shell.openExternal(`${origin}/#settings`) },
     { label: 'Open logs', click: () => shell.openPath(app.getPath('logs')) },
     { type: 'separator' }, { label: 'Quit Project X', click: () => app.quit() },

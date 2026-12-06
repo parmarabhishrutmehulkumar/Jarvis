@@ -81,6 +81,7 @@ class BrowserSessionManager:
             try:
                 use_edge = sys.platform == "win32" and not Path(chromium.executable_path).is_file()
                 self._browser = await chromium.launch(
+                    args=['--ophion-managed-browser'],
                     headless=self.config.browser_headless,
                     channel="msedge" if use_edge else None,
                 )

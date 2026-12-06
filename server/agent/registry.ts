@@ -148,6 +148,7 @@ export class CapabilityRegistry {
       category: cap.category,
       inputSchema: cap.inputSchema,
       outputDescription: cap.outputDescription,
+      ...(cap.outputSchema ? { outputSchema: cap.outputSchema } : {}),
       requiredPermissions: cap.requiredPermissions,
       riskLevel: cap.riskLevel,
       availability: this.getAvailability(cap),

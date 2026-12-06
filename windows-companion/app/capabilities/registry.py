@@ -111,6 +111,20 @@ from .workspace_dev import (
 EventPublisher = Callable[[Dict[str, Any]], Awaitable[None]]
 
 
+def _result_schema(properties: Dict[str, Any], *, optional: tuple[str, ...] = ()) -> Dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": {name: {"type": value} if isinstance(value, str) else value
+                       for name, value in properties.items()},
+        "required": [name for name in properties if name not in optional],
+    }
+
+
+_WINDOW_RESULT = _result_schema({"hwnd": "integer", "pid": "integer", "processName": "string", "title": "string"})
+_NULLABLE_INTEGER = {"type": ["integer", "null"]}
+
+
+
 class CapabilityRegistry:
     """Manages all Phase 6 & 7 deterministic Windows capabilities, permissions, confirmations, timeouts, and SQLite audit logs."""
 
@@ -162,6 +176,7 @@ class CapabilityRegistry:
                     "type": "object",
                     "properties": {
                         "query": {"type": "string", "description": "Optional app name filter", "maxLength": 100},
+                        "refreshCache": {"type": "boolean", "description": "Refresh Windows inventory after a recent installation"},
                         "limit": {"type": "number", "description": "Maximum results (1-200)", "minimum": 1, "maximum": 200},
                     },
                     "required": [],
@@ -170,7 +185,7 @@ class CapabilityRegistry:
             ),
             CompanionCapabilitySpec(
                 name="win_launch_app",
-                description="Launch an approved Windows application and verify it started using process telemetry.",
+                description="Launch a dynamically discovered installed Windows application by name or alias, with executable identity or packaged application verification. Ask for clarification when the name is ambiguous.",
                 category="windows",
                 permission="win_apps",
                 risk_level="medium",
@@ -183,10 +198,11 @@ class CapabilityRegistry:
                     "type": "object",
                     "properties": {
                         "appName": {"type": "string", "description": "Approved Windows application name", "minLength": 1, "maxLength": 120},
+                        "refreshCache": {"type": "boolean", "description": "Refresh the installed-app inventory"},
                     },
                     "required": ["appName"],
                 },
-                handler=lambda args: handle_launch_app(args, self.config),
+                handler=lambda args: handle_launch_app(args, self.config, self.security, self.security.get_effective_policy(self.audit_db.get_policy_map())),
             ),
             CompanionCapabilitySpec(
                 name="win_list_running_apps",
@@ -732,9 +748,10 @@ class CapabilityRegistry:
                     "type": "object",
                     "properties": {
                         "target": {"type": "string", "description": "Window title or process name", "minLength": 1, "maxLength": 140},
+                        "hwnd": {"type": "number", "description": "Verified window handle when the name is ambiguous", "minimum": 1},
                         "action": {"type": "string", "description": "Window operation", "enum": ["focus", "minimize", "maximize", "restore", "close"]},
                     },
-                    "required": ["target"],
+                    "required": [],
                 },
                 handler=lambda args: handle_focus_window(args, self.security, self.audit_db),
             ),
@@ -855,32 +872,44 @@ class CapabilityRegistry:
                     "type": "object",
                     "properties": {
                         "appName": {"type": "string", "description": "Application name or alias", "minLength": 1, "maxLength": 120},
+                        "hwnd": {"type": "number", "description": "Exact window handle when multiple windows belong to this app", "minimum": 1},
                         "action": {"type": "string", "description": "focus, minimize, maximize or restore", "enum": ["focus", "minimize", "maximize", "restore"]},
                     },
                     "required": ["appName"],
                 },
-                handler=lambda args: handle_switch_app(args, self.config),
+                handler=lambda args: handle_switch_app(args, self.config, self.security, self.security.get_effective_policy(self.audit_db.get_policy_map())),
+                output_schema=_result_schema({
+                    "verified": "boolean", "switched": "boolean", "action": "string", "appName": "string",
+                    "targetWindow": _WINDOW_RESULT, "foregroundAfter": "integer",
+                }),
+                output_description='Target window identity, requested action and verified resulting foreground or window state.',
             ),
             CompanionCapabilitySpec(
                 name="win_close_app",
-                description="Gracefully close all open windows of a named application (WM_CLOSE, never force-kill) and verify the windows are gone.",
+                description="Gracefully close a named application window (WM_CLOSE) and verify it is gone. Supply the exact handle when more than one window is open.",
                 category="windows",
                 permission="win_apps",
-                risk_level="medium",
+                risk_level="high",
                 read_only=False,
                 default_enabled=True,
-                default_require_confirmation=False,
+                default_require_confirmation=True,
                 timeout_seconds=12.0,
                 args_model=CloseAppArgs,
                 input_schema={
                     "type": "object",
                     "properties": {
                         "appName": {"type": "string", "description": "Application name or alias", "minLength": 1, "maxLength": 120},
+                        "hwnd": {"type": "number", "description": "Exact handle when multiple windows belong to the application", "minimum": 1},
                         "mode": {"type": "string", "description": "Close mode (graceful only)", "enum": ["graceful"]},
                     },
                     "required": ["appName"],
                 },
-                handler=lambda args: handle_close_app(args, self.config),
+                handler=lambda args: handle_close_app(args, self.config, self.security, self.security.get_effective_policy(self.audit_db.get_policy_map())),
+                output_schema=_result_schema({
+                    "verified": "boolean", "closed": "integer", "remainingWindows": "integer",
+                    "appName": "string", "targetWindow": _WINDOW_RESULT,
+                }),
+                output_description='Target window identity and close verification.',
             ),
             # --- User browser tab management (real browser session, not Playwright) ---
             CompanionCapabilitySpec(
@@ -899,11 +928,18 @@ class CapabilityRegistry:
                     "properties": {
                         "action": {"type": "string", "description": "list, select or close", "enum": ["list", "select", "close"]},
                         "browser": {"type": "string", "description": "chrome, edge, brave or firefox; defaults to the focused browser window", "maxLength": 40},
-                        "tabTitle": {"type": "string", "description": "Open tab title (substring match) for select/close", "maxLength": 200},
+                        "hwnd": {"type": "number", "description": "Exact handle of the existing user browser window", "minimum": 1},
+                        "tabTitle": {"type": "string", "description": "Tab title (exact for close, unique match for select)", "maxLength": 200},
                     },
                     "required": ["action"],
                 },
                 handler=lambda args: handle_user_browser_tabs(args, self.security, self.audit_db),
+                output_schema=_result_schema({
+                    "verified": "boolean", "browser": "string", "window": _WINDOW_RESULT,
+                    "action": "string", "tabTitle": "string",
+                    "tabs": {"type": "array", "items": _result_schema({"title": "string", "selected": "boolean"})},
+                }, optional=("action", "tabTitle", "tabs")),
+                output_description='Verified browser window and tab selection, closure, or list of supported tab names and selection states.',
             ),
             # --- Volume, display and brightness controls ---
             CompanionCapabilitySpec(
@@ -926,6 +962,8 @@ class CapabilityRegistry:
                     "required": [],
                 },
                 handler=lambda args: handle_volume(args, self.config),
+                output_schema=_result_schema({"verified": "boolean", "action": "string", "volumePercent": "number", "muted": "boolean"}),
+                output_description='Default audio endpoint volume percent and mute state read back through Core Audio.',
             ),
             CompanionCapabilitySpec(
                 name="win_display_info",
@@ -944,6 +982,15 @@ class CapabilityRegistry:
                     "required": [],
                 },
                 handler=lambda args: handle_display_info(args, self.config),
+                output_schema=_result_schema({
+                    "verified": "boolean", "displayCount": "integer",
+                    "displays": {"type": "array", "items": _result_schema({
+                        "device": "string", "width": "integer", "height": "integer", "primary": "boolean",
+                        "bounds": {"type": "array", "items": {"type": "integer"}},
+                        "dpi": _NULLABLE_INTEGER, "scalingPercent": _NULLABLE_INTEGER,
+                    })},
+                }),
+                output_description='Display count, physical resolution, desktop bounds, primary flag and DPI/scaling when available.',
             ),
             CompanionCapabilitySpec(
                 name="win_brightness",
@@ -965,6 +1012,11 @@ class CapabilityRegistry:
                     "required": [],
                 },
                 handler=lambda args: handle_brightness(args, self.config),
+                output_schema=_result_schema({
+                    "verified": "boolean", "action": "string", "device": "string", "brightnessPercent": _NULLABLE_INTEGER,
+                    "displays": {"type": "array", "items": _result_schema({"device": "string", "brightnessPercent": "integer"})},
+                }, optional=("device", "brightnessPercent", "displays")),
+                output_description='Active WMI brightness endpoints or verified brightness read-back. Unsupported or ambiguous hardware returns an error.',
             ),
             # --- Development Workspace Control ---
             CompanionCapabilitySpec(
@@ -1086,6 +1138,8 @@ class CapabilityRegistry:
                     "requireConfirmation": require_confirmation,
                     "timeoutMs": int(spec.timeout_seconds * 1000),
                     "inputSchema": spec.input_schema,
+                    "outputDescription": spec.output_description,
+                    **({"outputSchema": spec.output_schema} if spec.output_schema else {}),
                 }
             )
         return items
@@ -1201,7 +1255,10 @@ class CapabilityRegistry:
                 "auditId": entry["id"],
             }
 
-        if perm["requireConfirmation"] and not approval_granted:
+        needs_confirmation = perm['requireConfirmation'] or (
+            tool_name in ('win_user_browser_tabs', 'win_focus_window') and clean_args.get('action') == 'close'
+        )
+        if needs_confirmation and not approval_granted:
             approval_id = f"wappr_{uuid.uuid4().hex[:10]}"
             reason = f"Confirmation gate is enabled for '{tool_name}'."
             pending = self.audit_db.save_pending_approval(
@@ -1430,10 +1487,28 @@ class CapabilityRegistry:
 
     @staticmethod
     def _summarize_result(tool_name: str, result: Dict[str, Any]) -> str:
+        if result.get("verified") is False:
+            return f"Windows could not verify the outcome of '{tool_name}'."
         if tool_name == "win_discover_apps":
             return f"Discovered {result.get('totalMatched', 0)} approved/installed Windows apps."
         if tool_name == "win_launch_app":
             return f"Launched {result.get('appName')} (PID {result.get('pid')}, verified={result.get('verified')})."
+        if tool_name == "win_switch_app":
+            return f"Verified {result['action']} for {result['appName']}."
+        if tool_name == "win_close_app":
+            return f"Verified that the selected {result['appName']} window closed."
+        if tool_name == "win_user_browser_tabs":
+            if "tabs" in result:
+                return f"Found {len(result['tabs'])} tabs in the existing browser window."
+            return f"Verified tab {result['action']} for '{result['tabTitle']}'."
+        if tool_name == "win_volume":
+            return f"Output volume {result['volumePercent']}% ({'muted' if result['muted'] else 'unmuted'})."
+        if tool_name == "win_display_info":
+            return f"Read display information for {result['displayCount']} monitor(s)."
+        if tool_name == "win_brightness":
+            if "displays" in result:
+                return f"Read brightness for {len(result['displays'])} supported display(s)."
+            return f"Verified display brightness at {result['brightnessPercent']}%."
         if tool_name == "win_list_running_apps":
             return f"Listed {len(result.get('processes', []))} running Windows processes ({result.get('totalProcesses', 0)} total)."
         if tool_name == "win_is_app_running":

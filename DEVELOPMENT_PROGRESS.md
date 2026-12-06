@@ -154,3 +154,45 @@ made in this session.
 3. Orb resize/position persistence across app restarts.
 4. Approval dialog flow end-to-end on a real approval-gated request.
 5. Windows sleep/resume and microphone unplug/replug recovery.
+# Windows capability continuation
+
+## Recovered state
+
+- The stable base was `aa09ae4`. The next agent had already added the application inventory, target-aware GUI handlers, real-browser tab handling, initial system controls, and all six Python registry entries and imports. The `win_system` permission existed on the TypeScript side, but the Companion bridge did not recognize it. The system handlers and several target-verification paths still required fixes.
+- `c0c67dd` is the rollback checkpoint for the seven in-progress source files. The existing tracked runtime changes in `data/` were excluded from both checkpoints. The test runs used temporary storage.
+
+## Completed capabilities
+
+The Windows Companion remains on protocol `1.1.0` and now advertises **42 capabilities**. The six additions appear in authenticated capability discovery, the Node registry, text planning tools, and Gemini function declarations. The discovery payload includes their result schemas.
+
+| Capability | Permission | Risk and confirmation |
+| --- | --- | --- |
+| `win_switch_app` | `win_apps` | Medium. Resolves the application and verifies the target window. |
+| `win_close_app` | `win_apps` | High. Requires approval and a specific handle when multiple windows match. Sends a graceful close. |
+| `win_user_browser_tabs` | `win_gui_automation` | Medium. Uses browser UI Automation on the existing window. Closing a tab requires approval and an exact title. |
+| `win_volume` | `win_system` | Low. Reads the default Core Audio endpoint and verifies changes by readback. |
+| `win_display_info` | `win_system` | Low, read-only. Returns monitor geometry, mode, and scaling where available. |
+| `win_brightness` | `win_system` | Medium. Verifies brightness by WMI readback, including on drivers that return no COM result object. |
+
+Discovery combines Start Menu shortcuts, App Paths, installed-program registry entries, packaged applications, execution aliases, and visible running processes. Named launches use vetted local executable or package identities. Running-process observations alone do not authorize launch. The resolver reports ambiguous names, and the cache supports explicit refresh. Text planning, provider tool dispatch, and Gemini Live reject attempts to substitute typing for tab switching. GUI handlers check the target and its window ownership. The browser tab tool never sends keystrokes and stays separate from the managed Playwright browser.
+
+The native orb uses device-independent monitor coordinates. With no usable saved position, it centers on the monitor under the pointer. The tray's **Reset Orb Position** command centers it there and saves the position at its current size. Display changes recover off-screen bounds. Existing transparency, focus behavior, draggable positioning, and renderer animations remain in place.
+
+## Source changes
+
+- Desktop placement and reset live in `desktop/main.cjs`.
+- The bridge, public metadata, planner, text gateway, and Live tool dispatch changed in `server/companion/client.ts`, `server/agent/{orchestrator,permissions,registry,types,windowsIntent}.ts`, and `server/{gateway,gemini,tools}.ts`. `windowsIntent.ts` is new. The Live change is limited to tool routing and access to the current request text.
+- Companion changes are in `windows-companion/app/capabilities/{apps,browser_automation,gui_automation,registry,schemas,system_control}.py`. `system_control.py` was created during the interrupted session. The Windows Python requirements and hash lock now declare the pinned Core Audio binding.
+- Regression coverage is in `tests/{nativeOrbPosition,windowsControlIntent}.test.ts` and `windows-companion/tests/{test_companion,test_windows_controls}.py`. The README files describe the 42-capability Companion.
+
+## Verification and remaining limits
+
+- **Automated**. 65 Node tests passed with one test file running at a time and a fresh temporary store. The initial parallel run had two failures in existing memory and skill suites. A fresh retry of that earlier revision passed. The final sequential suite covered storage, voice scheduling, approval governance, tab-vs-typing dispatch, and orb geometry. 24 Python tests passed with temporary SQLite storage. TypeScript and the Vite production build passed. Vite still reports a large client chunk, and pytest reports an upstream Starlette deprecation warning.
+- **Real loopback integration**. A locally launched Companion with temporary SQLite storage authenticated the Node client and advertised protocol `1.1.0` and all 42 capabilities. All six additions reached the text descriptors and Gemini declarations. A Gemini Live adapter function call verified real Windows volume through the bridge. This exercised the local Live tool adapter without a cloud or microphone session. The existing mocked multi-step planning and permission tests also passed.
+- **Real Windows execution**. WhatsApp, Brave, and VS Code were discovered and launched through the authenticated bridge with verified process identities. Edge and ONLYOFFICE were resolved during inventory checks. The machine had no Spotify match. A disposable Brave window exposed two fixture tabs through UI Automation, selected the requested tab, and preserved the page input. Volume, display information, and brightness reads were verified. A volume write to the current level was verified. A one-point brightness change was verified and the original brightness was restored and verified.
+- **Foreground and device limits**. Windows did not grant foreground activation for the attempted Brave and VS Code switches from the unattended test process. The handler reports that condition and sends no fallback input. Multiple matches require clarification. Browser builds without a reliable tab strip or target-bound close control return an explicit unsupported result. Brightness requires a supported WMI display, and writes with multiple brightness-capable displays are refused until a specific display can be selected.
+- **Interactive acceptance still pending**. Confirm switching between two already-open windows in the signed-in desktop session, approve and reject a harmless request in the native dialog, and use **Reset Orb Position** with the pointer on each monitor. A physical wake-word/Gemini voice session, speaker playback, and a spoken multi-app workflow were not repeated during this continuation. The user had already confirmed conversational audio before the continuation. OS setting mutation tests did not toggle the user's mute setting.
+
+## Startup and restart
+
+The existing Electron session was left running. To switch it to this checkpoint, choose **Quit Project X** from the tray, then from the repository root run `npm.cmd run build` and `.\windows-companion\start-all.ps1`. A previously configured installation can use its existing Python 3.11 `.venv` and provider configuration. For a clean install, follow the native setup in the root README. Use `.\windows-companion\register-startup.ps1` only when enabling launch at Windows logon is desired. The dashboard is available from **Open dashboard** in the tray.

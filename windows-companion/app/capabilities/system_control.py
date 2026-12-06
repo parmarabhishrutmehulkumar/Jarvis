@@ -1,191 +1,140 @@
-"""System control capabilities: master volume, display information, brightness.
-
-Volume is implemented through the Windows Core Audio COM API (via pycaw),
-display information through GDI (EnumDisplayDevices/EnumDisplaySettings) and
-per-monitor DPI. Brightness uses the WMI monitor brightness methods through a
-fixed, read-only internal query; it reports UNSUPPORTED honestly on desktop
-monitors without software brightness control.
-"""
-
 from __future__ import annotations
 
+import asyncio
 import ctypes
-import json
-import subprocess
 import sys
-from typing import Any, Dict, List, Optional
+import time
+from ctypes import wintypes
+from typing import Any
 
 from ..security import SecurityError
 
-try:
-    from comtypes import CLSCTX_ALL
-    from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
-except ImportError:  # pragma: no cover - optional dependency
-    AudioUtilities = None  # type: ignore
-    IAudioEndpointVolume = None  # type: ignore
-    CLSCTX_ALL = None  # type: ignore
 
-
-async def handle_volume(args: Dict[str, Any], _config: Any) -> Dict[str, Any]:
-    action = str(args.get("action", "get")).lower()  # get | set | mute | unmute
-    level = args.get("level")
-
-    def _run() -> Dict[str, Any]:
-        if sys.platform != "win32":
-            raise SecurityError("WINDOWS_REQUIRED", f"Volume control requires Windows ({sys.platform}).", 501)
-        if AudioUtilities is None or IAudioEndpointVolume is None:
-            raise SecurityError("DEPENDENCY_MISSING", "pycaw is not installed on the companion.", 500)
-        devices = AudioUtilities.GetSpeakers()
-        vol = devices.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
-        if action == "get":
-            muted = bool(vol.GetMute())
-            current = round(float(vol.GetMasterVolumeLevelScalar()) * 100)
-            return {"verified": True, "action": "get", "volumePercent": current, "muted": muted}
-        if action == "set":
-            if not isinstance(level, (int, float)) or not 0 <= float(level) <= 100:
-                raise SecurityError("INVALID_VOLUME", "level must be a number between 0 and 100.", 400)
-            vol.SetMasterVolumeLevelScalar(float(level) / 100.0, None)
-            applied = round(float(vol.GetMasterVolumeLevelScalar()) * 100)
-            return {"verified": applied == round(float(level)), "action": "set", "volumePercent": applied}
-        if action == "mute":
-            vol.SetMute(1, None)
-            return {"verified": bool(vol.GetMute()), "action": "mute", "muted": True}
-        if action == "unmute":
-            vol.SetMute(0, None)
-            return {"verified": not bool(vol.GetMute()), "action": "unmute", "muted": False}
-        raise SecurityError("INVALID_ACTION", "action must be one of get, set, mute, unmute.", 400)
-
-    import asyncio
-
-    return await asyncio.to_thread(_run)
-
-
-def _enumerate_displays_sync() -> List[Dict[str, Any]]:
-    """Enumerate attached desktop displays with resolution and DPI scaling."""
+def _require_windows() -> None:
     if sys.platform != "win32":
-        return []
-    user32 = ctypes.windll.user32
-    shcore = getattr(ctypes.windll, "shcore", None)
-
-    class MONITORINFOEXW(ctypes.Structure):
-        _fields_ = [
-            ("cbSize", ctypes.c_ulong),
-            ("rcMonitor", ctypes.c_long * 4),
-            ("rcWork", ctypes.c_long * 4),
-            ("dwFlags", ctypes.c_ulong),
-            ("szDevice", ctypes.c_wchar * 32),
-        ]
-
-    displays: List[Dict[str, Any]] = []
-    monitor_rects: List[tuple[str, int, int, int, int]] = []
-
-    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
-    def _on_monitor(hmonitor, _hdc, _lprect) -> bool:
-        info = MONITORINFOEXW()
-        info.cbSize = ctypes.sizeof(MONITORINFOEXW)
-        if user32.GetMonitorInfoW(hmonitor, ctypes.byref(info)):
-            r = info.rcMonitor
-            monitor_rects.append((info.szDevice, r[0], r[1], r[2], r[3]))
-        return len(monitor_rects) < 12
-
-    user32.EnumDisplayMonitors(None, None, _on_monitor, 0)
-
-    for device, left, top, right, bottom in monitor_rects:
-        dpi = 96
-        if shcore is not None:
-            # Resolve the monitor handle again for the DPI query.
-            found = ctypes.c_void_p()
-
-            @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
-            def _find(hmonitor, _hdc, _lprect) -> bool:
-                info = MONITORINFOEXW()
-                info.cbSize = ctypes.sizeof(MONITORINFOEXW)
-                if user32.GetMonitorInfoW(hmonitor, ctypes.byref(info)) and info.szDevice == device:
-                    found.value = hmonitor
-                    return False
-                return True
-
-            user32.EnumDisplayMonitors(None, None, _find, 0)
-            if found.value:
-                dpi_x = ctypes.c_uint(96)
-                dpi_y = ctypes.c_uint(96)
-                if shcore.GetDpiForMonitor(found.value, 0, ctypes.byref(dpi_x), ctypes.byref(dpi_y)) == 0:
-                    dpi = int(dpi_x.value)
-        displays.append(
-            {
-                "device": device,
-                "width": int(right - left),
-                "height": int(bottom - top),
-                "dpi": dpi,
-                "scalingPercent": round(dpi / 96 * 100),
-            }
-        )
-    return displays
+        raise SecurityError("WINDOWS_REQUIRED", "This system control requires Windows.", 501)
 
 
-async def handle_display_info(args: Dict[str, Any], _config: Any) -> Dict[str, Any]:
-    """Report attached displays, resolution, and DPI scaling."""
-    import asyncio
+def _level(args: dict[str, Any]) -> float:
+    value = args.get("level")
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 100:
+        raise SecurityError("INVALID_LEVEL", "Set requires a level from 0 to 100.", 400)
+    return float(value)
 
-    displays = await asyncio.to_thread(_enumerate_displays_sync)
-    return {"verified": True, "displayCount": len(displays), "displays": displays}
 
+async def handle_volume(args: dict[str, Any], _config: Any) -> dict[str, Any]:
+    _require_windows()
+    action = args.get("action", "get")
+    level = _level(args) if action == "set" else None
 
-async def handle_brightness(args: Dict[str, Any], _config: Any) -> Dict[str, Any]:
-    """Get or set display brightness (0-100) via WMI monitor methods."""
-    action = str(args.get("action", "get")).lower()
-    level = args.get("level")
-
-    def _run() -> Dict[str, Any]:
-        if sys.platform != "win32":
-            raise SecurityError("WINDOWS_REQUIRED", f"Brightness control requires Windows ({sys.platform}).", 501)
-        if action == "set":
-            if not isinstance(level, (int, float)) or not 0 <= float(level) <= 100:
-                raise SecurityError("INVALID_BRIGHTNESS", "level must be a number between 0 and 100.", 400)
-            # Fixed internal command: only a validated integer reaches WMI.
-            cmd = (
-                "(Get-WmiObject -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods)"
-                f".WmiSetBrightness(1,{int(level)})"
-            )
-        else:
-            cmd = "(Get-WmiObject -Namespace root/WMI -ClassName WmiMonitorBrightness).CurrentBrightness | ConvertTo-Json -Compress"
+    def run() -> dict[str, Any]:
         try:
-            proc = subprocess.run(  # noqa: S603 - fixed internal WMI query
-                [
-                    "powershell.exe",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-Command",
-                    cmd,
-                ],
-                capture_output=True,
-                text=True,
-                timeout=12,
-                shell=False,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise SecurityError("BRIGHTNESS_UNSUPPORTED", f"Brightness control is unavailable on this display: {exc}", 501)
-        if proc.returncode != 0 or "not supported" in (proc.stderr or "").lower() or "invalid" in (proc.stderr or "").lower():
-            raise SecurityError(
-                "BRIGHTNESS_UNSUPPORTED",
-                "This display does not expose software brightness control (typical for external desktop monitors).",
-                501,
-            )
-        raw = (proc.stdout or "").strip()
-        if action == "set":
-            return {
-                "verified": True,
-                "action": "set",
-                "brightnessPercent": int(level),
-            }
+            import pythoncom
+            from comtypes import CLSCTX_ALL, COMError
+            from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
+        except ImportError as exc:
+            raise SecurityError("DEPENDENCY_MISSING", "Core Audio bindings are unavailable.", 501) from exc
+
+        pythoncom.CoInitialize()
         try:
-            value = int(float(json.loads(raw) if raw else -1))
-        except (TypeError, ValueError):
-            raise SecurityError("BRIGHTNESS_UNSUPPORTED", "No brightness endpoint replied.", 501)
-        return {"verified": True, "action": "get", "brightnessPercent": value}
+            device = AudioUtilities.GetSpeakers()
+            endpoint = device.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None).QueryInterface(IAudioEndpointVolume)
+            if action == "set":
+                endpoint.SetMasterVolumeLevelScalar(level / 100, None)
+            elif action in ("mute", "unmute"):
+                endpoint.SetMute(action == "mute", None)
+            current = round(endpoint.GetMasterVolumeLevelScalar() * 100, 2)
+            muted = bool(endpoint.GetMute())
+            verified = (action == "get" or
+                        (action == "set" and abs(current - level) <= 1) or
+                        (action in ("mute", "unmute") and muted == (action == "mute")))
+            return {"verified": verified, "action": action, "volumePercent": current, "muted": muted}
+        except (OSError, AttributeError, COMError) as exc:
+            raise SecurityError("VOLUME_UNSUPPORTED", "The Windows default audio output is unavailable.", 501) from exc
+        finally:
+            pythoncom.CoUninitialize()
 
-    import asyncio
+    return await asyncio.to_thread(run)
 
-    return await asyncio.to_thread(_run)
+
+async def handle_display_info(_args: dict[str, Any], _config: Any) -> dict[str, Any]:
+    _require_windows()
+
+    def run() -> dict[str, Any]:
+        import win32api
+
+        try:
+            dpi_api = ctypes.windll.shcore.GetDpiForMonitor
+            dpi_api.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint))
+        except AttributeError:
+            dpi_api = None
+
+        displays = []
+        for monitor, _dc, _rect in win32api.EnumDisplayMonitors():
+            info = win32api.GetMonitorInfo(monitor)
+            mode = win32api.EnumDisplaySettings(info["Device"], -1)
+            x, y = ctypes.c_uint(), ctypes.c_uint()
+            dpi = x.value if dpi_api and dpi_api(int(monitor), 0, ctypes.byref(x), ctypes.byref(y)) == 0 else None
+            displays.append({"device": info["Device"], "width": mode.PelsWidth, "height": mode.PelsHeight,
+                             "bounds": list(info["Monitor"]), "primary": bool(info["Flags"] & 1),
+                             "dpi": dpi, "scalingPercent": round(dpi / 96 * 100) if dpi else None})
+        return {"verified": bool(displays), "displayCount": len(displays), "displays": displays}
+
+    return await asyncio.to_thread(run)
+
+
+def _brightness_endpoints(wmi: Any) -> dict[str, int]:
+    return {entry.InstanceName: int(entry.CurrentBrightness)
+            for entry in wmi.ExecQuery("SELECT * FROM WmiMonitorBrightness") if entry.Active}
+
+
+def _set_brightness(wmi: Any, name: str, target: int) -> dict[str, Any]:
+    methods = [entry for entry in wmi.ExecQuery("SELECT * FROM WmiMonitorBrightnessMethods")
+               if entry.Active and entry.InstanceName == name]
+    if len(methods) != 1:
+        raise SecurityError("BRIGHTNESS_UNSUPPORTED", "The active display exposes no brightness setting method.", 501)
+    method = methods[0]
+    parameters = method.Methods_.Item("WmiSetBrightness").InParameters.SpawnInstance_()
+    parameters.Properties_.Item("Timeout").Value = 0
+    parameters.Properties_.Item("Brightness").Value = target
+    result = method.ExecMethod_("WmiSetBrightness", parameters)
+    accepted = result is None or getattr(result, "ReturnValue", None) == 0
+    applied = _brightness_endpoints(wmi).get(name)
+    deadline = time.monotonic() + 1
+    while accepted and applied != target and time.monotonic() < deadline:
+        time.sleep(0.1)
+        applied = _brightness_endpoints(wmi).get(name)
+    return {"verified": accepted and applied == target, "action": "set", "device": name, "brightnessPercent": applied}
+
+
+async def handle_brightness(args: dict[str, Any], _config: Any) -> dict[str, Any]:
+    _require_windows()
+    action = args.get("action", "get")
+    target = round(_level(args)) if action == "set" else None
+
+    def run() -> dict[str, Any]:
+        import pythoncom
+        from pywintypes import com_error
+        from win32com.client import GetObject
+
+        pythoncom.CoInitialize()
+        wmi = None
+        try:
+            wmi = GetObject(r"winmgmts:!\\.\root\WMI")
+            displays = _brightness_endpoints(wmi)
+            if not displays:
+                raise SecurityError("BRIGHTNESS_UNSUPPORTED", "No active display exposes WMI brightness control.", 501)
+            if action == "get":
+                return {"verified": True, "action": action, "displays": [
+                    {"device": name, "brightnessPercent": value} for name, value in displays.items()
+                ]}
+            if len(displays) != 1:
+                raise SecurityError("DISPLAY_AMBIGUOUS", "Multiple displays expose brightness control. No setting was changed.", 409)
+            return _set_brightness(wmi, next(iter(displays)), target)
+        except com_error as exc:
+            raise SecurityError("BRIGHTNESS_UNSUPPORTED", "This device does not expose supported WMI brightness control.", 501) from exc
+        finally:
+            del wmi
+            pythoncom.CoUninitialize()
+
+    return await asyncio.to_thread(run)

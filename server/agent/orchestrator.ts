@@ -44,6 +44,7 @@ import { probeSandboxAvailability } from '../skills/sandbox.ts';
 import { verifySkillApprovalIntegrity } from '../skills/validator.ts';
 import type { DynamicSkillRecord } from '../skills/types.ts';
 import { approvalExpiresAt, approvalKey, ApprovalConflict } from './approval.ts';
+import { requestsWindowsControl, windowsTargetingError, WINDOWS_TARGETING_GUIDANCE } from './windowsIntent.ts';
 import {
   diagnoseFailure,
   selectAlternativeCapability,
@@ -160,7 +161,7 @@ export function classifyObjectiveIntent(params: {
   // Explicit Windows OS / Companion / GUI / Browser / Dev Workspace / Screen Awareness directive detection
   const windowsPattern =
     /\b(open|launch|start|close|kill|minimize|maximize|focus|switch to|check|list|discover|show|what(?:'s| is)|summarize|read|inspect|capture)\s+(?:the\s+)?(notepad|chrome|edge|firefox|explorer|vscode|vs code|calculator|powershell|cmd|terminal|outlook|excel|word|spotify|vlc|discord|steam|windows app|installed apps|running apps|running processes|active window|current window|foreground window|open windows|windows|screen|display|my screen|current screen|ui tree|ui elements|accessibility tree)\b|\b(what is (?:currently )?(?:displayed )?on my screen|summarize (?:what is )?(?:currently )?(?:displayed )?on my screen|on my screen|take a screenshot|capture screen|read screen|ocr screen)\b|\b(click|press|type into|scroll (?:up|down)|press shortcut|keyboard shortcut|focus window|bring .* to front)\b|\b(playwright|browser tab|switch tab|open url|navigate to|fill form|download .* file)\b|\b(create|make|list|show|open|search|find|read|write|rename|copy|move|organize|undo)\s+(?:a\s+|an\s+|the\s+|my\s+)?(?:new\s+)?(?:folder|directory|files?|docx|xlsx|pdf|spreadsheet|config(?:uration)? file|error logs?|dev logs?|project)\b|\b(desktop|documents|downloads)[\\/][^\s]+\b|\b(cpu|ram|memory|battery|disk space|storage|system metrics)\b.*\b(usage|percent|status|pc|laptop|computer|windows|system)\b|\bopen\s+(?:the\s+)?(?:website|url|link)?\s*(?:https?:\/\/|[a-z0-9-]+\.(?:com|org|dev|io|net|edu|gov))\b|\b(on my windows|windows desktop|local c:\\|c:\\users|run powershell|execute bash|run shell command|control my pc|on my laptop|on my computer)\b|\b(open my .* project|find its config|configuration file|show me the errors|dev workspace|npm test|tsc check|pytest|git status)\b/i;
-  if (windowsPattern.test(p)) {
+  if (windowsPattern.test(p) || requestsWindowsControl(p, params.companionConnected)) {
     return {
       actionable: true,
       reason: 'Windows Companion / local environment / browser / workspace directive requires live capability check',
@@ -581,7 +582,7 @@ export async function generateExecutionPlan(params: {
     '   - Follow Observe -> Act -> Verify: inspect structured Windows environment (win_observe_environment / win_inspect_ui_tree) before GUI clicks/types, or search/inspect workspace (win_search_files / win_inspect_workspace) before opening configs/logs.',
     '   - Prefer structured UI Automation (win_ui_click, win_ui_type, win_focus_window, win_ui_scroll, win_ui_shortcut) over coordinate guesses.',
     '   - For screen understanding, prefer structured UIA observation + local OCR first; use analyze_screen_multimodal ONLY when visual understanding is genuinely needed.',
-    '   - For web/browser workflows, use win_browser_* tools (navigate, search, read_page, interact, tabs, download).',
+    WINDOWS_TARGETING_GUIDANCE,
     '   - Resolve contextual references ("the document we were just discussing", "my restaurant project", "its config", "the errors") using Recent Agent Runs, Active Entities, Memory, and Windows Detected Workspaces in Workspace Snapshot.',
     '   - Chain multi-step dependencies cleanly using "dependsOn":[K] and "{{step_K.path}}" / "{{step_K.result}}".',
     '4. If the user asks a pure conversational/explanatory question requiring NO workspace tools, return {"mode":"conversation","directReason":"..."}.',
@@ -1077,6 +1078,16 @@ async function runStepLoop(params: {
     }
     const approvalGranted = matchesAction && scopeMatches;
     const actionSig = `${step.toolName}::${JSON.stringify(step.args)}`;
+    const targetingError = windowsTargetingError(step.toolName, run.objective);
+    if (targetingError) {
+      step.status = 'failed';
+      step.error = targetingError;
+      run.state = 'FAILED';
+      run.error = run.finalSummary = targetingError;
+      run.completedAt = new Date().toISOString();
+      await persistRunProgress(run, callbacks);
+      return run;
+    }
     const governed: GovernedExecutionResult = await registry.executeWithGovernance(
       step.toolName,
       step.args,

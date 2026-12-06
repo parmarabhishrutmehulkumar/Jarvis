@@ -635,6 +635,7 @@ async function runGeminiStreamAttempt(params: {
       const result = await executeServerTool(call.name, call.args, {
         sessionId: params.sessionId,
         initiator: 'gateway_tool',
+        userRequest: params.prompt,
       });
       params.callbacks.onToolResult({
         name: call.name,
@@ -871,6 +872,7 @@ async function runGroqStreamAttempt(params: {
       const result = await executeServerTool(call.name, parsedArgs, {
         sessionId: params.sessionId,
         initiator: 'gateway_tool',
+        userRequest: params.prompt,
       });
       params.callbacks.onToolResult({
         name: call.name,

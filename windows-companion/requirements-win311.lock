@@ -1106,6 +1106,9 @@ python-dotenv==1.0.1 \
     # via
     #   -r windows-companion/requirements.txt
     #   uvicorn
+pycaw==20240210 \
+    --hash=sha256:fbbe0ee67a7d32714240e26913266a386ae4375778c417a7e8ad6076eca62f1e
+    # via -r windows-companion/requirements.txt
 pywin32==308 \
     --hash=sha256:00b3e11ef09ede56c6a43c71f2d31857cf7c54b0ab6e78ac659497abd2834f47 \
     --hash=sha256:100a5442b7332070983c4cd03f2e906a5648a5104b8a7f50175f7906efd16bb6 \
