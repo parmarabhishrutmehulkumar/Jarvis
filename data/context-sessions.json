@@ -402,8 +402,8 @@
     "test-approval": {
       "sessionId": "test-approval",
       "createdAt": "2026-12-05T17:52:46.067Z",
-      "updatedAt": "2026-12-05T18:43:32.098Z",
-      "turnCount": 6,
+      "updatedAt": "2026-12-06T11:20:27.385Z",
+      "turnCount": 14,
       "currentObjective": "Approved step_0 for: Delete task Temporary Delete Candidate",
       "activeTopic": "approved step_0 delete task temporary",
       "preferredLanguage": "english",
@@ -415,22 +415,22 @@
           "key": "named_entity",
           "value": "Temporary Delete Candidate",
           "kind": "topic",
-          "sourceTurn": 6,
-          "updatedAt": "2026-12-05T18:43:32.098Z"
+          "sourceTurn": 14,
+          "updatedAt": "2026-12-06T11:20:27.385Z"
         },
         {
           "key": "quoted_target",
           "value": "Temporary Delete Candidate",
           "kind": "reference",
-          "sourceTurn": 6,
-          "updatedAt": "2026-12-05T18:43:32.098Z"
+          "sourceTurn": 14,
+          "updatedAt": "2026-12-06T11:20:27.385Z"
         }
       ],
       "recentExecutions": [],
       "pendingFollowUp": null,
       "interruptedTurn": null,
-      "compressedSummary": "[T1 · approved step_0 delete task temporary] U: Approved step_0 for: Delete task Temporary Delete Candidate -> A: • Deleted task \"Temporary Delete Candidate\" [tools: delete_task]\n[T2 · approved step_0 delete task temporary] U: Approved step_0 for: Delete task Temporary Delete Candidate -> A: • Deleted task \"Temporary Delete Candidate\" [tools: delete_task]",
-      "summarizedTurnCount": 2,
+      "compressedSummary": "[T7 · approved step_0 delete task temporary] U: Approved step_0 for: Delete task Temporary Delete Candidate -> A: • Deleted task \"Temporary Delete Candidate\" [tools: delete_task]\n[T8 · approved step_0 delete task temporary] U: Approved step_0 for: Delete task Temporary Delete Candidate -> A: • Deleted task \"Temporary Delete Candidate\" [tools: delete_task]\n[T9 · approved step_0 delete task temporary] U: Approved step_0 for: Delete task Temporary Delete Candidate -> A: • Deleted task \"Temporary Delete Candidate\" [tools: delete_task]\n[T10 · approved step_0 delete task temporary] U: Approved step_0 for: Delete task Temporary Delete Candidate -> A: • Deleted task \"Temporary Delete Candidate\" [tools: delete_task]",
+      "summarizedTurnCount": 10,
       "turns": [
         {
           "id": "72df5403-9d67-4f09-ac31-80dd5e4f9d5a",
@@ -527,6 +527,134 @@
           "interrupted": false,
           "timestamp": "2026-12-05T18:43:32.098Z",
           "estimatedTokens": 28
+        },
+        {
+          "id": "f3111d6d-8437-4337-9b51-700fd9a2fb16",
+          "turnIndex": 7,
+          "userPrompt": "Approved step_0 for: Delete task Temporary Delete Candidate",
+          "assistantResponse": "• Deleted task \"Temporary Delete Candidate\"",
+          "language": "english",
+          "topic": "approved step_0 delete task temporary",
+          "objective": "Approved step_0 for: Delete task Temporary Delete Candidate",
+          "source": "text",
+          "toolsUsed": [
+            "delete_task"
+          ],
+          "interrupted": false,
+          "timestamp": "2026-12-06T10:31:43.757Z",
+          "estimatedTokens": 28
+        },
+        {
+          "id": "d5cd3db0-4edf-4033-98ca-491671f3b54f",
+          "turnIndex": 8,
+          "userPrompt": "Approved step_0 for: Delete task Temporary Delete Candidate",
+          "assistantResponse": "• Deleted task \"Temporary Delete Candidate\"",
+          "language": "english",
+          "topic": "approved step_0 delete task temporary",
+          "objective": "Approved step_0 for: Delete task Temporary Delete Candidate",
+          "source": "text",
+          "toolsUsed": [
+            "delete_task"
+          ],
+          "interrupted": false,
+          "timestamp": "2026-12-06T10:32:28.004Z",
+          "estimatedTokens": 28
+        },
+        {
+          "id": "82b1da07-98e4-4a82-a1b0-5ac94618acb8",
+          "turnIndex": 9,
+          "userPrompt": "Approved step_0 for: Delete task Temporary Delete Candidate",
+          "assistantResponse": "• Deleted task \"Temporary Delete Candidate\"",
+          "language": "english",
+          "topic": "approved step_0 delete task temporary",
+          "objective": "Approved step_0 for: Delete task Temporary Delete Candidate",
+          "source": "text",
+          "toolsUsed": [
+            "delete_task"
+          ],
+          "interrupted": false,
+          "timestamp": "2026-12-06T10:32:58.157Z",
+          "estimatedTokens": 28
+        },
+        {
+          "id": "ae16a344-d430-44d8-a4a3-cdee9d0a8f5b",
+          "turnIndex": 10,
+          "userPrompt": "Approved step_0 for: Delete task Temporary Delete Candidate",
+          "assistantResponse": "• Deleted task \"Temporary Delete Candidate\"",
+          "language": "english",
+          "topic": "approved step_0 delete task temporary",
+          "objective": "Approved step_0 for: Delete task Temporary Delete Candidate",
+          "source": "text",
+          "toolsUsed": [
+            "delete_task"
+          ],
+          "interrupted": false,
+          "timestamp": "2026-12-06T10:34:45.442Z",
+          "estimatedTokens": 28
+        },
+        {
+          "id": "b17ec630-e03e-42e6-a74e-27bd4087e5c6",
+          "turnIndex": 11,
+          "userPrompt": "Approved step_0 for: Delete task Temporary Delete Candidate",
+          "assistantResponse": "• Deleted task \"Temporary Delete Candidate\"",
+          "language": "english",
+          "topic": "approved step_0 delete task temporary",
+          "objective": "Approved step_0 for: Delete task Temporary Delete Candidate",
+          "source": "text",
+          "toolsUsed": [
+            "delete_task"
+          ],
+          "interrupted": false,
+          "timestamp": "2026-12-06T11:02:14.739Z",
+          "estimatedTokens": 28
+        },
+        {
+          "id": "da152188-40c1-40f1-8603-c7c7dc8cd437",
+          "turnIndex": 12,
+          "userPrompt": "Approved step_0 for: Delete task Temporary Delete Candidate",
+          "assistantResponse": "• Deleted task \"Temporary Delete Candidate\"",
+          "language": "english",
+          "topic": "approved step_0 delete task temporary",
+          "objective": "Approved step_0 for: Delete task Temporary Delete Candidate",
+          "source": "text",
+          "toolsUsed": [
+            "delete_task"
+          ],
+          "interrupted": false,
+          "timestamp": "2026-12-06T11:02:38.970Z",
+          "estimatedTokens": 28
+        },
+        {
+          "id": "ca9cee9f-f679-4136-8c86-c7e8d037102a",
+          "turnIndex": 13,
+          "userPrompt": "Approved step_0 for: Delete task Temporary Delete Candidate",
+          "assistantResponse": "• Deleted task \"Temporary Delete Candidate\"",
+          "language": "english",
+          "topic": "approved step_0 delete task temporary",
+          "objective": "Approved step_0 for: Delete task Temporary Delete Candidate",
+          "source": "text",
+          "toolsUsed": [
+            "delete_task"
+          ],
+          "interrupted": false,
+          "timestamp": "2026-12-06T11:20:02.557Z",
+          "estimatedTokens": 28
+        },
+        {
+          "id": "510c5186-1506-4594-b6b2-0370a7f43cf1",
+          "turnIndex": 14,
+          "userPrompt": "Approved step_0 for: Delete task Temporary Delete Candidate",
+          "assistantResponse": "• Deleted task \"Temporary Delete Candidate\"",
+          "language": "english",
+          "topic": "approved step_0 delete task temporary",
+          "objective": "Approved step_0 for: Delete task Temporary Delete Candidate",
+          "source": "text",
+          "toolsUsed": [
+            "delete_task"
+          ],
+          "interrupted": false,
+          "timestamp": "2026-12-06T11:20:27.385Z",
+          "estimatedTokens": 28
         }
       ]
     },
@@ -534,6 +662,25 @@
       "sessionId": "smoke-session-phase5",
       "createdAt": "2026-12-05T17:57:12.035Z",
       "updatedAt": "2026-12-05T17:57:12.035Z",
+      "turnCount": 0,
+      "currentObjective": null,
+      "activeTopic": null,
+      "preferredLanguage": "english",
+      "activeTaskIds": [],
+      "activeTaskTitles": [],
+      "lastReferencedEntity": null,
+      "entities": [],
+      "recentExecutions": [],
+      "pendingFollowUp": null,
+      "interruptedTurn": null,
+      "compressedSummary": "",
+      "summarizedTurnCount": 0,
+      "turns": []
+    },
+    "phase7-ctx": {
+      "sessionId": "phase7-ctx",
+      "createdAt": "2026-12-06T11:20:30.176Z",
+      "updatedAt": "2026-12-06T11:20:30.176Z",
       "turnCount": 0,
       "currentObjective": null,
       "activeTopic": null,

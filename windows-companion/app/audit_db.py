@@ -71,6 +71,28 @@ class AuditDatabase:
                 );
                 """
             )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS policy_settings (
+                    policy_key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS undo_journal (
+                    undo_id TEXT PRIMARY KEY,
+                    action_type TEXT NOT NULL,
+                    source_path TEXT NOT NULL,
+                    target_path TEXT,
+                    backup_content TEXT,
+                    undone INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL
+                );
+                """
+            )
             self._conn.commit()
 
     def close(self) -> None:
@@ -314,3 +336,134 @@ class AuditDatabase:
             )
             self._conn.commit()
         return self.get_pending_approval(approval_id)
+
+    def get_policy_map(self) -> Dict[str, Any]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT policy_key, value_json
+                FROM policy_settings
+                """
+            ).fetchall()
+        out: Dict[str, Any] = {}
+        for row in rows:
+            try:
+                out[row["policy_key"]] = json.loads(row["value_json"])
+            except Exception:
+                continue
+        return out
+
+    def set_policy_values(self, patch: Dict[str, Any]) -> Dict[str, Any]:
+        ts = int(time.time() * 1000)
+        with self._lock:
+            for key, val in patch.items():
+                self._conn.execute(
+                    """
+                    INSERT INTO policy_settings (policy_key, value_json, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(policy_key) DO UPDATE SET
+                        value_json = excluded.value_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (key, json.dumps(val), ts),
+                )
+            self._conn.commit()
+        return self.get_policy_map()
+
+    def record_undo_entry(
+        self,
+        *,
+        undo_id: str,
+        action_type: str,
+        source_path: str,
+        target_path: Optional[str] = None,
+        backup_content: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        ts = int(time.time() * 1000)
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO undo_journal (
+                    undo_id, action_type, source_path, target_path, backup_content, undone, created_at
+                ) VALUES (?, ?, ?, ?, ?, 0, ?)
+                """,
+                (undo_id, action_type, source_path, target_path, backup_content, ts),
+            )
+            self._conn.commit()
+        return {
+            "undoId": undo_id,
+            "actionType": action_type,
+            "sourcePath": source_path,
+            "targetPath": target_path,
+            "undone": False,
+            "createdAt": ts,
+        }
+
+    def list_undo_entries(self, limit: int = 30) -> List[Dict[str, Any]]:
+        safe_limit = max(1, min(100, int(limit)))
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT undo_id, action_type, source_path, target_path, undone, created_at
+                FROM undo_journal
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (safe_limit,),
+            ).fetchall()
+        return [
+            {
+                "undoId": row["undo_id"],
+                "actionType": row["action_type"],
+                "sourcePath": row["source_path"],
+                "targetPath": row["target_path"],
+                "undone": bool(row["undone"]),
+                "createdAt": int(row["created_at"]),
+            }
+            for row in rows
+        ]
+
+    def get_latest_undoable_entry(self, undo_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            if undo_id:
+                row = self._conn.execute(
+                    """
+                    SELECT undo_id, action_type, source_path, target_path, backup_content, undone, created_at
+                    FROM undo_journal
+                    WHERE undo_id = ? AND undone = 0
+                    """,
+                    (undo_id,),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    """
+                    SELECT undo_id, action_type, source_path, target_path, backup_content, undone, created_at
+                    FROM undo_journal
+                    WHERE undone = 0
+                    ORDER BY created_at DESC
+                    LIMIT 1
+                    """
+                ).fetchone()
+        if not row:
+            return None
+        return {
+            "undoId": row["undo_id"],
+            "actionType": row["action_type"],
+            "sourcePath": row["source_path"],
+            "targetPath": row["target_path"],
+            "backupContent": row["backup_content"],
+            "undone": bool(row["undone"]),
+            "createdAt": int(row["created_at"]),
+        }
+
+    def mark_undo_applied(self, undo_id: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE undo_journal
+                SET undone = 1
+                WHERE undo_id = ?
+                """,
+                (undo_id,),
+            )
+            self._conn.commit()

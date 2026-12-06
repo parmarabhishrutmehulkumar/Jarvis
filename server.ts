@@ -15,9 +15,11 @@ import {
   getGeneratedDocument,
   getSettings,
   listAgentRuns,
+  listExecutionCheckpoints,
   listGeneratedDocuments,
   listMemories,
   listNotes,
+  listRecoveryDiagnoses,
   listTasks,
   listUploadedFiles,
   updateMemory,
@@ -29,8 +31,32 @@ import {
   approveAgentRun,
   cancelAgentRun,
   rejectAgentRun,
+  resumeAgentRunFromCheckpoint,
+  resumeObjectiveWithApprovedSkill,
   rollbackAgentRun,
 } from './server/agent/orchestrator.ts';
+import {
+  approveDynamicSkill,
+  composeOrGenerateAndStageSkill,
+  getDynamicSkillsOverview,
+  recordAndAnalyzeCapabilityGap,
+  rejectDynamicSkill,
+  removeDynamicSkillRecord,
+  revokeDynamicSkill,
+  rollbackDynamicSkillVersion,
+  setDynamicSkillEnabled,
+  subscribeSkillEvents,
+  syncApprovedSkillsToRegistry,
+  updateDynamicSkillDefinition,
+  validateAndTestExistingSkillRecord,
+} from './server/skills/manager.ts';
+import {
+  probeSandboxAvailability,
+  verifyOsSandboxRuntime,
+} from './server/skills/sandbox.ts';
+import { defaultServiceHealthMonitor } from './server/recovery/health.ts';
+import { repairDynamicWorkflowSkill } from './server/recovery/skillRepair.ts';
+import type { WorkflowStepSpec } from './server/skills/types.ts';
 import {
   defaultCapabilityRegistry,
   getWindowsCompanionSpecification,
@@ -78,6 +104,11 @@ import {
   resetSession,
 } from './server/context/sessionStore.ts';
 import { defaultCompanionClient } from './server/companion/client.ts';
+import {
+  defaultLifecycleCoordinator,
+  ProcessLockGuard,
+  type LifecycleConfig,
+} from './server/lifecycle/manager.ts';
 
 const PORT = 3000;
 const ALLOWED_AUDIO_MIME_TYPES = new Set([
@@ -107,6 +138,113 @@ function writeSseEvent(
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '16mb' }));
+  await syncApprovedSkillsToRegistry(defaultCapabilityRegistry);
+
+  const initialSettings = await getSettings();
+  defaultLifecycleCoordinator.updateConfig({
+    wakeWordEnabled: initialSettings.wakeWordEnabled,
+    wakePhrase: initialSettings.wakePhrase,
+    wakeWordSensitivity: initialSettings.wakeWordSensitivity,
+    inactivityTimeoutSeconds: initialSettings.inactivityTimeoutSeconds,
+    continuousFollowUp: initialSettings.continuousFollowUp,
+    activationChimeEnabled: initialSettings.activationChimeEnabled,
+    autoStartOnWindowsLogin: initialSettings.autoStartOnWindowsLogin,
+    minimizedTrayStartup: initialSettings.minimizedTrayStartup,
+    lifecycleNotifications: initialSettings.lifecycleNotifications,
+    micMuted: initialSettings.micMuted,
+    micDevicePreferred: initialSettings.micDevicePreferred,
+    postSpeechCooldownMs: initialSettings.postSpeechCooldownMs,
+  });
+
+  const processLock = new ProcessLockGuard();
+  const lockStatus = await processLock.acquire();
+  defaultLifecycleCoordinator.setSingleInstanceLockActive(lockStatus.acquired);
+  if (!lockStatus.acquired) {
+    console.warn(
+      `[lifecycle] Another PROJECT X server instance appears active (pid=${lockStatus.existingPid}); proceeding cautiously on configured port.`,
+    );
+  }
+
+  const unsubscribeCompanionLifecycle = defaultCompanionClient.subscribe((ev) => {
+    if (ev.type === 'companion_connected') {
+      void (async () => {
+        const lc = await defaultCompanionClient.getLifecycleStatus();
+        const currentCfg = defaultLifecycleCoordinator.getSnapshot().config;
+        await defaultCompanionClient.updateLifecycleConfig({
+          wakeWordEnabled: currentCfg.wakeWordEnabled,
+          wakePhrase: currentCfg.wakePhrase,
+          sensitivity: currentCfg.wakeWordSensitivity,
+          muted: currentCfg.micMuted,
+          postSpeechCooldownMs: currentCfg.postSpeechCooldownMs,
+        });
+        defaultLifecycleCoordinator.syncCompanionState({
+          connected: true,
+          wakeWordEngineReady: Boolean(lc?.wakeWordEngineReady),
+          wakeWordBackend:
+            typeof lc?.wakeWordBackend === 'string'
+              ? lc.wakeWordBackend
+              : 'openwakeword',
+        });
+      })();
+    } else if (ev.type === 'companion_disconnected') {
+      defaultLifecycleCoordinator.syncCompanionState({
+        connected: false,
+        wakeWordEngineReady: false,
+        wakeWordBackend: 'standby_companion_required',
+      });
+    } else if (ev.type === 'wake_word_detected') {
+      defaultLifecycleCoordinator.handleWakeWordDetection({
+        phrase: typeof ev.phrase === 'string' ? ev.phrase : 'hey jarvis',
+        confidence: typeof ev.confidence === 'number' ? ev.confidence : 0.75,
+        source: typeof ev.source === 'string' ? ev.source : 'windows_companion',
+      });
+    } else if (ev.type === 'power_suspend') {
+      defaultLifecycleCoordinator.handlePowerEvent(
+        'suspend',
+        typeof ev.detail === 'string' ? ev.detail : undefined,
+      );
+    } else if (ev.type === 'power_resume') {
+      defaultLifecycleCoordinator.handlePowerEvent(
+        'resume',
+        typeof ev.detail === 'string' ? ev.detail : undefined,
+      );
+      defaultServiceHealthMonitor.recordSuccess('windows_companion');
+    } else if (ev.type === 'mic_device_lost') {
+      defaultLifecycleCoordinator.handleMicDeviceEvent(
+        'lost',
+        typeof ev.detail === 'string' ? ev.detail : undefined,
+      );
+    } else if (ev.type === 'mic_device_restored') {
+      defaultLifecycleCoordinator.handleMicDeviceEvent(
+        'restored',
+        typeof ev.detail === 'string' ? ev.detail : undefined,
+      );
+    } else if (ev.type === 'tray_action') {
+      const action = typeof ev.action === 'string' ? ev.action : '';
+      if (action === 'activate') {
+        defaultLifecycleCoordinator.activateManual('tray');
+      } else if (action === 'standby') {
+        defaultLifecycleCoordinator.enterStandby('manual', 'Returned to standby via tray.');
+      } else if (action === 'mute') {
+        defaultLifecycleCoordinator.setMuted(true, 'tray');
+      } else if (action === 'unmute') {
+        defaultLifecycleCoordinator.setMuted(false, 'tray');
+      } else if (action === 'pause') {
+        defaultLifecycleCoordinator.setPaused(true, 'tray');
+      } else if (action === 'resume') {
+        defaultLifecycleCoordinator.setPaused(false, 'tray');
+      }
+    } else if (ev.type === 'lifecycle_updated' && ev.lifecycle && typeof ev.lifecycle === 'object') {
+      const lc = ev.lifecycle as Record<string, unknown>;
+      defaultLifecycleCoordinator.syncCompanionState({
+        connected: defaultCompanionClient.isConnected(),
+        wakeWordEngineReady:
+          typeof lc.wakeWordEngineReady === 'boolean' ? lc.wakeWordEngineReady : undefined,
+        wakeWordBackend:
+          typeof lc.wakeWordBackend === 'string' ? lc.wakeWordBackend : undefined,
+      });
+    }
+  });
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, service: 'project-x' });
@@ -203,11 +341,11 @@ async function startServer() {
           name: 'Windows Companion & Local OS Bridge',
           category: 'automation',
           description: companion.connected
-            ? `Connected to ${companion.machineName ?? 'Windows host'} (${companion.capabilityCount} real Windows tools active under folder confinement & SQLite audit).`
-            : 'Local Windows app launching, desktop folder actions, window UI, and system telemetry. Start windows-companion on your Windows PC to connect.',
+            ? `Connected to ${companion.machineName ?? 'Windows host'} (${companion.capabilityCount} real Windows tools: UI Automation, Playwright browser, confined documents/PDF/Excel/Word, dev workspace controls, and policy-gated screen understanding).`
+            : 'Local Windows UI Automation, Playwright browser control, document/dev-workspace management, and policy-gated screen understanding. Start windows-companion on your Windows 11 PC to connect.',
           status: companion.connected ? 'configured' : 'planned',
           modelOrEngine: companion.connected
-            ? `Protocol ${companion.protocolVersion ?? '1.0.0'} · ${companion.capabilityCount} Live Windows Tools`
+            ? `Protocol ${companion.protocolVersion ?? '1.1.0'} · ${companion.capabilityCount} Live Windows Tools`
             : 'Windows Companion Disconnected (Local Setup Required)',
         },
       ],
@@ -1038,6 +1176,136 @@ async function startServer() {
     }
   });
 
+  // --- Phase 7: Environment Awareness, Privacy Policy, Undo History, and Multimodal Screen Understanding ---
+  app.get('/api/companion/environment', async (req, res) => {
+    const refresh = req.query.refresh === 'true';
+    const includeUiTree = req.query.includeUiTree !== 'false';
+    const includeOcr = req.query.includeOcr === 'true';
+    if (!defaultCompanionClient.isConnected()) {
+      res.json({ connected: false, environment: null });
+      return;
+    }
+    const environment =
+      refresh || !defaultCompanionClient.getLastEnvironment()
+        ? await defaultCompanionClient.observeEnvironment({
+            includeUiTree,
+            includeOcr,
+          })
+        : defaultCompanionClient.getLastEnvironment();
+    res.json({ connected: true, environment });
+  });
+
+  app.post('/api/companion/environment/refresh', async (req, res) => {
+    const body = (req.body ?? {}) as { includeUiTree?: unknown; includeOcr?: unknown };
+    if (!defaultCompanionClient.isConnected()) {
+      res.status(503).json({ error: 'Windows Companion is not connected.' });
+      return;
+    }
+    const environment = await defaultCompanionClient.observeEnvironment({
+      includeUiTree: body.includeUiTree !== false,
+      includeOcr: body.includeOcr === true,
+    });
+    res.json({ ok: Boolean(environment), environment });
+  });
+
+  app.get('/api/companion/policy', async (_req, res) => {
+    if (!defaultCompanionClient.isConnected()) {
+      res.json({ connected: false, policy: null });
+      return;
+    }
+    const policy = await defaultCompanionClient.getPolicy();
+    res.json({ connected: true, policy });
+  });
+
+  app.patch('/api/companion/policy', async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const patch: Record<string, unknown> = {};
+    if (typeof body.allowScreenCapture === 'boolean') {
+      patch.allowScreenCapture = body.allowScreenCapture;
+    }
+    if (typeof body.allowCloudVisualDisclosure === 'boolean') {
+      patch.allowCloudVisualDisclosure = body.allowCloudVisualDisclosure;
+    }
+    if (typeof body.allowBrowserAutomation === 'boolean') {
+      patch.allowBrowserAutomation = body.allowBrowserAutomation;
+    }
+    if (typeof body.allowGuiAutomation === 'boolean') {
+      patch.allowGuiAutomation = body.allowGuiAutomation;
+    }
+    if (typeof body.allowDevWorkspaceWrite === 'boolean') {
+      patch.allowDevWorkspaceWrite = body.allowDevWorkspaceWrite;
+    }
+    if (Array.isArray(body.blockedApps)) {
+      patch.blockedApps = body.blockedApps
+        .filter((x): x is string => typeof x === 'string')
+        .map((x) => x.trim().slice(0, 80))
+        .filter(Boolean)
+        .slice(0, 64);
+    }
+    if (Array.isArray(body.allowedApps)) {
+      patch.allowedApps = body.allowedApps
+        .filter((x): x is string => typeof x === 'string')
+        .map((x) => x.trim().slice(0, 80))
+        .filter(Boolean)
+        .slice(0, 64);
+    }
+
+    try {
+      const policy = await defaultCompanionClient.updatePolicy(patch);
+      res.json({ ok: true, policy });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Failed to update companion policy.',
+      });
+    }
+  });
+
+  app.get('/api/companion/undo', async (req, res) => {
+    const limitRaw = Number(req.query.limit);
+    const limit = Number.isFinite(limitRaw) ? limitRaw : 30;
+    const entries = await defaultCompanionClient.getUndoHistory(limit);
+    res.json({ entries });
+  });
+
+  app.post('/api/companion/vision', async (req, res) => {
+    const body = (req.body ?? {}) as {
+      question?: unknown;
+      scope?: unknown;
+      approvalGranted?: unknown;
+    };
+    const question =
+      typeof body.question === 'string' && body.question.trim()
+        ? body.question.trim().slice(0, 500)
+        : 'Summarize what is currently displayed on my screen.';
+    const scope = body.scope === 'primary_monitor' ? 'primary_monitor' : 'active_window';
+
+    try {
+      const outcome = await defaultCompanionClient.analyzeScreenWithGemini({
+        question,
+        scope,
+        approvalGranted: body.approvalGranted === true,
+      });
+      if (!outcome.ok) {
+        const status =
+          outcome.errorCode === 'SCREEN_CAPTURE_DISABLED' ||
+          outcome.errorCode === 'CLOUD_DISCLOSURE_DENIED'
+            ? 403
+            : outcome.errorCode === 'CAPABILITY_UNAVAILABLE'
+              ? 503
+              : 400;
+        res.status(status).json(outcome);
+        return;
+      }
+      res.json(outcome);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        errorCode: 'VISION_ANALYSIS_FAILED',
+        summary: err instanceof Error ? err.message : 'Screen analysis failed.',
+      });
+    }
+  });
+
   app.get('/api/companion/events', (req, res) => {
     res.status(200);
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -1130,6 +1398,656 @@ async function startServer() {
       rolledBackSteps: outcome.rolledBackSteps,
       notes: outcome.notes,
     });
+  });
+
+  app.post('/api/agent/runs/:id/resume', async (req, res) => {
+    const outcome = await resumeAgentRunFromCheckpoint(req.params.id);
+    if (!outcome.run) {
+      res.status(404).json({ error: outcome.error || 'Agent execution run not found.' });
+      return;
+    }
+    if (!outcome.resumed && outcome.error) {
+      res.status(409).json({ error: outcome.error, item: outcome.run });
+      return;
+    }
+    res.json({ resumed: outcome.resumed, item: outcome.run });
+  });
+
+  app.post('/api/agent/runs/:id/resume-with-skill', async (req, res) => {
+    const body = (req.body ?? {}) as { skillId?: unknown; inputArgs?: unknown };
+    if (typeof body.skillId !== 'string' || !body.skillId.trim()) {
+      res.status(400).json({ error: 'skillId is required.' });
+      return;
+    }
+    const inputArgs =
+      body.inputArgs && typeof body.inputArgs === 'object' && !Array.isArray(body.inputArgs)
+        ? (body.inputArgs as Record<string, unknown>)
+        : undefined;
+    const outcome = await resumeObjectiveWithApprovedSkill({
+      runId: req.params.id,
+      skillIdOrRecordId: body.skillId.trim(),
+      inputArgs,
+    });
+    if (!outcome.run) {
+      res.status(404).json({ error: outcome.error || 'Agent execution run not found.' });
+      return;
+    }
+    if (!outcome.resumed && outcome.error) {
+      res.status(403).json({ error: outcome.error, item: outcome.run });
+      return;
+    }
+    res.json({ resumed: outcome.resumed, item: outcome.run });
+  });
+
+  // --- Phase 9: Self-Healing Recovery, Health, Circuits & Checkpoints ---
+  app.get('/api/recovery/health', async (_req, res) => {
+    const [persistedDiagnoses, checkpoints] = await Promise.all([
+      listRecoveryDiagnoses(),
+      listExecutionCheckpoints(),
+    ]);
+    res.json({
+      ...defaultServiceHealthMonitor.getHealthSnapshot(),
+      persistedDiagnoses: persistedDiagnoses.slice(0, 30),
+      checkpoints: checkpoints.slice(0, 30),
+      sandbox: probeSandboxAvailability(),
+    });
+  });
+
+  app.get('/api/recovery/events', async (req, res) => {
+    res.status(200);
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const [persistedDiagnoses, checkpoints] = await Promise.all([
+      listRecoveryDiagnoses(),
+      listExecutionCheckpoints(),
+    ]);
+    writeSseEvent(res, 'snapshot', {
+      ...defaultServiceHealthMonitor.getHealthSnapshot(),
+      persistedDiagnoses: persistedDiagnoses.slice(0, 30),
+      checkpoints: checkpoints.slice(0, 30),
+      sandbox: probeSandboxAvailability(),
+    });
+
+    const unsubscribe = defaultServiceHealthMonitor.subscribe((event) => {
+      writeSseEvent(res, 'recovery_event', {
+        event,
+        services: defaultServiceHealthMonitor.getHealthSnapshot().services,
+      });
+    });
+
+    const keepalive = setInterval(() => {
+      if (!res.writableEnded && !res.destroyed) {
+        res.write(': keepalive\n\n');
+      }
+    }, 25_000);
+
+    req.on('close', () => {
+      clearInterval(keepalive);
+      unsubscribe();
+    });
+  });
+
+  app.post('/api/recovery/circuits/:serviceId/reset', (req, res) => {
+    const service = defaultServiceHealthMonitor.resetCircuit(req.params.serviceId);
+    res.json({ service });
+  });
+
+  // --- Phase 10: Always-Available Lifecycle, Mic Ownership & Wake-Word Coordination ---
+  app.get('/api/lifecycle/status', (_req, res) => {
+    res.json({ lifecycle: defaultLifecycleCoordinator.getSnapshot() });
+  });
+
+  app.get('/api/lifecycle/events', (req, res) => {
+    res.status(200);
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    writeSseEvent(res, 'snapshot', {
+      lifecycle: defaultLifecycleCoordinator.getSnapshot(),
+    });
+
+    const unsubscribe = defaultLifecycleCoordinator.subscribe((event) => {
+      writeSseEvent(res, 'lifecycle_event', {
+        event,
+        lifecycle: defaultLifecycleCoordinator.getSnapshot(),
+      });
+    });
+
+    const keepalive = setInterval(() => {
+      if (!res.writableEnded && !res.destroyed) {
+        res.write(': keepalive\n\n');
+      }
+    }, 25_000);
+
+    req.on('close', () => {
+      clearInterval(keepalive);
+      unsubscribe();
+    });
+  });
+
+  app.post('/api/lifecycle/command', async (req, res) => {
+    const body = (req.body ?? {}) as {
+      action?: unknown;
+      reason?: unknown;
+      source?: unknown;
+      speaking?: unknown;
+      leaseId?: unknown;
+      handBackToWakeWord?: unknown;
+      confidence?: unknown;
+      phrase?: unknown;
+      force?: unknown;
+    };
+    const action = typeof body.action === 'string' ? body.action.trim() : '';
+    const source = typeof body.source === 'string' ? body.source.slice(0, 60) : 'ui';
+
+    switch (action) {
+      case 'activate': {
+        const snap = defaultLifecycleCoordinator.activateManual(source);
+        await defaultCompanionClient.sendLifecycleCommand('release_mic', {
+          reason: 'Browser live conversation activated',
+        });
+        res.json({ ok: true, lifecycle: snap });
+        return;
+      }
+      case 'standby': {
+        const reasonRaw =
+          body.reason === 'inactivity_timeout' ||
+          body.reason === 'sleep_command' ||
+          body.reason === 'mic_lost'
+            ? body.reason
+            : 'manual';
+        const snap = defaultLifecycleCoordinator.enterStandby(
+          reasonRaw,
+          typeof body.source === 'string' ? body.source.slice(0, 120) : undefined,
+        );
+        await defaultCompanionClient.sendLifecycleCommand('standby', {
+          reason: reasonRaw,
+          handBackMic: snap.micOwner === 'companion_wake_word',
+        });
+        res.json({ ok: true, lifecycle: snap });
+        return;
+      }
+      case 'mute': {
+        const snap = defaultLifecycleCoordinator.setMuted(true, source);
+        await updateSettings({ micMuted: true });
+        await defaultCompanionClient.sendLifecycleCommand('mute', {});
+        res.json({ ok: true, lifecycle: snap });
+        return;
+      }
+      case 'unmute': {
+        const snap = defaultLifecycleCoordinator.setMuted(false, source);
+        await updateSettings({ micMuted: false });
+        await defaultCompanionClient.sendLifecycleCommand('unmute', {});
+        res.json({ ok: true, lifecycle: snap });
+        return;
+      }
+      case 'pause': {
+        const snap = defaultLifecycleCoordinator.setPaused(true, source);
+        await defaultCompanionClient.sendLifecycleCommand('pause', {});
+        res.json({ ok: true, lifecycle: snap });
+        return;
+      }
+      case 'resume': {
+        const snap = defaultLifecycleCoordinator.setPaused(false, source);
+        await defaultCompanionClient.sendLifecycleCommand('resume', {});
+        res.json({ ok: true, lifecycle: snap });
+        return;
+      }
+      case 'claim_browser_mic': {
+        await defaultCompanionClient.sendLifecycleCommand('release_mic', {
+          reason: 'Browser live audio requesting exclusive microphone lease',
+        });
+        const claim = defaultLifecycleCoordinator.claimMicOwnership('browser_live_audio', {
+          force: body.force === true,
+          reason: 'Browser live audio session claimed microphone.',
+        });
+        res.status(claim.granted ? 200 : 409).json({
+          ok: claim.granted,
+          claim,
+          lifecycle: defaultLifecycleCoordinator.getSnapshot(),
+        });
+        return;
+      }
+      case 'release_browser_mic': {
+        const handBack = body.handBackToWakeWord !== false;
+        const snap = defaultLifecycleCoordinator.releaseMicOwnership('browser_live_audio', {
+          leaseId: typeof body.leaseId === 'string' ? body.leaseId : undefined,
+          handBackToWakeWord: handBack,
+        });
+        if (handBack && snap.micOwner === 'companion_wake_word') {
+          await defaultCompanionClient.sendLifecycleCommand('acquire_mic', {});
+        }
+        res.json({ ok: true, lifecycle: snap });
+        return;
+      }
+      case 'speech_state': {
+        const speaking = Boolean(body.speaking);
+        const snap = defaultLifecycleCoordinator.setSpeechState(speaking);
+        await defaultCompanionClient.sendLifecycleCommand('speech_state', {
+          speaking,
+          cooldownMs: snap.config.postSpeechCooldownMs,
+        });
+        res.json({ ok: true, lifecycle: snap });
+        return;
+      }
+      case 'simulate_wake_word': {
+        const outcome = defaultLifecycleCoordinator.handleWakeWordDetection({
+          phrase: typeof body.phrase === 'string' ? body.phrase : undefined,
+          confidence:
+            typeof body.confidence === 'number' ? body.confidence : 0.92,
+          source: 'manual_test',
+        });
+        res.json({
+          ok: outcome.accepted,
+          reason: outcome.reason,
+          lifecycle: outcome.snapshot,
+        });
+        return;
+      }
+      case 'restart_companion': {
+        const lc = await defaultCompanionClient.sendLifecycleCommand('restart', {});
+        res.json({
+          ok: true,
+          companionResponse: lc,
+          lifecycle: defaultLifecycleCoordinator.getSnapshot(),
+        });
+        return;
+      }
+      default:
+        res.status(400).json({ error: `Unsupported lifecycle action: "${action}"` });
+        return;
+    }
+  });
+
+  app.post('/api/lifecycle/power-event', (req, res) => {
+    const body = (req.body ?? {}) as { kind?: unknown; detail?: unknown };
+    const kind = body.kind === 'suspend' ? 'suspend' : body.kind === 'resume' ? 'resume' : null;
+    if (!kind) {
+      res.status(400).json({ error: 'kind must be "suspend" or "resume".' });
+      return;
+    }
+    const snap = defaultLifecycleCoordinator.handlePowerEvent(
+      kind,
+      typeof body.detail === 'string' ? body.detail.slice(0, 200) : undefined,
+    );
+    if (kind === 'resume') {
+      void defaultCompanionClient.reconnect();
+    }
+    res.json({ ok: true, lifecycle: snap });
+  });
+
+  app.post('/api/lifecycle/device-event', async (req, res) => {
+    const body = (req.body ?? {}) as {
+      kind?: unknown;
+      status?: unknown;
+      detail?: unknown;
+    };
+    const detail =
+      typeof body.detail === 'string' ? body.detail.slice(0, 200) : undefined;
+    if (body.kind === 'mic' && (body.status === 'lost' || body.status === 'restored')) {
+      const snap = defaultLifecycleCoordinator.handleMicDeviceEvent(body.status, detail);
+      if (body.status === 'restored' && snap.micOwner === 'companion_wake_word') {
+        await defaultCompanionClient.sendLifecycleCommand('acquire_mic', {});
+      }
+      res.json({ ok: true, lifecycle: snap });
+      return;
+    }
+    if (
+      body.kind === 'network' &&
+      (body.status === 'offline' || body.status === 'online')
+    ) {
+      const snap = defaultLifecycleCoordinator.handleNetworkEvent(
+        body.status === 'online',
+        detail,
+      );
+      res.json({ ok: true, lifecycle: snap });
+      return;
+    }
+    res.status(400).json({ error: 'Invalid device-event payload.' });
+  });
+
+  // --- Phase 8: Dynamic Skill Acquisition, Workflows, Sandbox & Governance ---
+  app.get('/api/skills/dynamic', async (_req, res) => {
+    const overview = await getDynamicSkillsOverview();
+    res.json(overview);
+  });
+
+  app.get('/api/skills/events', async (req, res) => {
+    res.status(200);
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const overview = await getDynamicSkillsOverview();
+    writeSseEvent(res, 'snapshot', overview as unknown as Record<string, unknown>);
+
+    const unsubscribe = subscribeSkillEvents((event) => {
+      writeSseEvent(res, 'skill_event', event as unknown as Record<string, unknown>);
+    });
+
+    const keepalive = setInterval(() => {
+      if (!res.writableEnded && !res.destroyed) {
+        res.write(': keepalive\n\n');
+      }
+    }, 25_000);
+
+    req.on('close', () => {
+      clearInterval(keepalive);
+      unsubscribe();
+    });
+  });
+
+  app.post('/api/skills/analyze-gap', async (req, res) => {
+    const body = (req.body ?? {}) as {
+      objective?: unknown;
+      failureErrorCode?: unknown;
+      failureMessage?: unknown;
+      untrustedSource?: unknown;
+    };
+    if (typeof body.objective !== 'string' || !body.objective.trim()) {
+      res.status(400).json({ error: 'objective is required.' });
+      return;
+    }
+    const gap = await recordAndAnalyzeCapabilityGap({
+      objective: body.objective.trim().slice(0, 2000),
+      failureErrorCode:
+        typeof body.failureErrorCode === 'string' ? body.failureErrorCode : undefined,
+      failureMessage:
+        typeof body.failureMessage === 'string' ? body.failureMessage : undefined,
+      untrustedSource: Boolean(body.untrustedSource),
+      registry: defaultCapabilityRegistry,
+    });
+    res.status(201).json({ gap, sandbox: probeSandboxAvailability() });
+  });
+
+  app.post('/api/skills/compose', async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as {
+        objective?: unknown;
+        name?: unknown;
+        description?: unknown;
+        steps?: unknown;
+        preferWorkflow?: unknown;
+        runId?: unknown;
+      };
+      if (typeof body.objective !== 'string' || !body.objective.trim()) {
+        res.status(400).json({ error: 'objective is required.' });
+        return;
+      }
+      const settings = await getSettings();
+      const gap = await recordAndAnalyzeCapabilityGap({
+        objective: body.objective.trim().slice(0, 2000),
+        runId: typeof body.runId === 'string' ? body.runId : undefined,
+        registry: defaultCapabilityRegistry,
+      });
+
+      if (gap.recommendedAction === 'blocked_untrusted') {
+        res.status(403).json({
+          error: gap.rationale,
+          gap,
+        });
+        return;
+      }
+      if (gap.category === 'companion_disconnected') {
+        res.status(409).json({
+          error: gap.summary,
+          gap,
+        });
+        return;
+      }
+      if (gap.recommendedAction === 'reuse_existing' && !Array.isArray(body.steps)) {
+        res.status(409).json({
+          error: gap.summary,
+          gap,
+        });
+        return;
+      }
+
+      const skill = await composeOrGenerateAndStageSkill({
+        objective: body.objective.trim().slice(0, 2000),
+        name: typeof body.name === 'string' ? body.name.trim().slice(0, 100) : undefined,
+        description:
+          typeof body.description === 'string'
+            ? body.description.trim().slice(0, 400)
+            : undefined,
+        steps: Array.isArray(body.steps) ? (body.steps as WorkflowStepSpec[]) : undefined,
+        preferWorkflow:
+          typeof body.preferWorkflow === 'boolean'
+            ? body.preferWorkflow
+            : gap.recommendedAction !== 'propose_executable_skill',
+        provider: settings.aiProvider,
+        geminiModel: settings.geminiModel,
+        groqModel: settings.groqModel,
+        enableFallback: settings.enableFallback,
+        gapId: gap.id,
+        runId: typeof body.runId === 'string' ? body.runId : undefined,
+        registry: defaultCapabilityRegistry,
+      });
+
+      res.status(201).json({ skill, gap, sandbox: probeSandboxAvailability() });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to compose or generate skill.',
+      });
+    }
+  });
+
+  app.post('/api/skills/:id/validate', async (req, res) => {
+    try {
+      const skill = await validateAndTestExistingSkillRecord(
+        req.params.id,
+        defaultCapabilityRegistry,
+        'Manual re-validation & sandbox test run',
+      );
+      res.json({ skill });
+    } catch (err) {
+      res.status(404).json({
+        error: err instanceof Error ? err.message : 'Skill not found.',
+      });
+    }
+  });
+
+  app.patch('/api/skills/:id', async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as {
+        manifestPatch?: Record<string, unknown>;
+        implementation?: unknown;
+        changeNote?: unknown;
+      };
+      const updated = await updateDynamicSkillDefinition(
+        req.params.id,
+        {
+          manifestPatch: body.manifestPatch,
+          implementation: body.implementation as Parameters<
+            typeof updateDynamicSkillDefinition
+          >[1]['implementation'],
+          changeNote:
+            typeof body.changeNote === 'string' ? body.changeNote.slice(0, 200) : undefined,
+        },
+        defaultCapabilityRegistry,
+      );
+      res.json({ skill: updated });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to update skill.',
+      });
+    }
+  });
+
+  app.post('/api/skills/:id/approve', async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as {
+        activateImmediately?: unknown;
+        resumeRunId?: unknown;
+        inputArgs?: unknown;
+      };
+      const outcome = await approveDynamicSkill(req.params.id, {
+        approvedBy: 'local_user',
+        activateImmediately: body.activateImmediately !== false,
+        registry: defaultCapabilityRegistry,
+      });
+
+      let resumedRun = null;
+      const runToResume =
+        typeof body.resumeRunId === 'string' && body.resumeRunId.trim()
+          ? body.resumeRunId.trim()
+          : outcome.skill.pendingResumeRunId ?? null;
+
+      if (outcome.activated && runToResume) {
+        const resOutcome = await resumeObjectiveWithApprovedSkill({
+          runId: runToResume,
+          skillIdOrRecordId: outcome.skill.id,
+          inputArgs:
+            body.inputArgs && typeof body.inputArgs === 'object'
+              ? (body.inputArgs as Record<string, unknown>)
+              : undefined,
+          registry: defaultCapabilityRegistry,
+        });
+        resumedRun = resOutcome.run;
+      }
+
+      res.json({
+        skill: outcome.skill,
+        activated: outcome.activated,
+        note: outcome.note,
+        resumedRun,
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Skill approval failed.',
+      });
+    }
+  });
+
+  app.post('/api/skills/:id/reject', async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as { reason?: unknown };
+      const skill = await rejectDynamicSkill(
+        req.params.id,
+        typeof body.reason === 'string' && body.reason.trim()
+          ? body.reason.trim().slice(0, 240)
+          : 'Rejected by user.',
+        defaultCapabilityRegistry,
+      );
+      res.json({ skill });
+    } catch (err) {
+      res.status(404).json({
+        error: err instanceof Error ? err.message : 'Skill not found.',
+      });
+    }
+  });
+
+  app.post('/api/skills/:id/activate', async (req, res) => {
+    try {
+      const skill = await setDynamicSkillEnabled(
+        req.params.id,
+        true,
+        defaultCapabilityRegistry,
+      );
+      res.json({ skill });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to activate skill.',
+      });
+    }
+  });
+
+  app.post('/api/skills/:id/disable', async (req, res) => {
+    try {
+      const skill = await setDynamicSkillEnabled(
+        req.params.id,
+        false,
+        defaultCapabilityRegistry,
+      );
+      res.json({ skill });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to disable skill.',
+      });
+    }
+  });
+
+  app.post('/api/skills/:id/revoke', async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as { reason?: unknown };
+      const skill = await revokeDynamicSkill(
+        req.params.id,
+        typeof body.reason === 'string' && body.reason.trim()
+          ? body.reason.trim().slice(0, 240)
+          : 'Revoked by user.',
+        defaultCapabilityRegistry,
+      );
+      res.json({ skill });
+    } catch (err) {
+      res.status(404).json({
+        error: err instanceof Error ? err.message : 'Skill not found.',
+      });
+    }
+  });
+
+  app.post('/api/skills/:id/rollback', async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as { version?: unknown };
+      if (typeof body.version !== 'string' || !body.version.trim()) {
+        res.status(400).json({ error: 'Target version string is required.' });
+        return;
+      }
+      const skill = await rollbackDynamicSkillVersion(
+        req.params.id,
+        body.version.trim(),
+        defaultCapabilityRegistry,
+      );
+      res.json({ skill });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to roll back skill version.',
+      });
+    }
+  });
+
+  app.post('/api/skills/sandbox/verify', async (_req, res) => {
+    const sandbox = await verifyOsSandboxRuntime();
+    res.json({ sandbox });
+  });
+
+  app.post('/api/skills/:id/repair', async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as { failureReason?: unknown };
+      const outcome = await repairDynamicWorkflowSkill({
+        idOrSkillId: req.params.id,
+        failureReason:
+          typeof body.failureReason === 'string' && body.failureReason.trim()
+            ? body.failureReason.trim().slice(0, 300)
+            : undefined,
+        registry: defaultCapabilityRegistry,
+      });
+      res.json({
+        skill: outcome.repairedSkill,
+        changesApplied: outcome.changesApplied,
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to repair skill.',
+      });
+    }
+  });
+
+  app.delete('/api/skills/:id', async (req, res) => {
+    const deleted = await removeDynamicSkillRecord(
+      req.params.id,
+      defaultCapabilityRegistry,
+    );
+    if (!deleted) {
+      res.status(404).json({ error: 'Skill not found.' });
+      return;
+    }
+    res.json({ ok: true });
   });
 
   // --- Phase 5: Notes CRUD ---
@@ -1397,8 +2315,84 @@ async function startServer() {
     if (typeof body.maxRetries === 'number' && Number.isFinite(body.maxRetries)) {
       patch.maxRetries = Math.max(0, Math.min(3, Math.round(body.maxRetries)));
     }
+    if (typeof body.wakeWordEnabled === 'boolean') {
+      patch.wakeWordEnabled = body.wakeWordEnabled;
+    }
+    if (typeof body.wakePhrase === 'string' && body.wakePhrase.trim()) {
+      patch.wakePhrase = body.wakePhrase.trim().toLowerCase().slice(0, 48);
+    }
+    if (
+      typeof body.wakeWordSensitivity === 'number' &&
+      Number.isFinite(body.wakeWordSensitivity)
+    ) {
+      patch.wakeWordSensitivity = Math.max(
+        0.1,
+        Math.min(0.95, Number(body.wakeWordSensitivity.toFixed(2))),
+      );
+    }
+    if (
+      typeof body.inactivityTimeoutSeconds === 'number' &&
+      Number.isFinite(body.inactivityTimeoutSeconds)
+    ) {
+      patch.inactivityTimeoutSeconds = Math.max(
+        0,
+        Math.min(600, Math.round(body.inactivityTimeoutSeconds)),
+      );
+    }
+    if (typeof body.continuousFollowUp === 'boolean') {
+      patch.continuousFollowUp = body.continuousFollowUp;
+    }
+    if (typeof body.activationChimeEnabled === 'boolean') {
+      patch.activationChimeEnabled = body.activationChimeEnabled;
+    }
+    if (typeof body.autoStartOnWindowsLogin === 'boolean') {
+      patch.autoStartOnWindowsLogin = body.autoStartOnWindowsLogin;
+    }
+    if (typeof body.minimizedTrayStartup === 'boolean') {
+      patch.minimizedTrayStartup = body.minimizedTrayStartup;
+    }
+    if (typeof body.lifecycleNotifications === 'boolean') {
+      patch.lifecycleNotifications = body.lifecycleNotifications;
+    }
+    if (typeof body.micMuted === 'boolean') {
+      patch.micMuted = body.micMuted;
+    }
+    if (typeof body.micDevicePreferred === 'string' && body.micDevicePreferred.trim()) {
+      patch.micDevicePreferred = body.micDevicePreferred.trim().slice(0, 120);
+    }
+    if (
+      typeof body.postSpeechCooldownMs === 'number' &&
+      Number.isFinite(body.postSpeechCooldownMs)
+    ) {
+      patch.postSpeechCooldownMs = Math.max(
+        250,
+        Math.min(5000, Math.round(body.postSpeechCooldownMs)),
+      );
+    }
 
     const settings = await updateSettings(patch);
+    const lifecyclePatch: Partial<LifecycleConfig> = {
+      wakeWordEnabled: settings.wakeWordEnabled,
+      wakePhrase: settings.wakePhrase,
+      wakeWordSensitivity: settings.wakeWordSensitivity,
+      inactivityTimeoutSeconds: settings.inactivityTimeoutSeconds,
+      continuousFollowUp: settings.continuousFollowUp,
+      activationChimeEnabled: settings.activationChimeEnabled,
+      autoStartOnWindowsLogin: settings.autoStartOnWindowsLogin,
+      minimizedTrayStartup: settings.minimizedTrayStartup,
+      lifecycleNotifications: settings.lifecycleNotifications,
+      micMuted: settings.micMuted,
+      micDevicePreferred: settings.micDevicePreferred,
+      postSpeechCooldownMs: settings.postSpeechCooldownMs,
+    };
+    defaultLifecycleCoordinator.updateConfig(lifecyclePatch);
+    void defaultCompanionClient.updateLifecycleConfig({
+      wakeWordEnabled: settings.wakeWordEnabled,
+      wakePhrase: settings.wakePhrase,
+      sensitivity: settings.wakeWordSensitivity,
+      muted: settings.micMuted,
+      postSpeechCooldownMs: settings.postSpeechCooldownMs,
+    });
     res.json({ settings });
   });
 
@@ -1453,6 +2447,31 @@ async function startServer() {
     console.log(`PROJECT X server listening on http://0.0.0.0:${PORT}`);
     defaultCompanionClient.startMonitor();
   });
+
+  let shuttingDown = false;
+  const shutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[lifecycle] Received ${signal}; performing graceful shutdown...`);
+    unsubscribeCompanionLifecycle();
+    defaultLifecycleCoordinator.dispose();
+    defaultCompanionClient.stopMonitor();
+    wss.clients.forEach((client) => {
+      try {
+        client.close(1001, 'Server shutting down');
+      } catch {
+        // ignore
+      }
+    });
+    await processLock.release();
+    server.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 3000).unref?.();
+  };
+
+  process.once('SIGINT', () => void shutdown('SIGINT'));
+  process.once('SIGTERM', () => void shutdown('SIGTERM'));
 }
 
 startServer().catch((err) => {

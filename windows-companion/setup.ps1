@@ -36,6 +36,13 @@ Write-Host "Upgrading pip and installing dependencies..."
 & $venvPython -m pip install --upgrade pip
 & $venvPython -m pip install -r (Join-Path $Root "requirements.txt")
 
+Write-Host "Installing Playwright Chromium browser for structured web automation..."
+try {
+    & $venvPython -m playwright install chromium
+} catch {
+    Write-Warning "Playwright Chromium installation skipped or offline. Re-run: .\.venv\Scripts\python.exe -m playwright install chromium"
+}
+
 $envFile = Join-Path $Root ".env"
 if (-not (Test-Path $envFile)) {
     $bytes = New-Object byte[] 32
@@ -55,4 +62,13 @@ if (-not (Test-Path $envFile)) {
     Write-Host "Existing .env preserved at $envFile." -ForegroundColor Gray
 }
 
-Write-Host "Setup complete. Start the companion with .\start.ps1" -ForegroundColor Green
+Write-Host "Setting up local 'Hey Jarvis' openWakeWord model assets..."
+try {
+    & $venvPython (Join-Path $Root "scripts\setup_wakeword_model.py")
+} catch {
+    Write-Warning "Wake-word model setup skipped or offline. Re-run: .\.venv\Scripts\python.exe scripts\setup_wakeword_model.py"
+}
+
+Write-Host "Optional for local OCR (win_local_ocr): install Tesseract OCR via 'winget install UB-Mannheim.TesseractOCR'" -ForegroundColor DarkCyan
+Write-Host "Setup complete. Start the companion with .\start.ps1 (or register Windows login startup with .\register-startup.ps1)" -ForegroundColor Green
+

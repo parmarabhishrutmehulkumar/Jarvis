@@ -1,0 +1,552 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import ctypes
+import io
+import os
+import sys
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+from ..audit_db import AuditDatabase
+from ..config import CompanionConfig
+from ..security import SecurityError, SecurityKernel
+from .windows_ui import _get_process_info, _get_window_title_ctypes
+
+try:
+    import uiautomation as auto  # type: ignore
+except ImportError:  # pragma: no cover
+    auto = None  # type: ignore
+
+try:
+    import mss  # type: ignore
+except ImportError:  # pragma: no cover
+    mss = None  # type: ignore
+
+try:
+    from PIL import Image, ImageGrab  # type: ignore
+except ImportError:  # pragma: no cover
+    Image = None  # type: ignore
+    ImageGrab = None  # type: ignore
+
+try:
+    import pytesseract  # type: ignore
+except ImportError:  # pragma: no cover
+    pytesseract = None  # type: ignore
+
+INTERACTIVE_CONTROL_TYPES = {
+    "ButtonControl",
+    "EditControl",
+    "DocumentControl",
+    "MenuItemControl",
+    "MenuBarControl",
+    "ComboBoxControl",
+    "CheckBoxControl",
+    "RadioButtonControl",
+    "TabItemControl",
+    "ListItemControl",
+    "TreeItemControl",
+    "HyperlinkControl",
+    "TextControl",
+}
+
+
+def _get_window_rect_and_state(user32: Any, hwnd: int) -> Tuple[Optional[Dict[str, int]], str]:
+    class RECT(ctypes.Structure):
+        _fields_ = [
+            ("left", ctypes.c_long),
+            ("top", ctypes.c_long),
+            ("right", ctypes.c_long),
+            ("bottom", ctypes.c_long),
+        ]
+
+    rect = RECT()
+    bounds = None
+    if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        bounds = {
+            "left": int(rect.left),
+            "top": int(rect.top),
+            "right": int(rect.right),
+            "bottom": int(rect.bottom),
+            "width": max(0, int(rect.right - rect.left)),
+            "height": max(0, int(rect.bottom - rect.top)),
+        }
+    state = "normal"
+    if user32.IsIconic(hwnd):
+        state = "minimized"
+    elif user32.IsZoomed(hwnd):
+        state = "maximized"
+    return bounds, state
+
+
+def _is_uia_password_control(ctrl: Any) -> bool:
+    try:
+        if getattr(ctrl, "IsPassword", False):
+            return True
+    except Exception:
+        pass
+    try:
+        name = str(getattr(ctrl, "Name", "") or "")
+        auto_id = str(getattr(ctrl, "AutomationId", "") or "")
+        combined = f"{name} {auto_id}"
+        if SecurityKernel.SENSITIVE_FIELD_RE.search(combined):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _extract_uia_elements_sync(
+    *,
+    hwnd: Optional[int] = None,
+    max_depth: int = 4,
+    limit: int = 50,
+    role_filter: str = "",
+    query: str = "",
+) -> Dict[str, Any]:
+    if sys.platform != "win32":
+        raise SecurityError(
+            "WINDOWS_REQUIRED",
+            f"Windows UI Automation is unavailable on non-Windows host ({sys.platform}).",
+            501,
+        )
+    if auto is None:
+        return {
+            "uiaAvailable": False,
+            "reason": "uiautomation Python package is not installed on this Windows host.",
+            "elements": [],
+        }
+
+    role_q = role_filter.strip().lower()
+    text_q = query.strip().lower()
+
+    with auto.UIAutomationInitializerInThread():
+        root = None
+        if hwnd:
+            try:
+                root = auto.ControlFromHandle(hwnd)
+            except Exception:
+                root = None
+        if root is None:
+            root = auto.GetForegroundWindowControl()
+        if root is None:
+            return {"uiaAvailable": True, "elements": [], "windowFound": False}
+
+        elements: List[Dict[str, Any]] = []
+        stack: List[Tuple[Any, int]] = [(root, 0)]
+        visited = 0
+        max_visits = 450
+
+        while stack and len(elements) < limit and visited < max_visits:
+            ctrl, depth = stack.pop(0)
+            visited += 1
+            try:
+                ctype = str(getattr(ctrl, "ControlTypeName", "") or "Control")
+                name = str(getattr(ctrl, "Name", "") or "").strip()
+                auto_id = str(getattr(ctrl, "AutomationId", "") or "").strip()
+                class_name = str(getattr(ctrl, "ClassName", "") or "").strip()
+                is_enabled = bool(getattr(ctrl, "IsEnabled", True))
+                has_focus = bool(getattr(ctrl, "HasKeyboardFocus", False))
+                is_password = _is_uia_password_control(ctrl)
+
+                rect_obj = getattr(ctrl, "BoundingRectangle", None)
+                bounds = None
+                if rect_obj is not None:
+                    bounds = {
+                        "left": int(rect_obj.left),
+                        "top": int(rect_obj.top),
+                        "right": int(rect_obj.right),
+                        "bottom": int(rect_obj.bottom),
+                    }
+
+                include_node = depth == 0 or (ctype in INTERACTIVE_CONTROL_TYPES and (name or auto_id))
+                if role_q and role_q not in ctype.lower():
+                    include_node = False
+                if text_q and text_q not in name.lower() and text_q not in auto_id.lower():
+                    include_node = False
+
+                if include_node and not is_password:
+                    safe_name = SecurityKernel.redact_sensitive_text(name)[:140]
+                    elements.append(
+                        {
+                            "name": safe_name,
+                            "role": ctype.replace("Control", ""),
+                            "controlType": ctype,
+                            "automationId": auto_id[:80],
+                            "className": class_name[:60],
+                            "isEnabled": is_enabled,
+                            "hasFocus": has_focus,
+                            "depth": depth,
+                            "bounds": bounds,
+                        }
+                    )
+
+                if depth < max_depth:
+                    children = ctrl.GetChildren() or []
+                    for child in children[:30]:
+                        stack.append((child, depth + 1))
+            except Exception:
+                continue
+
+        return {
+            "uiaAvailable": True,
+            "windowFound": True,
+            "totalElementsReturned": len(elements),
+            "elements": elements,
+        }
+
+
+def _enumerate_windows_enriched_sync(limit: int = 25) -> Dict[str, Any]:
+    if sys.platform != "win32":
+        raise SecurityError(
+            "WINDOWS_REQUIRED",
+            f"Windows environment enumeration requires Windows ({sys.platform}).",
+            501,
+        )
+
+    user32 = ctypes.windll.user32
+    fg_hwnd = user32.GetForegroundWindow()
+    windows: List[Dict[str, Any]] = []
+    active_window: Optional[Dict[str, Any]] = None
+
+    enum_proc_type = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+    def _callback(hwnd: int, _lparam: int) -> bool:
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        title = _get_window_title_ctypes(user32, hwnd)
+        if not title:
+            return True
+        pid_c = ctypes.c_ulong(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_c))
+        proc_info = _get_process_info(int(pid_c.value), include_path=False)
+        bounds, win_state = _get_window_rect_and_state(user32, hwnd)
+        is_fg = int(hwnd) == int(fg_hwnd)
+        item = {
+            "hwnd": int(hwnd),
+            "title": SecurityKernel.redact_sensitive_text(title)[:180],
+            "isForeground": is_fg,
+            "state": win_state,
+            "bounds": bounds,
+            **proc_info,
+        }
+        windows.append(item)
+        if is_fg:
+            nonlocal active_window
+            active_window = item
+        return True
+
+    cb = enum_proc_type(_callback)
+    user32.EnumWindows(cb, 0)
+    return {
+        "activeWindow": active_window,
+        "totalWindows": len(windows),
+        "openWindows": windows[:limit],
+    }
+
+
+def _infer_workspace_context(
+    config: CompanionConfig,
+    active_window: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    discovered_projects: List[Dict[str, str]] = []
+    for root_key, root_str in config.authorized_folders.items():
+        if not os.path.isdir(root_str):
+            continue
+        try:
+            with os.scandir(root_str) as it:
+                for entry in it:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    markers = ("package.json", "pyproject.toml", "requirements.txt", ".git")
+                    if any(os.path.exists(os.path.join(entry.path, m)) for m in markers):
+                        discovered_projects.append(
+                            {
+                                "name": entry.name,
+                                "rootKey": root_key,
+                                "path": entry.path,
+                            }
+                        )
+                    if len(discovered_projects) >= 12:
+                        break
+        except OSError:
+            continue
+
+    active_title = (active_window or {}).get("title") or ""
+    matched_project = None
+    for proj in discovered_projects:
+        if proj["name"].lower() in active_title.lower():
+            matched_project = proj
+            break
+
+    return {
+        "authorizedFolders": config.authorized_folders,
+        "detectedDevProjects": discovered_projects,
+        "activeWorkspaceHint": matched_project,
+    }
+
+
+def _capture_image_bytes_sync(region: Optional[Dict[str, int]] = None) -> Tuple[bytes, int, int, str]:
+    if Image is None:
+        raise SecurityError(
+            "DEPENDENCY_MISSING",
+            "Pillow is required for screen capture on Windows Companion.",
+            500,
+        )
+
+    img = None
+    backend = "none"
+    if mss is not None:
+        with mss.mss() as sct:
+            if region and region.get("width", 0) > 20 and region.get("height", 0) > 20:
+                monitor = {
+                    "left": int(region["left"]),
+                    "top": int(region["top"]),
+                    "width": min(3840, int(region["width"])),
+                    "height": min(2160, int(region["height"])),
+                }
+            else:
+                monitor = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+            shot = sct.grab(monitor)
+            img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+            backend = "mss"
+    elif ImageGrab is not None:
+        bbox = None
+        if region and region.get("width", 0) > 20 and region.get("height", 0) > 20:
+            bbox = (
+                int(region["left"]),
+                int(region["top"]),
+                int(region["right"]),
+                int(region["bottom"]),
+            )
+        img = ImageGrab.grab(bbox=bbox)
+        backend = "pil_imagegrab"
+    else:
+        raise SecurityError(
+            "DEPENDENCY_MISSING",
+            "Neither mss nor PIL.ImageGrab is available for screen capture.",
+            500,
+        )
+
+    # Bound dimensions for efficient, non-excessive multimodal/OCR processing
+    max_dim = 1440
+    if img.width > max_dim or img.height > max_dim:
+        img.thumbnail((max_dim, max_dim))
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", optimize=True)
+    return buf.getvalue(), img.width, img.height, backend
+
+
+def _run_local_ocr_sync(png_bytes: bytes) -> Dict[str, Any]:
+    if pytesseract is None or Image is None:
+        return {
+            "ocrAvailable": False,
+            "reason": "pytesseract or Tesseract binary is not installed.",
+            "text": "",
+        }
+    try:
+        img = Image.open(io.BytesIO(png_bytes))
+        raw_text = pytesseract.image_to_string(img) or ""
+        redacted = SecurityKernel.redact_sensitive_text(raw_text.strip())[:6000]
+        return {
+            "ocrAvailable": True,
+            "text": redacted,
+            "charCount": len(redacted),
+        }
+    except Exception as exc:
+        return {
+            "ocrAvailable": False,
+            "reason": f"Local OCR unavailable: {exc}",
+            "text": "",
+        }
+
+
+async def handle_observe_environment(
+    args: Dict[str, Any],
+    config: CompanionConfig,
+    security: SecurityKernel,
+    audit_db: AuditDatabase,
+) -> Dict[str, Any]:
+    policy = security.get_effective_policy(audit_db.get_policy_map())
+    include_ui_tree = bool(args.get("includeUiTree", True))
+    include_ocr = bool(args.get("includeOcr", False))
+    max_elements = int(args.get("maxElements", 35))
+
+    win_data = await asyncio.to_thread(_enumerate_windows_enriched_sync, 25)
+    active = win_data.get("activeWindow")
+
+    if active:
+        security.check_app_allowed(
+            str(active.get("processName") or ""),
+            str(active.get("title") or ""),
+            policy=policy,
+        )
+
+    interactive_elements: List[Dict[str, Any]] = []
+    uia_available = False
+    if include_ui_tree and active and active.get("hwnd"):
+        try:
+            uia_res = await asyncio.to_thread(
+                _extract_uia_elements_sync,
+                hwnd=int(active["hwnd"]),
+                max_depth=4,
+                limit=max_elements,
+            )
+            uia_available = bool(uia_res.get("uiaAvailable"))
+            interactive_elements = uia_res.get("elements", [])
+        except SecurityError:
+            interactive_elements = []
+
+    ocr_snippet = ""
+    ocr_status = "not_requested"
+    if include_ocr:
+        if not policy.get("allowScreenCapture"):
+            ocr_status = "blocked_by_screen_capture_policy"
+        else:
+            bounds = active.get("bounds") if active else None
+            png_bytes, _w, _h, _backend = await asyncio.to_thread(_capture_image_bytes_sync, bounds)
+            ocr_res = await asyncio.to_thread(_run_local_ocr_sync, png_bytes)
+            ocr_snippet = str(ocr_res.get("text") or "")
+            ocr_status = "captured" if ocr_res.get("ocrAvailable") else str(ocr_res.get("reason") or "unavailable")
+
+    workspace_ctx = await asyncio.to_thread(_infer_workspace_context, config, active)
+
+    return {
+        "verified": True,
+        "observedAt": int(time.time() * 1000),
+        "activeWindow": active,
+        "totalWindows": win_data.get("totalWindows", 0),
+        "openWindows": win_data.get("openWindows", []),
+        "uiaAvailable": uia_available,
+        "interactiveElements": interactive_elements,
+        "ocrStatus": ocr_status,
+        "ocrSnippet": ocr_snippet,
+        **workspace_ctx,
+    }
+
+
+async def handle_inspect_ui_tree(
+    args: Dict[str, Any],
+    security: SecurityKernel,
+    audit_db: AuditDatabase,
+) -> Dict[str, Any]:
+    policy = security.get_effective_policy(audit_db.get_policy_map())
+    win_data = await asyncio.to_thread(_enumerate_windows_enriched_sync, 30)
+    target_title = (args.get("windowTitle") or "").strip().lower()
+    chosen = win_data.get("activeWindow")
+
+    if target_title:
+        for w in win_data.get("openWindows", []):
+            if target_title in (w.get("title") or "").lower() or target_title in (w.get("processName") or "").lower():
+                chosen = w
+                break
+
+    if chosen:
+        security.check_app_allowed(
+            str(chosen.get("processName") or ""),
+            str(chosen.get("title") or ""),
+            policy=policy,
+        )
+
+    hwnd = int(chosen["hwnd"]) if chosen and chosen.get("hwnd") else None
+    uia_res = await asyncio.to_thread(
+        _extract_uia_elements_sync,
+        hwnd=hwnd,
+        max_depth=int(args.get("maxDepth", 4)),
+        limit=int(args.get("limit", 50)),
+        role_filter=str(args.get("role") or ""),
+        query=str(args.get("query") or ""),
+    )
+
+    return {
+        "verified": True,
+        "targetWindow": chosen,
+        **uia_res,
+    }
+
+
+async def handle_capture_screen(
+    args: Dict[str, Any],
+    security: SecurityKernel,
+    audit_db: AuditDatabase,
+) -> Dict[str, Any]:
+    policy = security.get_effective_policy(audit_db.get_policy_map())
+    if not policy.get("allowScreenCapture"):
+        raise SecurityError(
+            "SCREEN_CAPTURE_DISABLED",
+            "Screen capture is disabled in Windows Companion privacy policy. Enable 'Allow Screen Capture' first.",
+            403,
+        )
+
+    scope = str(args.get("scope", "active_window"))
+    include_ocr = bool(args.get("includeOcr", True))
+
+    win_data = await asyncio.to_thread(_enumerate_windows_enriched_sync, 15)
+    active = win_data.get("activeWindow")
+    if active:
+        security.check_app_allowed(
+            str(active.get("processName") or ""),
+            str(active.get("title") or ""),
+            policy=policy,
+        )
+
+    region = active.get("bounds") if (scope == "active_window" and active) else None
+    png_bytes, width, height, backend = await asyncio.to_thread(_capture_image_bytes_sync, region)
+    ocr_res = (
+        await asyncio.to_thread(_run_local_ocr_sync, png_bytes)
+        if include_ocr
+        else {"ocrAvailable": False, "text": ""}
+    )
+
+    return {
+        "verified": True,
+        "captured": True,
+        "scope": scope,
+        "captureBackend": backend,
+        "width": width,
+        "height": height,
+        "mimeType": "image/png",
+        "imageBase64": base64.b64encode(png_bytes).decode("ascii"),
+        "activeWindow": active,
+        "ocr": ocr_res,
+    }
+
+
+async def handle_ocr_screen(
+    args: Dict[str, Any],
+    security: SecurityKernel,
+    audit_db: AuditDatabase,
+) -> Dict[str, Any]:
+    policy = security.get_effective_policy(audit_db.get_policy_map())
+    if not policy.get("allowScreenCapture"):
+        raise SecurityError(
+            "SCREEN_CAPTURE_DISABLED",
+            "Local screen OCR requires 'Allow Screen Capture' to be enabled in Windows Companion privacy policy.",
+            403,
+        )
+
+    scope = str(args.get("scope", "active_window"))
+    win_data = await asyncio.to_thread(_enumerate_windows_enriched_sync, 15)
+    active = win_data.get("activeWindow")
+    if active:
+        security.check_app_allowed(
+            str(active.get("processName") or ""),
+            str(active.get("title") or ""),
+            policy=policy,
+        )
+
+    region = active.get("bounds") if (scope == "active_window" and active) else None
+    png_bytes, width, height, backend = await asyncio.to_thread(_capture_image_bytes_sync, region)
+    ocr_res = await asyncio.to_thread(_run_local_ocr_sync, png_bytes)
+
+    return {
+        "verified": bool(ocr_res.get("ocrAvailable")),
+        "scope": scope,
+        "captureBackend": backend,
+        "width": width,
+        "height": height,
+        "activeWindow": active,
+        **ocr_res,
+    }

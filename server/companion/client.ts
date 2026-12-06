@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import WebSocket from 'ws';
 import {
   CapabilityRegistry,
@@ -9,9 +10,15 @@ import type {
   CapabilityPermission,
   CapabilitySchemaProperty,
   CompanionAuditEntry,
+  CompanionEnvironmentSnapshot,
+  CompanionPrivacyPolicy,
   CompanionRemoteCapabilityInfo,
   CompanionStatusSnapshot,
+  CompanionUndoEntry,
 } from '../agent/types.ts';
+import { sanitizeForCloudProvider } from '../context/privacy.ts';
+import { diagnoseFailure } from '../recovery/classifier.ts';
+import { defaultServiceHealthMonitor } from '../recovery/health.ts';
 import { setCompanionConnectionFlag } from './state.ts';
 
 export type CompanionLiveEvent = {
@@ -29,6 +36,9 @@ const VALID_WIN_PERMISSIONS = new Set<CapabilityPermission>([
   'win_files_write',
   'win_system_metrics',
   'win_windows_ui',
+  'win_screen_capture',
+  'win_gui_automation',
+  'win_dev_workspace',
 ]);
 
 function normalizePermission(raw: string): CapabilityPermission {
@@ -55,6 +65,11 @@ function mapSchemaProperties(
         ? rawType
         : 'string';
 
+    const rawItems =
+      spec.items && typeof spec.items === 'object'
+        ? (spec.items as Record<string, unknown>)
+        : undefined;
+
     out[key] = {
       type: propType,
       description:
@@ -63,6 +78,9 @@ function mapSchemaProperties(
           : `Parameter ${key}`,
       ...(Array.isArray(spec.enum)
         ? { enum: spec.enum.map((x) => String(x)) }
+        : {}),
+      ...(propType === 'array'
+        ? { itemType: rawItems?.type === 'number' ? 'number' : 'string' }
         : {}),
       ...(typeof spec.minLength === 'number' ? { minLength: spec.minLength } : {}),
       ...(typeof spec.maxLength === 'number' ? { maxLength: spec.maxLength } : {}),
@@ -92,6 +110,8 @@ export class WindowsCompanionClient {
     triggeredAt: null,
   };
   private capabilities: CompanionRemoteCapabilityInfo[] = [];
+  private policy: CompanionPrivacyPolicy | null = null;
+  private lastEnvironment: CompanionEnvironmentSnapshot | null = null;
   private lastConnectedAt: string | null = null;
   private lastError: string | null = null;
 
@@ -203,6 +223,8 @@ export class WindowsCompanionClient {
     this.sessionToken = null;
     this.tokenExpiresAt = 0;
     this.capabilities = [];
+    this.policy = null;
+    this.lastEnvironment = null;
     this.lastError = reason;
     this.registry.unregisterPrefix('win_');
     if (this.ws) {
@@ -352,6 +374,10 @@ export class WindowsCompanionClient {
             };
           } else if (parsed.type === 'permission_updated') {
             void this.refreshCapabilitiesOnly();
+          } else if (parsed.type === 'policy_updated' && parsed.policy && typeof parsed.policy === 'object') {
+            this.policy = parsed.policy as CompanionPrivacyPolicy;
+          } else if (parsed.type === 'environment_observed' && parsed.snapshot && typeof parsed.snapshot === 'object') {
+            this.lastEnvironment = parsed.snapshot as CompanionEnvironmentSnapshot;
           }
           this.emit(parsed);
         } catch {
@@ -507,7 +533,19 @@ export class WindowsCompanionClient {
         this.lastError = null;
 
         this.registerDiscoveredCapabilities(this.capabilities);
+        try {
+          const polRes = await this.requestJson<{ ok: boolean; policy?: CompanionPrivacyPolicy }>(
+            '/v1/policy',
+            { method: 'GET', timeoutMs: 3000 },
+          );
+          if (polRes.policy) {
+            this.policy = polRes.policy;
+          }
+        } catch {
+          // Optional policy fetch failure should not block handshake
+        }
         this.connectWebSocket();
+        defaultServiceHealthMonitor.recordSuccess('windows_companion');
         this.emit({
           type: 'companion_connected',
           timestamp: Date.now(),
@@ -520,6 +558,15 @@ export class WindowsCompanionClient {
             ? err.message
             : 'Failed to connect to Windows Companion';
         this.markDisconnected(msg);
+        const diag = diagnoseFailure({
+          error: err,
+          errorCode: 'WINDOWS_COMPANION_DISCONNECTED',
+          message: msg,
+          component: 'windows_companion',
+          capabilityOrService: 'windows_companion',
+          companionConnected: false,
+        });
+        defaultServiceHealthMonitor.recordFailure('windows_companion', diag);
       } finally {
         this.connectPromise = null;
       }
@@ -588,9 +635,20 @@ export class WindowsCompanionClient {
       });
 
       if (!payload.ok) {
+        const errCode = payload.errorCode || 'COMPANION_EXECUTION_FAILED';
+        const diag = diagnoseFailure({
+          errorCode: errCode,
+          message: payload.error || payload.summary || `${toolName} failed`,
+          component: 'windows_companion',
+          capabilityOrService: toolName,
+          companionConnected: true,
+        });
+        if (diag.category === 'timeout' || diag.category === 'transient_network') {
+          defaultServiceHealthMonitor.recordFailure('windows_companion', diag);
+        }
         return {
           ok: false,
-          errorCode: payload.errorCode || 'COMPANION_EXECUTION_FAILED',
+          errorCode: errCode,
           data: {
             error: payload.error || payload.summary || 'Companion execution failed',
             requiresApproval: payload.requiresApproval,
@@ -601,6 +659,7 @@ export class WindowsCompanionClient {
         };
       }
 
+      defaultServiceHealthMonitor.recordSuccess('windows_companion');
       return {
         ok: true,
         mutatedStore: 'windows' as const,
@@ -624,12 +683,26 @@ export class WindowsCompanionClient {
         this.markDisconnected(message);
       }
 
+      const resolvedErrCode = opts?.signal?.aborted
+        ? 'CANCELLED'
+        : customErr.errorCode || (isNetworkFailure ? 'CAPABILITY_UNAVAILABLE' : 'COMPANION_ERROR');
+
+      if (!opts?.signal?.aborted) {
+        const diag = diagnoseFailure({
+          error: customErr,
+          errorCode: resolvedErrCode,
+          statusCode: customErr.statusCode,
+          message,
+          component: 'windows_companion',
+          capabilityOrService: toolName,
+          companionConnected: this.connected,
+        });
+        defaultServiceHealthMonitor.recordFailure('windows_companion', diag);
+      }
+
       return {
         ok: false,
-        errorCode:
-          opts?.signal?.aborted
-            ? 'CANCELLED'
-            : customErr.errorCode || (isNetworkFailure ? 'CAPABILITY_UNAVAILABLE' : 'COMPANION_ERROR'),
+        errorCode: resolvedErrCode,
         data: { error: message },
         summary: message,
       };
@@ -742,6 +815,307 @@ export class WindowsCompanionClient {
         body: JSON.stringify({ approved }),
       },
     );
+  }
+
+  getCachedPolicy(): CompanionPrivacyPolicy | null {
+    return this.policy ? { ...this.policy } : null;
+  }
+
+  getLastEnvironment(): CompanionEnvironmentSnapshot | null {
+    return this.lastEnvironment ? structuredClone(this.lastEnvironment) : null;
+  }
+
+  async getPolicy(): Promise<CompanionPrivacyPolicy | null> {
+    if (!this.isConnected()) return null;
+    try {
+      const res = await this.requestJson<{
+        ok: boolean;
+        policy: CompanionPrivacyPolicy;
+      }>('/v1/policy', { method: 'GET', timeoutMs: 3500 });
+      this.policy = res.policy;
+      return res.policy;
+    } catch {
+      return this.policy;
+    }
+  }
+
+  async updatePolicy(
+    patch: Partial<Omit<CompanionPrivacyPolicy, 'updatedAt'>>,
+  ): Promise<CompanionPrivacyPolicy> {
+    if (!this.isConnected()) {
+      throw new Error('Windows Companion is not connected.');
+    }
+    const res = await this.requestJson<{
+      ok: boolean;
+      policy: CompanionPrivacyPolicy;
+    }>('/v1/policy', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
+    this.policy = res.policy;
+    this.emit({
+      type: 'policy_updated',
+      timestamp: Date.now(),
+      policy: res.policy,
+    });
+    return res.policy;
+  }
+
+  async observeEnvironment(opts?: {
+    includeUiTree?: boolean;
+    includeOcr?: boolean;
+    signal?: AbortSignal;
+  }): Promise<CompanionEnvironmentSnapshot | null> {
+    if (!this.isConnected()) return null;
+    try {
+      const params = new URLSearchParams({
+        includeUiTree: String(opts?.includeUiTree ?? true),
+        includeOcr: String(opts?.includeOcr ?? false),
+      });
+      const res = await this.requestJson<{
+        ok: boolean;
+        data?: CompanionEnvironmentSnapshot;
+      }>(`/v1/environment?${params.toString()}`, {
+        method: 'GET',
+        timeoutMs: 8000,
+        signal: opts?.signal,
+      });
+      if (res.ok && res.data) {
+        this.lastEnvironment = res.data;
+        this.emit({
+          type: 'environment_observed',
+          timestamp: Date.now(),
+          snapshot: res.data,
+        });
+        return res.data;
+      }
+      return null;
+    } catch {
+      return this.lastEnvironment;
+    }
+  }
+
+  async getUndoHistory(limit = 30): Promise<CompanionUndoEntry[]> {
+    if (!this.isConnected()) return [];
+    try {
+      const res = await this.requestJson<{
+        ok: boolean;
+        entries: CompanionUndoEntry[];
+      }>(`/v1/undo-history?limit=${Math.max(1, Math.min(100, limit))}`, {
+        method: 'GET',
+        timeoutMs: 3500,
+      });
+      return res.entries ?? [];
+    } catch {
+      return [];
+    }
+  }
+
+  async analyzeScreenWithGemini(params: {
+    question: string;
+    scope?: 'active_window' | 'primary_monitor';
+    approvalGranted?: boolean;
+    signal?: AbortSignal;
+  }): Promise<{
+    ok: boolean;
+    errorCode?: string;
+    summary: string;
+    data: Record<string, unknown>;
+  }> {
+    if (!this.isConnected()) {
+      return {
+        ok: false,
+        errorCode: 'CAPABILITY_UNAVAILABLE',
+        summary: 'Windows Companion is disconnected; screen understanding unavailable.',
+        data: { error: 'Windows Companion disconnected.' },
+      };
+    }
+
+    const policy = (await this.getPolicy()) ?? this.policy;
+    if (!policy?.allowScreenCapture) {
+      return {
+        ok: false,
+        errorCode: 'SCREEN_CAPTURE_DISABLED',
+        summary:
+          'Screen capture is disabled in Windows Companion Privacy Policy. Enable "Allow Screen Capture" in Skills -> Companion Policy to analyze the screen.',
+        data: { error: 'Screen capture is disabled by user privacy policy.' },
+      };
+    }
+    if (!policy?.allowCloudVisualDisclosure) {
+      return {
+        ok: false,
+        errorCode: 'CLOUD_DISCLOSURE_DENIED',
+        summary:
+          'Cloud visual disclosure is disabled in Windows Companion Privacy Policy. Enable "Allow Cloud Visual Disclosure" before sending an on-demand screenshot to Gemini.',
+        data: { error: 'Cloud visual disclosure is disabled by user privacy policy.' },
+      };
+    }
+
+    const apiKey = process.env.GEMINI_API_KEY?.trim();
+    if (!apiKey) {
+      return {
+        ok: false,
+        errorCode: 'PROVIDER_UNAVAILABLE',
+        summary: 'GEMINI_API_KEY is not configured for multimodal screen understanding.',
+        data: { error: 'Missing GEMINI_API_KEY.' },
+      };
+    }
+
+    // 1. Structured UIA observation first
+    const envSnapshot = await this.observeEnvironment({
+      includeUiTree: true,
+      includeOcr: false,
+      signal: params.signal,
+    });
+
+    // 2. Single authorized on-demand screenshot capture (no continuous streaming)
+    const capture = await this.executeTool(
+      'win_capture_screen',
+      {
+        scope: params.scope ?? 'active_window',
+        includeOcr: true,
+      },
+      {
+        signal: params.signal,
+        approvalGranted: Boolean(params.approvalGranted),
+        timeoutMs: 12000,
+      },
+    );
+
+    if (!capture.ok) {
+      return {
+        ok: false,
+        errorCode: capture.errorCode || 'SCREEN_CAPTURE_FAILED',
+        summary: capture.summary,
+        data: capture.data,
+      };
+    }
+
+    const captureData = (capture.data ?? {}) as Record<string, unknown>;
+    const imageBase64 =
+      typeof captureData.imageBase64 === 'string' ? captureData.imageBase64 : '';
+    const ocrText = typeof captureData.ocrText === 'string' ? captureData.ocrText : '';
+    if (!imageBase64) {
+      return {
+        ok: false,
+        errorCode: 'SCREEN_CAPTURE_EMPTY',
+        summary: 'Screen capture succeeded without image payload.',
+        data: { ocrText },
+      };
+    }
+
+    const ai = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: { 'User-Agent': 'aistudio-build' },
+      },
+    });
+
+    const structuredSummary = sanitizeForCloudProvider(
+      JSON.stringify({
+        activeWindow: envSnapshot?.activeWindow ?? null,
+        interactiveElements: (envSnapshot?.interactiveElements ?? []).slice(0, 18),
+        ocrExcerpt: ocrText,
+      }),
+    ).sanitizedText;
+
+    const cleanQuestion = sanitizeForCloudProvider(params.question).sanitizedText;
+
+    const response = await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            {
+              inlineData: {
+                mimeType: 'image/png',
+                data: imageBase64,
+              },
+            },
+            {
+              text: [
+                'Analyze this authorized on-demand Windows screen capture alongside the structured UI Automation tree.',
+                'Never read back passwords, tokens, or private credentials if any appear.',
+                `Structured Context: ${structuredSummary}`,
+                `User Question: ${cleanQuestion}`,
+              ].join('\n\n'),
+            },
+          ],
+        },
+      ],
+      config: {
+        abortSignal: params.signal,
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+      },
+    });
+
+    const analysis = (response.text ?? '').trim() || 'No visual analysis returned.';
+    return {
+      ok: true,
+      summary: analysis,
+      data: {
+        analysis,
+        scope: params.scope ?? 'active_window',
+        width: captureData.width,
+        height: captureData.height,
+        activeWindow: envSnapshot?.activeWindow ?? null,
+        ocrText,
+        verified: true,
+      },
+    };
+  }
+
+  async getLifecycleStatus(): Promise<Record<string, unknown> | null> {
+    if (!this.isConnected()) return null;
+    try {
+      const res = await this.requestJson<{
+        ok: boolean;
+        lifecycle?: Record<string, unknown>;
+      }>('/v1/lifecycle/status', { method: 'GET', timeoutMs: 3000 });
+      return res.lifecycle ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  async updateLifecycleConfig(
+    patch: Record<string, unknown>,
+  ): Promise<Record<string, unknown> | null> {
+    if (!this.isConnected()) return null;
+    try {
+      const res = await this.requestJson<{
+        ok: boolean;
+        lifecycle?: Record<string, unknown>;
+      }>('/v1/lifecycle/config', {
+        method: 'PATCH',
+        timeoutMs: 3500,
+        body: JSON.stringify(patch),
+      });
+      return res.lifecycle ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  async sendLifecycleCommand(
+    action: string,
+    payload: Record<string, unknown> = {},
+  ): Promise<Record<string, unknown> | null> {
+    if (!this.isConnected()) return null;
+    try {
+      const res = await this.requestJson<{
+        ok: boolean;
+        lifecycle?: Record<string, unknown>;
+      }>('/v1/lifecycle/command', {
+        method: 'POST',
+        timeoutMs: 3500,
+        body: JSON.stringify({ action, payload }),
+      });
+      return res.lifecycle ?? null;
+    } catch {
+      return null;
+    }
   }
 
   startMonitor(intervalMs?: number): void {

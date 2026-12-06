@@ -42,6 +42,12 @@ import {
   extractLongTermMemoriesFromTurn,
   parseExplicitMemoryCommand,
 } from './memory/extractor.ts';
+import { recordPersistedDiagnosis } from './storage.ts';
+import { diagnoseFailure } from './recovery/classifier.ts';
+import {
+  computeExponentialBackoffMs,
+  defaultServiceHealthMonitor,
+} from './recovery/health.ts';
 
 export type ProviderId = 'gemini' | 'groq';
 
@@ -1193,6 +1199,29 @@ export async function executeGatewayStream(params: {
     const target = candidateProviders[pIndex];
     const isFallback = pIndex > 0;
 
+    const circuitCheck = defaultServiceHealthMonitor.canExecute(target.provider);
+    if (!circuitCheck.allowed) {
+      lastError = new GatewayError(
+        `Circuit breaker ${circuitCheck.state} for ${target.provider} (cooldown remaining: ${Math.ceil((circuitCheck.retryAfterMs ?? 0) / 1000)}s).`,
+        {
+          statusCode: 503,
+          code: 'CIRCUIT_OPEN',
+          retryable: false,
+        },
+      );
+      if (pIndex + 1 < candidateProviders.length) {
+        defaultServiceHealthMonitor.emitEvent(
+          'provider_failover',
+          `Bypassed ${target.provider} (circuit ${circuitCheck.state}) -> failing over to ${candidateProviders[pIndex + 1].provider}.`,
+          {
+            sessionId: workingMemory.sessionId,
+            serviceId: target.provider,
+          },
+        );
+      }
+      continue;
+    }
+
     if (isFallback) {
       wrappedCallbacks.onLifecycle({
         stage: 'fallback',
@@ -1277,6 +1306,7 @@ export async function executeGatewayStream(params: {
               });
 
         cleanup();
+        defaultServiceHealthMonitor.recordSuccess(target.provider);
 
         const activeTasksList = (params.tasks ?? []).filter((t) =>
           engineered.selectedTaskIds.includes(t.id),
@@ -1373,15 +1403,40 @@ export async function executeGatewayStream(params: {
           throw gwErr;
         }
 
+        const diagnosis = diagnoseFailure({
+          error: gwErr,
+          errorCode: gwErr.code,
+          message: gwErr.message,
+          statusCode: gwErr.statusCode,
+          component: 'gateway',
+          capabilityOrService: target.provider,
+          latencyMs: Date.now() - startedAt,
+        });
+        defaultServiceHealthMonitor.recordDiagnosis(diagnosis, {
+          sessionId: workingMemory.sessionId,
+        });
+        void recordPersistedDiagnosis(diagnosis).catch(() => undefined);
+        defaultServiceHealthMonitor.recordFailure(target.provider, diagnosis);
+
         const canRetrySameProvider =
           gwErr.retryable && !streamedAnyToken && attempt < clampedRetries;
 
         if (canRetrySameProvider) {
           totalRetries += 1;
-          const backoffMs =
-            gwErr.retryAfterMs && gwErr.retryAfterMs <= 8000
-              ? gwErr.retryAfterMs
-              : Math.min(4000, 600 * Math.pow(2, attempt) + Math.floor(Math.random() * 250));
+          const backoffMs = computeExponentialBackoffMs(attempt, {
+            baseMs: 600,
+            maxMs: 8000,
+            retryAfterMs: gwErr.retryAfterMs,
+          });
+          defaultServiceHealthMonitor.emitEvent(
+            'retry_backoff',
+            `${target.provider} ${diagnosis.category}; retrying in ${backoffMs}ms (attempt ${attempt + 1}/${clampedRetries})`,
+            {
+              sessionId: workingMemory.sessionId,
+              serviceId: target.provider,
+              metadata: { attempt: attempt + 1, backoffMs, category: diagnosis.category },
+            },
+          );
           wrappedCallbacks.onLifecycle({
             stage: 'retrying',
             provider: target.provider,
@@ -1391,6 +1446,18 @@ export async function executeGatewayStream(params: {
           });
           await sleepWithAbort(backoffMs, params.clientSignal);
           continue;
+        }
+
+        if (!streamedAnyToken && pIndex + 1 < candidateProviders.length) {
+          defaultServiceHealthMonitor.emitEvent(
+            'provider_failover',
+            `${target.provider} failed (${diagnosis.category}); failing over to ${candidateProviders[pIndex + 1].provider}.`,
+            {
+              sessionId: workingMemory.sessionId,
+              serviceId: target.provider,
+              metadata: { category: diagnosis.category, nextProvider: candidateProviders[pIndex + 1].provider },
+            },
+          );
         }
 
         // Cannot retry same provider; break out to try fallback if tokens have not streamed
@@ -1466,6 +1533,7 @@ export async function runProviderDiagnostics(params: {
           modelTested: modelInfo.name || params.geminiModel,
           latencyMs: Date.now() - startedAt,
           message: `Connected to Google Gemini (${params.geminiModel}).`,
+          circuit: defaultServiceHealthMonitor.getServiceHealth('gemini'),
           checkedAt,
         });
       } catch (err) {
@@ -1481,6 +1549,7 @@ export async function runProviderDiagnostics(params: {
           modelTested: params.geminiModel,
           latencyMs: Date.now() - startedAt,
           message: gwErr.message,
+          circuit: defaultServiceHealthMonitor.getServiceHealth('gemini'),
           checkedAt,
         });
       }
@@ -1500,6 +1569,7 @@ export async function runProviderDiagnostics(params: {
         modelTested: params.groqModel,
         latencyMs: null,
         message: 'GROQ_API_KEY is not set in the server environment.',
+        circuit: defaultServiceHealthMonitor.getServiceHealth('groq'),
         checkedAt,
       });
     } else {
@@ -1523,6 +1593,7 @@ export async function runProviderDiagnostics(params: {
           message: modelFound
             ? `Connected to Groq API (${modelsCount} models available; ${params.groqModel} verified).`
             : `Connected to Groq API (${modelsCount} models available).`,
+          circuit: defaultServiceHealthMonitor.getServiceHealth('groq'),
           checkedAt,
         });
       } catch (err) {
@@ -1538,6 +1609,7 @@ export async function runProviderDiagnostics(params: {
           modelTested: params.groqModel,
           latencyMs: Date.now() - startedAt,
           message: gwErr.message,
+          circuit: defaultServiceHealthMonitor.getServiceHealth('groq'),
           checkedAt,
         });
       }

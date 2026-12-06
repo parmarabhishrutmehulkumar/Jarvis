@@ -393,3 +393,136 @@ class SecurityKernel:
                 )
 
         return parsed.geturl()
+
+    # --- Phase 7 Security & Privacy Guards ---
+
+    SENSITIVE_FIELD_RE = re.compile(
+        r"\b(password|passcode|passphrase|pin\s*code|otp|one[- ]time|2fa|secret|api[-_ ]?key|access[-_ ]?token|auth[-_ ]?token|cvv|cvc|card[-_ ]?number|ssn|social[-_ ]?security|private[-_ ]?key|seed[-_ ]?phrase)\b",
+        re.IGNORECASE,
+    )
+
+    SECRET_REDACTION_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
+        (re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"), "[REDACTED_GOOGLE_KEY]"),
+        (re.compile(r"\bgsk_[0-9A-Za-z_-]{16,}\b"), "[REDACTED_GROQ_KEY]"),
+        (re.compile(r"\bsk-[0-9A-Za-z_-]{16,}\b"), "[REDACTED_API_KEY]"),
+        (re.compile(r"\bghp_[0-9A-Za-z]{20,}\b"), "[REDACTED_GITHUB_TOKEN]"),
+        (re.compile(r"(?im)^([A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|API_KEY|PRIVATE_KEY)[A-Z0-9_]*\s*=\s*)(.+)$"), r"\1[REDACTED]"),
+    )
+
+    ALLOWED_READ_DOCUMENT_EXTENSIONS = {
+        ".txt", ".md", ".markdown", ".json", ".csv", ".tsv", ".log", ".yaml", ".yml",
+        ".xml", ".toml", ".ini", ".cfg", ".conf", ".env.example", ".py", ".ts", ".tsx",
+        ".js", ".jsx", ".css", ".html", ".sql", ".docx", ".xlsx", ".pdf",
+    }
+
+    ALLOWED_WRITE_FILE_EXTENSIONS = {
+        ".txt", ".md", ".markdown", ".json", ".csv", ".tsv", ".log", ".yaml", ".yml",
+        ".xml", ".docx", ".xlsx", ".html", ".css",
+    }
+
+    def get_effective_policy(self, stored_overrides: Optional[Dict[str, object]] = None) -> Dict[str, object]:
+        ov = stored_overrides or {}
+        blocked_raw = ov.get("blockedApps", self.config.blocked_sensitive_apps)
+        blocked = [str(x).strip().lower() for x in (blocked_raw if isinstance(blocked_raw, list) else self.config.blocked_sensitive_apps) if str(x).strip()]
+        allowed_raw = ov.get("allowedApps", [])
+        allowed = [str(x).strip().lower() for x in (allowed_raw if isinstance(allowed_raw, list) else []) if str(x).strip()]
+        return {
+            "allowScreenCapture": bool(ov.get("allowScreenCapture", self.config.default_allow_screen_capture)),
+            "allowCloudVisualDisclosure": bool(ov.get("allowCloudVisualDisclosure", self.config.default_allow_cloud_visual_disclosure)),
+            "allowBrowserAutomation": bool(ov.get("allowBrowserAutomation", True)),
+            "allowGuiAutomation": bool(ov.get("allowGuiAutomation", True)),
+            "allowDevWorkspaceWrite": bool(ov.get("allowDevWorkspaceWrite", False)),
+            "blockedApps": blocked,
+            "allowedApps": allowed,
+        }
+
+    def check_app_allowed(
+        self,
+        app_or_process_name: str,
+        window_title: str = "",
+        policy: Optional[Dict[str, object]] = None,
+    ) -> None:
+        eff = policy or self.get_effective_policy()
+        combined = f"{app_or_process_name} {window_title}".lower()
+        blocked_list = eff.get("blockedApps", self.config.blocked_sensitive_apps)
+        if isinstance(blocked_list, list):
+            for blocked in blocked_list:
+                b = str(blocked).strip().lower()
+                if b and b in combined:
+                    raise SecurityError(
+                        "SENSITIVE_APP_BLOCKED",
+                        f"Application/window matching '{b}' is protected by privacy policy and cannot be automated.",
+                        403,
+                    )
+        allowed_list = eff.get("allowedApps", [])
+        if isinstance(allowed_list, list) and len(allowed_list) > 0 and app_or_process_name.strip():
+            lower_app = app_or_process_name.strip().lower()
+            if not any(a in lower_app for a in allowed_list):
+                raise SecurityError(
+                    "APP_NOT_IN_ALLOWLIST",
+                    f"Application '{app_or_process_name}' is not in the configured allowedApps policy.",
+                    403,
+                )
+
+    def check_sensitive_field(
+        self,
+        *,
+        label: str = "",
+        role: str = "",
+        automation_id: str = "",
+        is_password: bool = False,
+        window_title: str = "",
+    ) -> None:
+        if is_password:
+            raise SecurityError(
+                "SENSITIVE_FIELD_BLOCKED",
+                "Interaction with password or masked credential fields is strictly blocked.",
+                403,
+            )
+        combined = f"{label} {role} {automation_id} {window_title}".strip()
+        if combined and self.SENSITIVE_FIELD_RE.search(combined):
+            raise SecurityError(
+                "SENSITIVE_FIELD_BLOCKED",
+                f"Field or window '{label or window_title}' appears to involve sensitive credentials/tokens/messages and is protected.",
+                403,
+            )
+
+    @classmethod
+    def redact_sensitive_text(cls, text: str) -> str:
+        redacted = text
+        for pattern, replacement in cls.SECRET_REDACTION_PATTERNS:
+            redacted = pattern.sub(replacement, redacted)
+        return redacted
+
+    def validate_safe_file_read(self, path: Path) -> None:
+        lower_name = path.name.lower()
+        if lower_name == ".env" or (lower_name.startswith(".env.") and lower_name != ".env.example"):
+            raise SecurityError(
+                "SENSITIVE_FILE_BLOCKED",
+                f"Direct reading of secret environment file '{path.name}' is blocked for privacy.",
+                403,
+            )
+        suffix = path.suffix.lower()
+        if suffix and suffix not in self.ALLOWED_READ_DOCUMENT_EXTENSIONS and not lower_name.endswith(".env.example"):
+            raise SecurityError(
+                "UNSUPPORTED_FILE_TYPE",
+                f"File extension '{suffix}' is not in the supported safe document/source read list.",
+                403,
+            )
+
+    def validate_safe_file_write(self, path: Path) -> None:
+        self.validate_folder_name(path.name)
+        suffix = path.suffix.lower()
+        if suffix in BLOCKED_EXEC_EXTENSIONS:
+            raise SecurityError(
+                "EXECUTABLE_PATH_BLOCKED",
+                f"Creating or writing executable/script file '{path.name}' is blocked.",
+                403,
+            )
+        if suffix not in self.ALLOWED_WRITE_FILE_EXTENSIONS:
+            raise SecurityError(
+                "UNSUPPORTED_WRITE_EXTENSION",
+                f"Writing files with extension '{suffix or '(none)'}' is not permitted.",
+                403,
+            )
+

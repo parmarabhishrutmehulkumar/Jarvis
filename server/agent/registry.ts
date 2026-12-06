@@ -1,6 +1,13 @@
+import crypto from 'node:crypto';
 import { FunctionDeclaration, Type } from '@google/genai';
 import type { ChatCompletionTool } from 'groq-sdk/resources/chat/completions';
 import type { ToolDescriptor } from '../context/interfaces.ts';
+import {
+  getIdempotencyRecord,
+  upsertIdempotencyRecord,
+} from '../storage.ts';
+import { diagnoseFailure } from '../recovery/classifier.ts';
+import { defaultServiceHealthMonitor } from '../recovery/health.ts';
 import {
   AGENT_LIMITS,
   evaluatePermissionPolicy,
@@ -53,6 +60,36 @@ export interface GovernedExecutionResult {
   latencyMs: number;
   requiresApproval: boolean;
   approvalReason?: string;
+  idempotencyHit?: boolean;
+}
+
+function stableArgsHash(args: Record<string, unknown>): string {
+  const sortObj = (v: unknown): unknown => {
+    if (Array.isArray(v)) return v.map(sortObj);
+    if (v && typeof v === 'object') {
+      const out: Record<string, unknown> = {};
+      for (const k of Object.keys(v as Record<string, unknown>).sort()) {
+        out[k] = sortObj((v as Record<string, unknown>)[k]);
+      }
+      return out;
+    }
+    return v;
+  };
+  return crypto
+    .createHash('sha256')
+    .update(JSON.stringify(sortObj(args)))
+    .digest('hex')
+    .slice(0, 24);
+}
+
+export function computeActionIdempotencyKey(
+  runId: string | undefined,
+  stepId: string,
+  toolName: string,
+  args: Record<string, unknown>,
+): string {
+  const scope = runId || 'ad_hoc';
+  return `${scope}:${stepId}:${toolName}:${stableArgsHash(args)}`;
 }
 
 export class CapabilityRegistry {
@@ -276,6 +313,44 @@ export class CapabilityRegistry {
       };
     }
 
+    // 2.5 Idempotency guard for mutating capabilities (prevents duplicate side effects on retry/resume)
+    const argsHash = stableArgsHash(validation.sanitizedArgs);
+    if (ctx.idempotencyKey && cap.mutating) {
+      const existingIdem = await getIdempotencyRecord(ctx.idempotencyKey);
+      if (
+        existingIdem &&
+        !existingIdem.rolledBack &&
+        existingIdem.capabilityName === name &&
+        existingIdem.argsHash === argsHash
+      ) {
+        defaultServiceHealthMonitor.emitEvent(
+          'idempotency_hit',
+          `Skipped duplicate mutating "${name}" via idempotency key ${ctx.idempotencyKey.slice(0, 24)}.`,
+          {
+            runId: ctx.runId,
+            sessionId: ctx.sessionId,
+            serviceId: name,
+          },
+        );
+        return {
+          outcome: {
+            ok: true,
+            data: structuredClone(existingIdem.outcomeData),
+            summary: existingIdem.outcomeSummary,
+            mutatedStore: existingIdem.mutatedStore as ToolExecutionOutcome['mutatedStore'],
+            rollbackHandle: existingIdem.rollbackHandle,
+          },
+          verification: {
+            verified: true,
+            evidence: `${existingIdem.verificationEvidence} (Idempotency replay guard)`,
+          },
+          latencyMs: Date.now() - startedAt,
+          requiresApproval: false,
+          idempotencyHit: true,
+        };
+      }
+    }
+
     // 3. Timeout-bounded Execution
     const timeoutMs = cap.timeoutMs || AGENT_LIMITS.DEFAULT_TIMEOUT_MS;
     const timeoutController = new AbortController();
@@ -364,10 +439,42 @@ export class CapabilityRegistry {
       };
     }
 
+    const latencyMs = Date.now() - startedAt;
+    if (outcome.ok && verification.verified && ctx.idempotencyKey && cap.mutating) {
+      await upsertIdempotencyRecord({
+        key: ctx.idempotencyKey,
+        capabilityName: name,
+        argsHash,
+        runId: ctx.runId || 'ad_hoc',
+        stepId: ctx.stepId || 'step_0',
+        outcomeData: structuredClone(outcome.data),
+        outcomeSummary: outcome.summary,
+        verificationEvidence: verification.evidence,
+        mutatedStore: outcome.mutatedStore,
+        rollbackHandle: outcome.rollbackHandle,
+        createdAt: new Date().toISOString(),
+      });
+    }
+
+    if (name.startsWith('win_')) {
+      if (outcome.ok) {
+        defaultServiceHealthMonitor.recordSuccess('windows_companion');
+      } else if (outcome.errorCode !== 'CANCELLED') {
+        const diag = diagnoseFailure({
+          errorCode: outcome.errorCode,
+          message: outcome.summary,
+          component: 'windows_companion',
+          capabilityOrService: name,
+          latencyMs,
+        });
+        defaultServiceHealthMonitor.recordFailure('windows_companion', diag);
+      }
+    }
+
     return {
       outcome,
       verification,
-      latencyMs: Date.now() - startedAt,
+      latencyMs,
       requiresApproval: false,
     };
   }
@@ -392,7 +499,7 @@ export function getWindowsCompanionSpecification() {
   }
   return {
     ...WINDOWS_COMPANION_SPEC,
-    protocolVersion: '1.0.0',
+    protocolVersion: '1.1.0',
     status: 'connected' as const,
     transport: 'Authenticated loopback REST + WebSocket bridge',
     supportedPlannedOperations: activeWinCaps.map((cap) => ({

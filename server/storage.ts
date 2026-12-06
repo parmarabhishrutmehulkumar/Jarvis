@@ -10,6 +10,12 @@ import type {
 } from './memory/types.ts';
 
 import type { AgentExecutionRun } from './agent/types.ts';
+import type { CapabilityGapReport, DynamicSkillRecord } from './skills/types.ts';
+import type {
+  ExecutionCheckpoint,
+  IdempotencyRecord,
+  RootCauseDiagnosis,
+} from './recovery/types.ts';
 
 export interface StoredMemory extends PersistentMemoryRecord {}
 
@@ -71,6 +77,19 @@ export interface StoredSettings {
   enableTools: boolean;
   requestTimeoutMs: number;
   maxRetries: number;
+  // Phase 10: Always-Available & Windows Lifecycle settings
+  wakeWordEnabled: boolean;
+  wakePhrase: string;
+  wakeWordSensitivity: number;
+  inactivityTimeoutSeconds: number;
+  continuousFollowUp: boolean;
+  activationChimeEnabled: boolean;
+  autoStartOnWindowsLogin: boolean;
+  minimizedTrayStartup: boolean;
+  lifecycleNotifications: boolean;
+  micMuted: boolean;
+  micDevicePreferred: string;
+  postSpeechCooldownMs: number;
 }
 
 interface StoreSchema {
@@ -80,6 +99,11 @@ interface StoreSchema {
   generatedDocuments: StoredGeneratedDocument[];
   uploadedFiles: StoredUploadedFile[];
   agentRuns: AgentExecutionRun[];
+  dynamicSkills: DynamicSkillRecord[];
+  capabilityGaps: CapabilityGapReport[];
+  checkpoints: ExecutionCheckpoint[];
+  idempotencyRecords: IdempotencyRecord[];
+  recoveryDiagnoses: RootCauseDiagnosis[];
   settings: StoredSettings;
 }
 
@@ -93,6 +117,11 @@ const DEFAULT_STORE: StoreSchema = {
   generatedDocuments: [],
   uploadedFiles: [],
   agentRuns: [],
+  dynamicSkills: [],
+  capabilityGaps: [],
+  checkpoints: [],
+  idempotencyRecords: [],
+  recoveryDiagnoses: [],
   settings: {
     lightweightMode: false,
     orbGeometry: 'auto',
@@ -110,6 +139,18 @@ const DEFAULT_STORE: StoreSchema = {
     enableTools: true,
     requestTimeoutMs: 25000,
     maxRetries: 2,
+    wakeWordEnabled: true,
+    wakePhrase: 'hey jarvis',
+    wakeWordSensitivity: 0.5,
+    inactivityTimeoutSeconds: 45,
+    continuousFollowUp: true,
+    activationChimeEnabled: true,
+    autoStartOnWindowsLogin: false,
+    minimizedTrayStartup: true,
+    lifecycleNotifications: true,
+    micMuted: false,
+    micDevicePreferred: 'default',
+    postSpeechCooldownMs: 1200,
   },
 };
 
@@ -223,6 +264,15 @@ async function ensureStore(): Promise<StoreSchema> {
         : [],
       uploadedFiles: Array.isArray(parsed.uploadedFiles) ? parsed.uploadedFiles : [],
       agentRuns: Array.isArray(parsed.agentRuns) ? parsed.agentRuns : [],
+      dynamicSkills: Array.isArray(parsed.dynamicSkills) ? parsed.dynamicSkills : [],
+      capabilityGaps: Array.isArray(parsed.capabilityGaps) ? parsed.capabilityGaps : [],
+      checkpoints: Array.isArray(parsed.checkpoints) ? parsed.checkpoints : [],
+      idempotencyRecords: Array.isArray(parsed.idempotencyRecords)
+        ? parsed.idempotencyRecords
+        : [],
+      recoveryDiagnoses: Array.isArray(parsed.recoveryDiagnoses)
+        ? parsed.recoveryDiagnoses
+        : [],
       settings: {
         ...DEFAULT_STORE.settings,
         ...(parsed.settings ?? {}),
@@ -618,4 +668,214 @@ export async function deleteAgentRun(id: string): Promise<boolean> {
   await saveStore(store);
   return true;
 }
+
+// --- Phase 8: Dynamic Skills & Capability Gaps CRUD ---
+
+export async function listDynamicSkills(): Promise<DynamicSkillRecord[]> {
+  const store = await ensureStore();
+  return store.dynamicSkills;
+}
+
+export async function getDynamicSkill(idOrSkillId: string): Promise<DynamicSkillRecord | null> {
+  const store = await ensureStore();
+  return (
+    store.dynamicSkills.find(
+      (s) => s.id === idOrSkillId || s.skillId === idOrSkillId,
+    ) ?? null
+  );
+}
+
+export async function upsertDynamicSkill(
+  record: DynamicSkillRecord,
+): Promise<DynamicSkillRecord> {
+  const store = await ensureStore();
+  const idx = store.dynamicSkills.findIndex(
+    (s) => s.id === record.id || s.skillId === record.skillId,
+  );
+  const copy = structuredClone(record);
+  if (idx >= 0) {
+    store.dynamicSkills[idx] = copy;
+  } else {
+    store.dynamicSkills.unshift(copy);
+  }
+  if (store.dynamicSkills.length > 80) {
+    store.dynamicSkills = store.dynamicSkills.slice(0, 80);
+  }
+  await saveStore(store);
+  return copy;
+}
+
+export async function deleteDynamicSkill(idOrSkillId: string): Promise<boolean> {
+  const store = await ensureStore();
+  const next = store.dynamicSkills.filter(
+    (s) => s.id !== idOrSkillId && s.skillId !== idOrSkillId,
+  );
+  if (next.length === store.dynamicSkills.length) return false;
+  store.dynamicSkills = next;
+  await saveStore(store);
+  return true;
+}
+
+export async function listCapabilityGaps(): Promise<CapabilityGapReport[]> {
+  const store = await ensureStore();
+  return store.capabilityGaps;
+}
+
+export async function upsertCapabilityGap(
+  gap: CapabilityGapReport,
+): Promise<CapabilityGapReport> {
+  const store = await ensureStore();
+  const idx = store.capabilityGaps.findIndex((g) => g.id === gap.id);
+  const copy = structuredClone(gap);
+  if (idx >= 0) {
+    store.capabilityGaps[idx] = copy;
+  } else {
+    store.capabilityGaps.unshift(copy);
+  }
+  if (store.capabilityGaps.length > 60) {
+    store.capabilityGaps = store.capabilityGaps.slice(0, 60);
+  }
+  await saveStore(store);
+  return copy;
+}
+
+export async function deleteCapabilityGap(id: string): Promise<boolean> {
+  const store = await ensureStore();
+  const next = store.capabilityGaps.filter((g) => g.id !== id);
+  if (next.length === store.capabilityGaps.length) return false;
+  store.capabilityGaps = next;
+  await saveStore(store);
+  return true;
+}
+
+export async function listExecutionCheckpoints(
+  sessionId?: string,
+): Promise<ExecutionCheckpoint[]> {
+  const store = await ensureStore();
+  if (!sessionId) return store.checkpoints;
+  return store.checkpoints.filter((c) => c.sessionId === sessionId);
+}
+
+export async function getExecutionCheckpoint(
+  runId: string,
+): Promise<ExecutionCheckpoint | null> {
+  const store = await ensureStore();
+  return store.checkpoints.find((c) => c.runId === runId) ?? null;
+}
+
+export async function upsertExecutionCheckpoint(
+  checkpoint: ExecutionCheckpoint,
+): Promise<ExecutionCheckpoint> {
+  const store = await ensureStore();
+  const idx = store.checkpoints.findIndex((c) => c.runId === checkpoint.runId);
+  const copy = structuredClone(checkpoint);
+  if (idx >= 0) {
+    store.checkpoints[idx] = copy;
+  } else {
+    store.checkpoints.unshift(copy);
+  }
+  if (store.checkpoints.length > 60) {
+    store.checkpoints = store.checkpoints.slice(0, 60);
+  }
+  await saveStore(store);
+  return copy;
+}
+
+export async function deleteExecutionCheckpoint(runId: string): Promise<boolean> {
+  const store = await ensureStore();
+  const next = store.checkpoints.filter((c) => c.runId !== runId);
+  if (next.length === store.checkpoints.length) return false;
+  store.checkpoints = next;
+  await saveStore(store);
+  return true;
+}
+
+export async function getIdempotencyRecord(
+  key: string,
+): Promise<IdempotencyRecord | null> {
+  const store = await ensureStore();
+  return store.idempotencyRecords.find((r) => r.key === key) ?? null;
+}
+
+export async function upsertIdempotencyRecord(
+  record: IdempotencyRecord,
+): Promise<IdempotencyRecord> {
+  const store = await ensureStore();
+  const idx = store.idempotencyRecords.findIndex((r) => r.key === record.key);
+  const copy = structuredClone(record);
+  if (idx >= 0) {
+    store.idempotencyRecords[idx] = copy;
+  } else {
+    store.idempotencyRecords.unshift(copy);
+  }
+  if (store.idempotencyRecords.length > 250) {
+    store.idempotencyRecords = store.idempotencyRecords.slice(0, 250);
+  }
+  await saveStore(store);
+  return copy;
+}
+
+export async function markIdempotencyRolledBack(runId: string): Promise<number> {
+  const store = await ensureStore();
+  let updated = 0;
+  for (const rec of store.idempotencyRecords) {
+    if (rec.runId === runId && !rec.rolledBack) {
+      rec.rolledBack = true;
+      updated += 1;
+    }
+  }
+  if (updated > 0) {
+    await saveStore(store);
+  }
+  return updated;
+}
+
+export async function deleteIdempotencyRecordsForRun(
+  runId: string,
+): Promise<number> {
+  const store = await ensureStore();
+  const before = store.idempotencyRecords.length;
+  store.idempotencyRecords = store.idempotencyRecords.filter(
+    (r) => r.runId !== runId,
+  );
+  const removed = before - store.idempotencyRecords.length;
+  if (removed > 0) {
+    await saveStore(store);
+  }
+  return removed;
+}
+
+export async function listRecoveryDiagnoses(): Promise<RootCauseDiagnosis[]> {
+  const store = await ensureStore();
+  return store.recoveryDiagnoses;
+}
+
+export async function recordPersistedDiagnosis(
+  diagnosis: RootCauseDiagnosis,
+): Promise<RootCauseDiagnosis> {
+  const store = await ensureStore();
+  const idx = store.recoveryDiagnoses.findIndex((d) => d.id === diagnosis.id);
+  const copy = structuredClone(diagnosis);
+  if (idx >= 0) {
+    store.recoveryDiagnoses[idx] = copy;
+  } else {
+    store.recoveryDiagnoses.unshift(copy);
+  }
+  if (store.recoveryDiagnoses.length > 80) {
+    store.recoveryDiagnoses = store.recoveryDiagnoses.slice(0, 80);
+  }
+  await saveStore(store);
+  return copy;
+}
+
+export async function deleteRecoveryDiagnosis(id: string): Promise<boolean> {
+  const store = await ensureStore();
+  const next = store.recoveryDiagnoses.filter((d) => d.id !== id);
+  if (next.length === store.recoveryDiagnoses.length) return false;
+  store.recoveryDiagnoses = next;
+  await saveStore(store);
+  return true;
+}
+
+
 

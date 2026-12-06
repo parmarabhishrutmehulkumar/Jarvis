@@ -344,7 +344,7 @@ export function evaluateSafeMathExpression(rawExpression: string): number {
 // --- Windows Companion Contract ---
 
 export const WINDOWS_COMPANION_SPEC: WindowsCompanionCapabilitySpec = {
-  protocolVersion: '1.0.0-draft',
+  protocolVersion: '1.1.0',
   status: 'architectural_slot_not_connected',
   transport: 'Local authenticated IPC / loopback WebSocket bridge (pending)',
   supportedPlannedOperations: [
@@ -1886,6 +1886,62 @@ export function buildStarterCapabilities(): CapabilityDefinition[] {
           summary: `Snapshot: ${tasks.length} tasks, ${notes.length} notes, ${docs.length} documents, ${files.length} uploaded files`,
         };
       },
+    },
+
+    // --- Phase 7: On-Demand Policy-Gated Multimodal Screen Understanding ---
+    {
+      name: 'analyze_screen_multimodal',
+      description:
+        'Understands the current Windows screen using structured UI Automation first, plus an authorized on-demand screenshot analyzed server-side with Gemini Vision ONLY when allowScreenCapture AND allowCloudVisualDisclosure policies are enabled. Never streams video.',
+      category: 'windows_companion',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          question: {
+            type: 'string',
+            description: 'What the user wants analyzed or explained on the current screen.',
+            minLength: 2,
+            maxLength: 500,
+          },
+          scope: {
+            type: 'string',
+            enum: ['active_window', 'primary_monitor'],
+            description: 'Capture active window (default) or primary monitor.',
+          },
+        },
+        required: ['question'],
+      },
+      outputDescription: 'Visual + UI Automation analysis or clear policy refusal if capture/cloud disclosure is disabled.',
+      requiredPermissions: ['win_screen_capture'],
+      riskLevel: 'high',
+      availability: () =>
+        getCompanionConnectionFlag() && Boolean(process.env.GEMINI_API_KEY?.trim())
+          ? 'available'
+          : getCompanionConnectionFlag()
+            ? 'unavailable'
+            : 'companion_required',
+      timeoutMs: 25000,
+      mutating: false,
+      cloudExposureSafe: false,
+      requiresApproval: (_args, ctx) => ctx.initiator !== 'direct_user',
+      handler: async (rawArgs, ctx) => {
+        const { defaultCompanionClient } = await import('../companion/client.ts');
+        const question = String(rawArgs.question ?? 'Summarize what is on my screen.').trim();
+        const scope =
+          rawArgs.scope === 'primary_monitor' ? 'primary_monitor' : 'active_window';
+        return defaultCompanionClient.analyzeScreenWithGemini({
+          question,
+          scope,
+          approvalGranted: Boolean(ctx.approvalGranted),
+          signal: ctx.signal,
+        });
+      },
+      verifyResult: async (_args, res) => ({
+        verified: Boolean(res.ok && res.data.analysis),
+        evidence: res.ok
+          ? 'Verified on-demand multimodal screen analysis via Gemini Vision.'
+          : `Multimodal screen analysis blocked or failed (${res.errorCode || 'ERROR'}).`,
+      }),
     },
 
     // --- Documented Future Windows Companion Capability (Unavailable in Web Runtime) ---

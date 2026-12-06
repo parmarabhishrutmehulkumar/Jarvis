@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Callable, Coroutine, Dict, List, Optional
+from typing import Any, Callable, Coroutine, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -60,6 +60,148 @@ class ListWindowsArgs(StrictModel):
     limit: int = Field(default=30, ge=1, le=100)
 
 
+# --- Phase 7 Schemas ---
+
+class ObserveEnvironmentArgs(StrictModel):
+    includeUiTree: bool = Field(default=True)
+    includeOcr: bool = Field(default=False)
+    maxElements: int = Field(default=35, ge=5, le=120)
+
+
+class InspectUiTreeArgs(StrictModel):
+    windowTitle: Optional[str] = Field(default=None, max_length=120)
+    role: Optional[str] = Field(default=None, max_length=60)
+    query: Optional[str] = Field(default=None, max_length=100)
+    maxDepth: int = Field(default=4, ge=1, le=8)
+    limit: int = Field(default=50, ge=5, le=120)
+
+
+class CaptureScreenArgs(StrictModel):
+    scope: Literal["active_window", "full_screen"] = Field(default="active_window")
+    includeOcr: bool = Field(default=True)
+
+
+class OcrScreenArgs(StrictModel):
+    scope: Literal["active_window", "full_screen"] = Field(default="active_window")
+
+
+class FocusWindowArgs(StrictModel):
+    target: str = Field(min_length=1, max_length=140)
+    action: Literal["focus", "minimize", "maximize", "restore", "close"] = Field(default="focus")
+
+
+class UiClickArgs(StrictModel):
+    elementName: Optional[str] = Field(default=None, max_length=120)
+    role: Optional[str] = Field(default=None, max_length=60)
+    automationId: Optional[str] = Field(default=None, max_length=100)
+    windowTitle: Optional[str] = Field(default=None, max_length=140)
+    allowCoordinateFallback: bool = Field(default=False)
+    x: Optional[int] = Field(default=None, ge=0, le=10000)
+    y: Optional[int] = Field(default=None, ge=0, le=10000)
+
+
+class UiTypeArgs(StrictModel):
+    text: str = Field(min_length=1, max_length=2000)
+    elementName: Optional[str] = Field(default=None, max_length=120)
+    automationId: Optional[str] = Field(default=None, max_length=100)
+    windowTitle: Optional[str] = Field(default=None, max_length=140)
+    pressEnter: bool = Field(default=False)
+
+
+class UiScrollArgs(StrictModel):
+    direction: Literal["up", "down", "left", "right"] = Field(default="down")
+    amount: int = Field(default=3, ge=1, le=12)
+    windowTitle: Optional[str] = Field(default=None, max_length=140)
+
+
+class UiShortcutArgs(StrictModel):
+    shortcut: str = Field(min_length=1, max_length=40)
+    windowTitle: Optional[str] = Field(default=None, max_length=140)
+
+
+class BrowserNavigateArgs(StrictModel):
+    url: str = Field(min_length=4, max_length=2048)
+    newTab: bool = Field(default=False)
+
+
+class BrowserSearchArgs(StrictModel):
+    query: str = Field(min_length=1, max_length=200)
+    engine: Literal["duckduckgo", "google"] = Field(default="duckduckgo")
+
+
+class BrowserReadPageArgs(StrictModel):
+    pass
+
+
+class BrowserTabsArgs(StrictModel):
+    action: Literal["list", "switch", "close"] = Field(default="list")
+    tabIndex: Optional[int] = Field(default=None, ge=0, le=50)
+
+
+class BrowserInteractArgs(StrictModel):
+    action: Literal["click", "fill", "select", "prepare_form", "submit"]
+    target: str = Field(min_length=1, max_length=140)
+    value: Optional[str] = Field(default=None, max_length=2000)
+    role: Optional[str] = Field(default=None, max_length=60)
+
+
+class BrowserDownloadArgs(StrictModel):
+    url: str = Field(min_length=4, max_length=2048)
+    filename: Optional[str] = Field(default=None, max_length=120)
+
+
+class SearchFilesArgs(StrictModel):
+    path: str = Field(default="Desktop", min_length=1, max_length=260)
+    query: Optional[str] = Field(default=None, max_length=120)
+    extension: Optional[str] = Field(default=None, max_length=20)
+    maxDepth: int = Field(default=5, ge=1, le=8)
+    limit: int = Field(default=40, ge=1, le=200)
+
+
+class FileMetadataArgs(StrictModel):
+    path: str = Field(min_length=1, max_length=260)
+
+
+class ReadDocumentArgs(StrictModel):
+    path: str = Field(min_length=1, max_length=260)
+    maxChars: int = Field(default=8000, ge=500, le=20000)
+
+
+class WriteFileArgs(StrictModel):
+    path: str = Field(min_length=1, max_length=260)
+    content: str = Field(min_length=1, max_length=500000)
+    overwrite: bool = Field(default=False)
+
+
+class ManageFileArgs(StrictModel):
+    action: Literal["rename", "copy", "move"]
+    sourcePath: str = Field(min_length=1, max_length=260)
+    destinationPath: str = Field(min_length=1, max_length=260)
+
+
+class UndoFileActionArgs(StrictModel):
+    undoId: Optional[str] = Field(default=None, max_length=64)
+
+
+class InspectWorkspaceArgs(StrictModel):
+    path: str = Field(min_length=1, max_length=260)
+
+
+class OpenDevWorkspaceArgs(StrictModel):
+    path: str = Field(min_length=1, max_length=260)
+    ide: str = Field(default="vscode", min_length=1, max_length=60)
+
+
+class ReadDevLogsArgs(StrictModel):
+    path: str = Field(min_length=1, max_length=260)
+    maxLines: int = Field(default=60, ge=10, le=200)
+
+
+class RunDevPresetArgs(StrictModel):
+    path: str = Field(min_length=1, max_length=260)
+    preset: Literal["list_scripts", "git_status", "npm_test", "npm_build", "tsc_check", "pytest_check"]
+
+
 @dataclass
 class CompanionCapabilitySpec:
     name: str
@@ -74,3 +216,6 @@ class CompanionCapabilitySpec:
     args_model: type[BaseModel]
     input_schema: Dict[str, Any]
     handler: Callable[[Dict[str, Any]], Coroutine[Any, Any, Dict[str, Any]]] = field(repr=False)
+    handler_with_ctx: Optional[Callable[[Dict[str, Any], bool], Coroutine[Any, Any, Dict[str, Any]]]] = field(
+        default=None, repr=False
+    )

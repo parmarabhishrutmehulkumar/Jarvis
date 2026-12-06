@@ -67,6 +67,10 @@ export function CoreOverlay() {
     lastError,
     dismissError,
     capabilities,
+    companionStatus,
+    companionEnvironment,
+    companionApprovals,
+    resolveCompanionApproval,
   } = useAssistant();
 
   const [input, setInput] = useState('');
@@ -74,6 +78,7 @@ export function CoreOverlay() {
   const docInputRef = useRef<HTMLInputElement | null>(null);
 
   const pendingApprovalRun = agentRuns.find((r) => r.state === 'AWAITING_APPROVAL');
+  const pendingCompanionApproval = companionApprovals[0] ?? null;
 
   const profile = STATE_PROFILES[state];
   const activeModel =
@@ -128,6 +133,11 @@ export function CoreOverlay() {
         <p className="mt-1.5 text-xs text-zinc-400 max-w-md truncate">
           {stateReason}
         </p>
+        {companionStatus?.connected && companionEnvironment?.activeWindow?.title && (
+          <p className="mt-1 text-[11px] font-mono text-zinc-500 max-w-md truncate">
+            Active Window: {companionEnvironment.activeWindow.title}
+          </p>
+        )}
       </div>
 
       {/* Bottom command dock */}
@@ -171,6 +181,47 @@ export function CoreOverlay() {
                 className="px-2.5 py-1.5 rounded-lg text-zinc-400 hover:text-white transition-colors cursor-pointer"
               >
                 Inspect
+              </button>
+            </div>
+          </div>
+        )}
+
+        {pendingCompanionApproval && (
+          <div
+            role="region"
+            aria-label="Pending Windows Companion approval"
+            className="pointer-events-auto flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3 rounded-xl bg-zinc-950/96 border border-white/25 text-xs text-zinc-200"
+          >
+            <div className="flex items-start gap-2.5 min-w-0">
+              <ShieldAlert className="w-4 h-4 text-white shrink-0 mt-0.5" aria-hidden="true" />
+              <div className="min-w-0">
+                <div className="font-mono text-[11px] uppercase tracking-wider text-white">
+                  Companion Approval · {pendingCompanionApproval.toolName}
+                </div>
+                <div className="text-zinc-400 truncate mt-0.5">
+                  {pendingCompanionApproval.reason}
+                </div>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() =>
+                  void resolveCompanionApproval(pendingCompanionApproval.approvalId, true)
+                }
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-white text-black font-medium hover:bg-zinc-200 transition-colors cursor-pointer"
+              >
+                <Check className="w-3.5 h-3.5" />
+                <span>Approve</span>
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  void resolveCompanionApproval(pendingCompanionApproval.approvalId, false)
+                }
+                className="px-3 py-1.5 rounded-lg border border-white/20 text-zinc-300 hover:text-white hover:border-white/40 transition-colors cursor-pointer"
+              >
+                Reject
               </button>
             </div>
           </div>

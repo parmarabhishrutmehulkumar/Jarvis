@@ -18,29 +18,57 @@ import {
 } from '../memory/engine.ts';
 import { extractLongTermMemoriesFromTurn } from '../memory/extractor.ts';
 import {
-  getAgentRun,
-  getSettings,
+  getExecutionCheckpoint,
   listAgentRuns,
   listMemories,
   listNotes,
   listTasks,
   listUploadedFiles,
+  getAgentRun,
+  markIdempotencyRolledBack,
+  recordPersistedDiagnosis,
   type StoredMemory,
   type StoredTask,
   upsertAgentRun,
+  upsertExecutionCheckpoint,
 } from '../storage.ts';
+import { defaultCompanionClient } from '../companion/client.ts';
+import { getDynamicSkill, upsertCapabilityGap } from '../storage.ts';
+import {
+  approveDynamicSkill,
+  composeOrGenerateAndStageSkill,
+  recordAndAnalyzeCapabilityGap,
+  rejectDynamicSkill,
+} from '../skills/manager.ts';
+import { probeSandboxAvailability } from '../skills/sandbox.ts';
+import { verifySkillApprovalIntegrity } from '../skills/validator.ts';
+import {
+  diagnoseFailure,
+  selectAlternativeCapability,
+} from '../recovery/classifier.ts';
+import {
+  computeExponentialBackoffMs,
+  defaultServiceHealthMonitor,
+} from '../recovery/health.ts';
+import type {
+  ExecutionCheckpoint,
+  PartialCompletionReport,
+  RecoveryActionRecord,
+  RootCauseDiagnosis,
+} from '../recovery/types.ts';
 import { AGENT_LIMITS, validateToolArguments } from './permissions.ts';
 import {
   CapabilityRegistry,
+  computeActionIdempotencyKey,
   defaultCapabilityRegistry,
   type GovernedExecutionResult,
 } from './registry.ts';
 import type {
   AgentExecutionRun,
   AgentPlanStep,
-  AgentRunArtifact,
   AgentTaskState,
   AgentToolObservation,
+  CompanionEnvironmentSnapshot,
   ToolMutationTarget,
 } from './types.ts';
 
@@ -81,10 +109,12 @@ interface PlannedStepInput {
 }
 
 interface PlannerJsonResponse {
-  mode: 'conversation' | 'agent_plan';
+  mode: 'conversation' | 'agent_plan' | 'capability_gap';
   goalSummary?: string;
   steps?: PlannedStepInput[];
   directReason?: string;
+  gapSummary?: string;
+  preferWorkflow?: boolean;
 }
 
 const activeRunControllers = new Map<string, AbortController>();
@@ -115,6 +145,7 @@ export function classifyObjectiveIntent(params: {
   prompt: string;
   hasActiveOrRecentAgentRun: boolean;
   hasOpenTasks: boolean;
+  companionConnected?: boolean;
 }): {
   actionable: boolean;
   reason: string;
@@ -123,14 +154,25 @@ export function classifyObjectiveIntent(params: {
   const p = params.prompt.trim();
   const lower = p.toLowerCase();
 
-  // Explicit Windows OS / Companion directive detection
+  // Explicit Windows OS / Companion / GUI / Browser / Dev Workspace / Screen Awareness directive detection
   const windowsPattern =
-    /\b(open|launch|start|close|kill|minimize|maximize|check|list|discover|show|what(?:'s| is))\s+(?:the\s+)?(notepad|chrome|edge|firefox|explorer|vscode|vs code|calculator|powershell|cmd|terminal|outlook|excel|word|spotify|vlc|discord|steam|windows app|installed apps|running apps|running processes|active window|current window|foreground window|open windows|windows)\b|\b(create|make|list|show|open)\s+(?:a\s+|an\s+|the\s+)?(?:new\s+)?(?:folder|directory|files?)\b.*\b(desktop|documents|downloads|explorer)\b|\b(desktop|documents|downloads)[\\/][^\s]+\b|\b(cpu|ram|memory|battery|disk space|storage|system metrics)\b.*\b(usage|percent|status|pc|laptop|computer|windows|system)\b|\bopen\s+(?:the\s+)?(?:website|url|link)?\s*(?:https?:\/\/|[a-z0-9-]+\.(?:com|org|dev|io|net|edu|gov))\b|\b(on my windows|windows desktop|local c:\\|c:\\users|run powershell|execute bash|run shell command|control my pc|on my laptop|on my computer)\b/i;
+    /\b(open|launch|start|close|kill|minimize|maximize|focus|switch to|check|list|discover|show|what(?:'s| is)|summarize|read|inspect|capture)\s+(?:the\s+)?(notepad|chrome|edge|firefox|explorer|vscode|vs code|calculator|powershell|cmd|terminal|outlook|excel|word|spotify|vlc|discord|steam|windows app|installed apps|running apps|running processes|active window|current window|foreground window|open windows|windows|screen|display|my screen|current screen|ui tree|ui elements|accessibility tree)\b|\b(what is (?:currently )?(?:displayed )?on my screen|summarize (?:what is )?(?:currently )?(?:displayed )?on my screen|on my screen|take a screenshot|capture screen|read screen|ocr screen)\b|\b(click|press|type into|scroll (?:up|down)|press shortcut|keyboard shortcut|focus window|bring .* to front)\b|\b(playwright|browser tab|switch tab|open url|navigate to|fill form|download .* file)\b|\b(create|make|list|show|open|search|find|read|write|rename|copy|move|organize|undo)\s+(?:a\s+|an\s+|the\s+|my\s+)?(?:new\s+)?(?:folder|directory|files?|docx|xlsx|pdf|spreadsheet|config(?:uration)? file|error logs?|dev logs?|project)\b|\b(desktop|documents|downloads)[\\/][^\s]+\b|\b(cpu|ram|memory|battery|disk space|storage|system metrics)\b.*\b(usage|percent|status|pc|laptop|computer|windows|system)\b|\bopen\s+(?:the\s+)?(?:website|url|link)?\s*(?:https?:\/\/|[a-z0-9-]+\.(?:com|org|dev|io|net|edu|gov))\b|\b(on my windows|windows desktop|local c:\\|c:\\users|run powershell|execute bash|run shell command|control my pc|on my laptop|on my computer)\b|\b(open my .* project|find its config|configuration file|show me the errors|dev workspace|npm test|tsc check|pytest|git status)\b/i;
   if (windowsPattern.test(p)) {
     return {
       actionable: true,
-      reason: 'Windows OS / local companion directive requires live capability check',
+      reason: 'Windows Companion / local environment / browser / workspace directive requires live capability check',
       involvesWindowsCompanion: true,
+    };
+  }
+
+  // Contextual follow-up referencing local files/documents/projects discussed earlier when companion is connected
+  const contextualLocalFollowUp =
+    /\b(open the document we were (?:just )?discussing|that document|that project|its configuration|its config|show me the errors|undo that file|rename it|move it)\b/i;
+  if (contextualLocalFollowUp.test(lower) && (params.hasActiveOrRecentAgentRun || params.companionConnected)) {
+    return {
+      actionable: true,
+      reason: 'Contextual follow-up referencing recent local project, file, or workspace document',
+      involvesWindowsCompanion: Boolean(params.companionConnected),
     };
   }
 
@@ -157,6 +199,7 @@ export function classifyObjectiveIntent(params: {
     /\b(delete|remove)\s+(?:the\s+)?(task|note|memory)\b/i,
     /\b(note banao|task banao|task add|note add|hisab|calculate kar|file padh|document banao|lakhi de|task complete kar|note lakh|mahiti sodh)\b/i,
     /\b(and then|after that|step 1|step 2|first .* then|uske baad|pachhi)\b/i,
+    /\b(reusable workflow|compose a workflow|create a skill|acquire capability|every time i ask|automate this workflow)\b/i,
   ];
 
   if (strongActionPatterns.some((re) => re.test(p))) {
@@ -197,6 +240,21 @@ function extractFirstJsonObject(raw: string): string | null {
   return candidate.slice(start, end + 1);
 }
 
+async function sleepWithAbortMs(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted || ms <= 0) return;
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 async function callStructuredTextModel(params: {
   provider: ProviderId;
   geminiModel: string;
@@ -232,63 +290,115 @@ async function callStructuredTextModel(params: {
   }
 
   let lastErr: Error | null = null;
-  for (const cand of candidates) {
-    if (params.signal.aborted) {
-      throw new Error('Request cancelled.');
-    }
-    try {
-      if (cand.provider === 'gemini') {
-        const ai = getGeminiClient();
-        if (!ai) throw new Error('GEMINI_API_KEY not configured.');
-        const resp = await ai.models.generateContent({
-          model: cand.model,
-          contents: params.userPrompt,
-          config: {
-            systemInstruction: params.systemInstruction,
-            abortSignal: params.signal,
-            thinkingConfig:
-              cand.model === 'gemini-3.1-flash-lite'
-                ? { thinkingLevel: ThinkingLevel.MINIMAL }
-                : { thinkingLevel: ThinkingLevel.LOW },
-          },
-        });
-        return {
-          text: (resp.text ?? '').trim(),
-          provider: 'gemini',
-          model: cand.model,
-          usage: {
-            promptTokens: resp.usageMetadata?.promptTokenCount ?? 0,
-            completionTokens: resp.usageMetadata?.candidatesTokenCount ?? 0,
-            totalTokens: resp.usageMetadata?.totalTokenCount ?? 0,
-          },
-        };
-      } else {
-        const groq = getGroqClient();
-        if (!groq) throw new Error('GROQ_API_KEY not configured.');
-        const resp = await groq.chat.completions.create(
-          {
-            model: cand.model,
-            messages: [
-              { role: 'system', content: params.systemInstruction },
-              { role: 'user', content: params.userPrompt },
-            ],
-            temperature: 0.2,
-          },
-          { signal: params.signal },
+  for (let cIdx = 0; cIdx < candidates.length; cIdx++) {
+    const cand = candidates[cIdx];
+    const circuitCheck = defaultServiceHealthMonitor.canExecute(cand.provider);
+    if (!circuitCheck.allowed) {
+      lastErr = new Error(
+        `Circuit breaker ${circuitCheck.state} for ${cand.provider}.`,
+      );
+      if (cIdx + 1 < candidates.length) {
+        defaultServiceHealthMonitor.emitEvent(
+          'provider_failover',
+          `Orchestrator skipped ${cand.provider} (circuit ${circuitCheck.state}) -> ${candidates[cIdx + 1].provider}.`,
+          { serviceId: cand.provider },
         );
-        return {
-          text: (resp.choices?.[0]?.message?.content ?? '').trim(),
-          provider: 'groq',
-          model: cand.model,
-          usage: {
-            promptTokens: resp.usage?.prompt_tokens ?? 0,
-            completionTokens: resp.usage?.completion_tokens ?? 0,
-            totalTokens: resp.usage?.total_tokens ?? 0,
-          },
-        };
       }
-    } catch (err) {
-      lastErr = err instanceof Error ? err : new Error(String(err));
+      continue;
+    }
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (params.signal.aborted) {
+        throw new Error('Request cancelled.');
+      }
+      try {
+        if (cand.provider === 'gemini') {
+          const ai = getGeminiClient();
+          if (!ai) throw new Error('GEMINI_API_KEY not configured.');
+          const resp = await ai.models.generateContent({
+            model: cand.model,
+            contents: params.userPrompt,
+            config: {
+              systemInstruction: params.systemInstruction,
+              abortSignal: params.signal,
+              thinkingConfig:
+                cand.model === 'gemini-3.1-flash-lite'
+                  ? { thinkingLevel: ThinkingLevel.MINIMAL }
+                  : { thinkingLevel: ThinkingLevel.LOW },
+            },
+          });
+          defaultServiceHealthMonitor.recordSuccess('gemini');
+          return {
+            text: (resp.text ?? '').trim(),
+            provider: 'gemini',
+            model: cand.model,
+            usage: {
+              promptTokens: resp.usageMetadata?.promptTokenCount ?? 0,
+              completionTokens: resp.usageMetadata?.candidatesTokenCount ?? 0,
+              totalTokens: resp.usageMetadata?.totalTokenCount ?? 0,
+            },
+          };
+        } else {
+          const groq = getGroqClient();
+          if (!groq) throw new Error('GROQ_API_KEY not configured.');
+          const resp = await groq.chat.completions.create(
+            {
+              model: cand.model,
+              messages: [
+                { role: 'system', content: params.systemInstruction },
+                { role: 'user', content: params.userPrompt },
+              ],
+              temperature: 0.2,
+            },
+            { signal: params.signal },
+          );
+          defaultServiceHealthMonitor.recordSuccess('groq');
+          return {
+            text: (resp.choices?.[0]?.message?.content ?? '').trim(),
+            provider: 'groq',
+            model: cand.model,
+            usage: {
+              promptTokens: resp.usage?.prompt_tokens ?? 0,
+              completionTokens: resp.usage?.completion_tokens ?? 0,
+              totalTokens: resp.usage?.total_tokens ?? 0,
+            },
+          };
+        }
+      } catch (err) {
+        lastErr = err instanceof Error ? err : new Error(String(err));
+        if (params.signal.aborted) {
+          throw lastErr;
+        }
+        const diag = diagnoseFailure({
+          error: err,
+          message: lastErr.message,
+          component: 'orchestrator',
+          capabilityOrService: cand.provider,
+        });
+        defaultServiceHealthMonitor.recordFailure(cand.provider, diag);
+
+        if (diag.retryable && attempt === 0) {
+          const delayMs = computeExponentialBackoffMs(0, {
+            baseMs: 400,
+            maxMs: 2500,
+          });
+          defaultServiceHealthMonitor.emitEvent(
+            'retry_backoff',
+            `Orchestrator model call retry on ${cand.provider} in ${delayMs}ms (${diag.category}).`,
+            { serviceId: cand.provider },
+          );
+          await sleepWithAbortMs(delayMs, params.signal);
+          continue;
+        }
+        if (cIdx + 1 < candidates.length) {
+          defaultServiceHealthMonitor.emitEvent(
+            'provider_failover',
+            `Orchestrator model failover from ${cand.provider} to ${candidates[cIdx + 1].provider}.`,
+            { serviceId: cand.provider },
+          );
+        }
+        break;
+      }
     }
   }
   throw lastErr ?? new Error('No AI provider available for orchestration.');
@@ -464,12 +574,20 @@ export async function generateExecutionPlan(params: {
     'Rules:',
     '1. Only choose tools that exist verbatim in the Capability Registry.',
     '2. Never invent tools or simulate unavailable capabilities (such as windows_companion_action when availability=companion_required, or raw cmd/powershell execution).',
-    '3. If live Windows Companion tools (win_*) ARE listed as available, chain multi-step local tasks cleanly (for example: create Desktop folder via win_create_folder, then open it via win_open_path with path="{{step_0.path}}" and dependsOn:[0]).',
+    '3. If live Windows Companion tools (win_*) ARE listed as available:',
+    '   - Follow Observe -> Act -> Verify: inspect structured Windows environment (win_observe_environment / win_inspect_ui_tree) before GUI clicks/types, or search/inspect workspace (win_search_files / win_inspect_workspace) before opening configs/logs.',
+    '   - Prefer structured UI Automation (win_ui_click, win_ui_type, win_focus_window, win_ui_scroll, win_ui_shortcut) over coordinate guesses.',
+    '   - For screen understanding, prefer structured UIA observation + local OCR first; use analyze_screen_multimodal ONLY when visual understanding is genuinely needed.',
+    '   - For web/browser workflows, use win_browser_* tools (navigate, search, read_page, interact, tabs, download).',
+    '   - Resolve contextual references ("the document we were just discussing", "my restaurant project", "its config", "the errors") using Recent Agent Runs, Active Entities, Memory, and Windows Detected Workspaces in Workspace Snapshot.',
+    '   - Chain multi-step dependencies cleanly using "dependsOn":[K] and "{{step_K.path}}" / "{{step_K.result}}".',
     '4. If the user asks a pure conversational/explanatory question requiring NO workspace tools, return {"mode":"conversation","directReason":"..."}.',
-    '5. Otherwise return {"mode":"agent_plan","goalSummary":"...","steps":[{"title":"...","description":"...","toolName":"...","args":{...},"dependsOn":[]}]}.',
-    `6. Keep plans minimal and focused (at most ${AGENT_LIMITS.MAX_PLAN_STEPS} steps).`,
-    '7. For multi-step dependencies where step N needs an output from step K (0-indexed), set "dependsOn":[K] and reference {{step_K.result}} or {{step_K.item.id}} or {{step_K.path}} in args.',
-    '8. Never fabricate values or results.',
+    '5. If an active reusable workflow or skill (wf_* or skill_*) in the registry matches the objective, prefer invoking it directly in agent_plan.',
+    '6. If the request is genuinely actionable/computational/automation-oriented and NO registered capability can fulfill it (and it is not simply a disconnected Windows Companion capability), return {"mode":"capability_gap","gapSummary":"...","preferWorkflow":true|false}.',
+    '7. Otherwise return {"mode":"agent_plan","goalSummary":"...","steps":[{"title":"...","description":"...","toolName":"...","args":{...},"dependsOn":[]}]}.',
+    `8. Keep plans minimal and focused (at most ${AGENT_LIMITS.MAX_PLAN_STEPS} steps).`,
+    '9. For multi-step dependencies where step N needs an output from step K (0-indexed), set "dependsOn":[K] and reference {{step_K.result}} or {{step_K.item.id}} or {{step_K.path}} in args.',
+    '10. Never fabricate values or results.',
     '',
     '[Dynamic Capability Registry]',
     catalog,
@@ -533,12 +651,18 @@ async function generateRecoveryReplan(params: {
   const completedObs = params.run.observations
     .map((o) => `- ${o.toolName} (${o.ok ? 'ok' : 'fail'}): ${o.summary}`)
     .join('\n');
+  const liveEnv = defaultCompanionClient.isConnected()
+    ? defaultCompanionClient.getLastEnvironment()
+    : null;
+  const envSummary = liveEnv
+    ? `Active Window: ${liveEnv.activeWindow ? `${liveEnv.activeWindow.title} (${liveEnv.activeWindow.processName || 'app'})` : 'none'}; Open Windows (${liveEnv.openWindows.length}): ${liveEnv.openWindows.slice(0, 6).map((w) => w.title).join(' | ')}`
+    : 'No live desktop environment snapshot.';
 
   const systemInstruction = [
     'You are the PROJECT X Bounded Error Recovery Planner.',
     'A plan step failed. Decide whether an alternative valid registered tool or corrected arguments can recover the objective, OR return {"recoverable":false,"steps":[]}.',
     'Output ONLY valid JSON: {"recoverable":true|false,"steps":[{"title":"...","description":"...","toolName":"...","args":{...},"dependsOn":[]}]}.',
-    'Never invent tools. Never retry an unavailable capability like windows_companion_action.',
+    'Never invent tools. Never repeat the exact same failed action+arguments. Never retry an unavailable capability like windows_companion_action or a disabled privacy policy.',
     '',
     '[Capability Registry]',
     catalog,
@@ -548,6 +672,7 @@ async function generateRecoveryReplan(params: {
     `Objective: ${params.run.objective}`,
     `Failed Step: ${params.failedStep.toolName} with args ${JSON.stringify(params.failedStep.args)}`,
     `Error: ${params.failureMessage}`,
+    `Current Desktop State: ${envSummary}`,
     `Prior Observations:\n${completedObs || 'none'}`,
   ].join('\n\n');
 
@@ -712,6 +837,143 @@ async function persistRunProgress(
   callbacks?.onRunUpdate?.(structuredClone(run));
 }
 
+function sanitizeStepOutputForPersistence(
+  data: Record<string, unknown>,
+): Record<string, unknown> {
+  if (!('imageBase64' in data)) return data;
+  const copy = { ...data };
+  if (typeof copy.imageBase64 === 'string') {
+    copy.imageCaptured = true;
+    copy.imageByteEstimate = Math.round((copy.imageBase64.length * 3) / 4);
+    delete copy.imageBase64;
+  }
+  return copy;
+}
+
+function summarizeEnvSnapshot(env: CompanionEnvironmentSnapshot | null): string | null {
+  if (!env) return null;
+  const active = env.activeWindow
+    ? `${env.activeWindow.title} (${env.activeWindow.processName || 'app'})`
+    : 'none';
+  return `Active: ${active} | Open windows: ${env.openWindows.length} | UI elements: ${env.interactiveElements.length}`;
+}
+
+function recordRecoveryAction(
+  run: AgentExecutionRun,
+  action: Omit<RecoveryActionRecord, 'id' | 'timestamp'>,
+): void {
+  if (!Array.isArray(run.recoveryActions)) {
+    run.recoveryActions = [];
+  }
+  run.recoveryActions.push({
+    id: crypto.randomUUID(),
+    timestamp: new Date().toISOString(),
+    ...action,
+  });
+}
+
+async function saveRunCheckpoint(
+  run: AgentExecutionRun,
+  resumable: boolean,
+): Promise<ExecutionCheckpoint> {
+  const checkpointId = run.checkpointId || `chk_${run.id.slice(0, 12)}`;
+  const checkpoint: ExecutionCheckpoint = {
+    checkpointId,
+    runId: run.id,
+    sessionId: run.sessionId,
+    objective: run.objective,
+    state: run.state,
+    completedStepIds: run.plan
+      .filter((s) => s.status === 'verified')
+      .map((s) => s.stepId),
+    nextStepIndex: run.currentStepIndex,
+    idempotencyKeys: run.plan
+      .map((s) => s.idempotencyKey)
+      .filter((k): k is string => Boolean(k)),
+    artifactCount: run.artifacts.length,
+    updatedAt: new Date().toISOString(),
+    resumable,
+    lastError: run.error,
+  };
+  run.checkpointId = checkpointId;
+  await upsertExecutionCheckpoint(checkpoint);
+  defaultServiceHealthMonitor.emitEvent(
+    'checkpoint_saved',
+    `Saved checkpoint (${checkpoint.completedStepIds.length}/${run.plan.length} verified, resumable=${resumable}).`,
+    {
+      runId: run.id,
+      sessionId: run.sessionId,
+      metadata: {
+        checkpointId,
+        completedSteps: checkpoint.completedStepIds.length,
+        resumable,
+      },
+    },
+  );
+  return checkpoint;
+}
+
+async function findPriorProceduralRecovery(
+  failedToolName: string,
+  category: string,
+): Promise<StoredMemory | null> {
+  try {
+    const all = await listMemories();
+    const candidates = all.filter(
+      (m) =>
+        m.memoryType === 'procedural' &&
+        (m.tags.includes('self_healing') || m.tags.includes('recovery')),
+    );
+    if (candidates.length === 0) return null;
+    const ranked = await retrieveRelevantMemories({
+      query: `${failedToolName} ${category} recovery`,
+      memories: candidates,
+      limit: 1,
+      includePrivate: false,
+      semanticSearchEnabled: false,
+    });
+    return ranked.results[0]?.memory ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function persistProceduralRecoveryStrategy(
+  run: AgentExecutionRun,
+): Promise<void> {
+  const actions = run.recoveryActions ?? [];
+  if (actions.length === 0) return;
+  const diag = run.diagnosis;
+  const toolTarget = diag?.capabilityOrService || run.plan[0]?.toolName || 'workflow';
+  const cat = diag?.category || 'recovered';
+  const conflictKey = `recovery:${toolTarget}:${cat}`;
+  const strategies = Array.from(new Set(actions.map((a) => a.strategy))).join(', ');
+
+  await upsertMemoryIntelligently({
+    title: `Recovery Pattern: ${toolTarget} (${cat})`,
+    content: `Verified recovery for ${toolTarget} after ${cat}: applied ${strategies}. Outcome: ${(run.finalSummary || '').slice(0, 220)}`,
+    category: 'procedure',
+    memoryType: 'procedural',
+    conflictKey,
+    tags: ['self_healing', 'recovery', toolTarget, cat],
+    confidence: 'confirmed',
+    certaintyScore: 0.94,
+    importance: 4,
+    source: 'auto_extracted',
+  });
+
+  defaultServiceHealthMonitor.emitEvent(
+    'recovery_memory_saved',
+    `Stored verified procedural recovery strategy for "${toolTarget}" (${cat}).`,
+    {
+      runId: run.id,
+      sessionId: run.sessionId,
+      serviceId: toolTarget,
+      metadata: { conflictKey, strategies },
+    },
+  );
+}
+
 async function runStepLoop(params: {
   run: AgentExecutionRun;
   registry: CapabilityRegistry;
@@ -722,12 +984,17 @@ async function runStepLoop(params: {
   const { run, registry, signal, callbacks } = params;
   const startedMs = Date.now();
   let toolCallsUsed = run.observations.length;
+  const failedActionSignatures = new Set<string>();
+  const attemptedTools = new Set<string>(
+    run.observations.filter((o) => !o.ok).map((o) => o.toolName),
+  );
 
   const checkCancelled = async (): Promise<boolean> => {
     if (signal.aborted || cancelledRunIds.has(run.id)) {
       run.state = 'CANCELLED';
       run.completedAt = new Date().toISOString();
       run.finalSummary = 'Execution cancelled by user before completion.';
+      await saveRunCheckpoint(run, true);
       await persistRunProgress(run, callbacks);
       return true;
     }
@@ -741,18 +1008,25 @@ async function runStepLoop(params: {
       run.state = 'FAILED';
       run.error = `Execution step budget exceeded (${AGENT_LIMITS.MAX_TOOL_CALLS_PER_RUN} tool calls).`;
       run.completedAt = new Date().toISOString();
+      await saveRunCheckpoint(run, false);
       await persistRunProgress(run, callbacks);
       return run;
     }
 
     const step = run.plan[run.currentStepIndex];
-    if (step.status === 'verified' || step.status === 'skipped') {
+    if (
+      step.status === 'verified' ||
+      step.status === 'skipped' ||
+      step.status === 'rolled_back'
+    ) {
       run.currentStepIndex += 1;
       continue;
     }
 
     // Resolve template args & adaptive observation synthesis
-    const completedSteps = run.plan.slice(0, run.currentStepIndex).filter((s) => s.status === 'verified');
+    const completedSteps = run.plan
+      .slice(0, run.currentStepIndex)
+      .filter((s) => s.status === 'verified');
     let effectiveArgs = resolveTemplatePlaceholders(step.args, completedSteps);
     effectiveArgs = await refineStepArgsFromObservations({
       run,
@@ -762,8 +1036,12 @@ async function runStepLoop(params: {
       signal,
     });
     step.args = effectiveArgs;
+    step.idempotencyKey =
+      step.idempotencyKey ??
+      computeActionIdempotencyKey(run.id, step.stepId, step.toolName, step.args);
 
     run.state = 'EXECUTING';
+    run.currentTarget = `${step.toolName}: ${step.title}`;
     step.status = 'running';
     step.startedAt = step.startedAt ?? new Date().toISOString();
     step.attempts += 1;
@@ -779,12 +1057,15 @@ async function runStepLoop(params: {
     callbacks?.onToolCall?.({ name: step.toolName, args: step.args });
 
     const approvalGranted = params.approvedStepId === step.stepId;
+    const actionSig = `${step.toolName}::${JSON.stringify(step.args)}`;
     const governed: GovernedExecutionResult = await registry.executeWithGovernance(
       step.toolName,
       step.args,
       {
         sessionId: run.sessionId,
         runId: run.id,
+        stepId: step.stepId,
+        idempotencyKey: step.idempotencyKey,
         initiator: 'agent_orchestrator',
         signal,
         approvalGranted,
@@ -807,6 +1088,7 @@ async function runStepLoop(params: {
         reason: governed.approvalReason || governed.outcome.summary,
         requestedAt: new Date().toISOString(),
       };
+      await saveRunCheckpoint(run, false);
       await persistRunProgress(run, callbacks);
       callbacks?.onApprovalRequired?.(structuredClone(run));
       return run;
@@ -844,33 +1126,183 @@ async function runStepLoop(params: {
       step.status = 'verified';
       step.completedAt = new Date().toISOString();
       step.outputSummary = governed.outcome.summary;
-      step.outputData = governed.outcome.data;
+      step.outputData = sanitizeStepOutputForPersistence(governed.outcome.data);
       step.verificationEvidence = governed.verification.evidence;
       step.rollbackHandle = governed.outcome.rollbackHandle;
-      collectArtifact(run, step.toolName, governed.outcome.data);
+      if (!governed.idempotencyHit) {
+        collectArtifact(run, step.toolName, step.outputData);
+      }
+
+      // Observe changed desktop state after mutating GUI / browser / workspace calls
+      if (
+        defaultCompanionClient.isConnected() &&
+        (step.toolName.startsWith('win_ui_') ||
+          step.toolName === 'win_focus_window' ||
+          step.toolName === 'win_open_dev_workspace')
+      ) {
+        const refreshed = await defaultCompanionClient.observeEnvironment({
+          includeUiTree: false,
+          includeOcr: false,
+          signal,
+        });
+        run.lastObservationSummary =
+          summarizeEnvSnapshot(refreshed) ?? governed.outcome.summary;
+      } else {
+        run.lastObservationSummary = governed.outcome.summary;
+      }
+
       run.currentStepIndex += 1;
+      await saveRunCheckpoint(run, false);
       await persistRunProgress(run, callbacks);
       continue;
     }
 
-    // Handle bounded retry or replanning
+    // Centralized evidence-based root-cause diagnosis
     const errText = governed.outcome.summary || 'Step execution failed verification.';
-    const isUnavailable = governed.outcome.errorCode === 'CAPABILITY_UNAVAILABLE';
+    const diag: RootCauseDiagnosis = diagnoseFailure({
+      errorCode: governed.outcome.errorCode,
+      message: errText,
+      component: step.toolName.startsWith('win_')
+        ? 'windows_companion'
+        : step.toolName.startsWith('wf_') || step.toolName.startsWith('skill_')
+          ? 'dynamic_skill'
+          : 'capability_registry',
+      capabilityOrService: step.toolName,
+      latencyMs: governed.latencyMs,
+      companionConnected: defaultCompanionClient.isConnected(),
+      osSandboxAvailable: probeSandboxAvailability().osSandboxAvailable,
+      priorObservations: run.observations,
+    });
+    run.diagnosis = diag;
+    await recordPersistedDiagnosis(diag);
+    defaultServiceHealthMonitor.recordDiagnosis(diag, {
+      runId: run.id,
+      sessionId: run.sessionId,
+    });
 
-    if (
-      !isUnavailable &&
-      step.attempts <= AGENT_LIMITS.MAX_TOOL_RETRIES &&
-      governed.outcome.errorCode !== 'INVALID_ARGUMENTS' &&
-      governed.outcome.errorCode !== 'PERMISSION_DENIED'
-    ) {
-      // Retry step once before replanning
+    failedActionSignatures.add(actionSig);
+    attemptedTools.add(step.toolName);
+
+    // Consult procedural recovery memory for matching verified recovery heuristics
+    const priorRecoveryMem = await findPriorProceduralRecovery(
+      step.toolName,
+      diag.category,
+    );
+    if (priorRecoveryMem) {
+      recordRecoveryAction(run, {
+        strategy: 'procedural_memory_reuse',
+        target: priorRecoveryMem.title,
+        succeeded: true,
+        detail: `Matched procedural recovery memory: ${priorRecoveryMem.content.slice(0, 140)}`,
+      });
+    }
+
+    // 1. Bounded retry with exponential backoff (never for deterministic policy/permission/validation blocks)
+    if (diag.retryable && step.attempts <= AGENT_LIMITS.MAX_TOOL_RETRIES) {
+      const backoffMs = computeExponentialBackoffMs(step.attempts - 1, {
+        baseMs: 350,
+        maxMs: 3000,
+      });
+      defaultServiceHealthMonitor.emitEvent(
+        'retry_backoff',
+        `Step "${step.toolName}" failed (${diag.category}); retrying in ${backoffMs}ms (attempt ${step.attempts}/${AGENT_LIMITS.MAX_TOOL_RETRIES + 1}).`,
+        {
+          runId: run.id,
+          sessionId: run.sessionId,
+          serviceId: step.toolName,
+          metadata: { attempt: step.attempts, backoffMs, category: diag.category },
+        },
+      );
+      callbacks?.onLifecycle?.({
+        stage: 'retrying',
+        provider: run.primaryProvider,
+        model: run.model,
+        attempt: step.attempts + 1,
+        detail: `Recovery retry in ${backoffMs} ms (${diag.category})`,
+      });
+      await sleepWithAbortMs(backoffMs, signal);
+      if (await checkCancelled()) return run;
+
+      recordRecoveryAction(run, {
+        strategy: 'bounded_retry_backoff',
+        target: step.toolName,
+        succeeded: true,
+        detail: `Scheduled bounded retry after ${backoffMs}ms backoff (${diag.category}).`,
+      });
       await persistRunProgress(run, callbacks);
       continue;
     }
 
-    if (!isUnavailable && run.replansUsed < run.maxReplans) {
+    // 2. Deterministic alternative registered tool fallback (respecting privacy & policy)
+    const alternative = selectAlternativeCapability({
+      failedToolName: step.toolName,
+      failedArgs: step.args,
+      objective: run.objective,
+      diagnosis: diag,
+      registry,
+      attemptedTools,
+    });
+
+    if (alternative) {
+      step.status = 'failed';
+      step.error = errText;
+      const altStep: AgentPlanStep = {
+        stepId: `step_alt_${run.plan.length}`,
+        index: run.currentStepIndex + 1,
+        title: `Fallback: ${alternative.toolName}`,
+        description: alternative.rationale,
+        toolName: alternative.toolName,
+        args: alternative.args,
+        dependsOn: [],
+        status: 'pending',
+        attempts: 0,
+      };
+      run.plan.splice(run.currentStepIndex + 1, 0, altStep);
+      run.plan.forEach((s, idx) => {
+        s.index = idx;
+      });
+      run.currentStepIndex += 1;
+      recordRecoveryAction(run, {
+        strategy: 'alternative_tool',
+        target: alternative.toolName,
+        succeeded: true,
+        detail: alternative.rationale,
+      });
+      defaultServiceHealthMonitor.emitEvent(
+        'alternative_tool',
+        `Switched from "${step.toolName}" to alternative capability "${alternative.toolName}": ${alternative.rationale}`,
+        {
+          runId: run.id,
+          sessionId: run.sessionId,
+          serviceId: alternative.toolName,
+        },
+      );
+      await saveRunCheckpoint(run, true);
+      await persistRunProgress(run, callbacks);
+      continue;
+    }
+
+    // 3. Controlled dynamic replanning (only when category allows & budget remains)
+    if (
+      diag.recoverableByReplan &&
+      diag.category !== 'auth_or_permission' &&
+      diag.category !== 'sandbox_unavailable' &&
+      diag.category !== 'companion_disconnected' &&
+      diag.category !== 'cancelled' &&
+      governed.outcome.errorCode !== 'CAPABILITY_UNAVAILABLE' &&
+      governed.outcome.errorCode !== 'EMERGENCY_STOP_ACTIVE' &&
+      run.replansUsed < run.maxReplans
+    ) {
       run.state = 'REPLANNING';
       run.replansUsed += 1;
+      if (defaultCompanionClient.isConnected()) {
+        const refreshed = await defaultCompanionClient.observeEnvironment({
+          includeUiTree: true,
+          includeOcr: false,
+          signal,
+        });
+        run.lastObservationSummary = summarizeEnvSnapshot(refreshed) ?? errText;
+      }
       await persistRunProgress(run, callbacks);
 
       const recovery = await generateRecoveryReplan({
@@ -886,7 +1318,11 @@ async function runStepLoop(params: {
         step.error = errText;
         const baseIdx = run.plan.length;
         const replacementSteps: AgentPlanStep[] = recovery
-          .filter((r) => Boolean(registry.get(r.toolName)))
+          .filter((r) => {
+            if (!registry.get(r.toolName)) return false;
+            const candidateSig = `${r.toolName}::${JSON.stringify(r.args ?? {})}`;
+            return !failedActionSignatures.has(candidateSig);
+          })
           .map((r, offset) => ({
             stepId: `step_${baseIdx + offset}`,
             index: baseIdx + offset,
@@ -900,32 +1336,89 @@ async function runStepLoop(params: {
           }));
         if (replacementSteps.length > 0) {
           run.plan.splice(run.currentStepIndex + 1, 0, ...replacementSteps);
-          // Re-index steps sequentially
           run.plan.forEach((s, idx) => {
             s.index = idx;
           });
           run.currentStepIndex += 1;
+          recordRecoveryAction(run, {
+            strategy: 'dynamic_replan',
+            target: replacementSteps.map((s) => s.toolName).join(', '),
+            succeeded: true,
+            detail: `Replanned ${replacementSteps.length} recovery step(s) after ${step.toolName} failure.`,
+          });
+          await saveRunCheckpoint(run, true);
           await persistRunProgress(run, callbacks);
           continue;
         }
       }
     }
 
-    // Unrecoverable step failure
+    // 4. Unrecoverable step failure -> evaluate PARTIAL COMPLETION vs FAILED accurately
     step.status = 'failed';
     step.error = errText;
     step.completedAt = new Date().toISOString();
     step.verificationEvidence = governed.verification.evidence;
-    run.state = 'FAILED';
     run.error = errText;
     run.completedAt = new Date().toISOString();
     run.latencyMs += Date.now() - startedMs;
+
+    const succeededSteps = run.plan.filter((s) => s.status === 'verified');
+    const failedSteps = run.plan.filter(
+      (s) => s.status === 'failed' || s.stepId === step.stepId,
+    );
+
+    await saveRunCheckpoint(run, true);
+
+    if (succeededSteps.length > 0) {
+      run.state = 'PARTIALLY_COMPLETED';
+      const partialReport: PartialCompletionReport = {
+        completedStepCount: succeededSteps.length,
+        failedStepCount: failedSteps.length,
+        totalStepCount: run.plan.length,
+        succeededSteps: succeededSteps.map((s) => `${s.stepId}:${s.toolName}`),
+        failedSteps: failedSteps.map((s) => `${s.stepId}:${s.toolName}`),
+        resumableCheckpointId: run.checkpointId ?? null,
+      };
+      run.partialCompletion = partialReport;
+      run.finalSummary = [
+        `Partially completed (${succeededSteps.length}/${run.plan.length} verified steps succeeded).`,
+        `Verified: ${succeededSteps.map((s) => `${s.title} (${s.toolName})`).join(', ')}.`,
+        `Failed at ${step.title} (${step.toolName}): ${diag.summary}`,
+        `Saved resumable checkpoint ${run.checkpointId} — you can safely resume without repeating verified steps.`,
+      ].join(' ');
+      recordRecoveryAction(run, {
+        strategy: 'partial_completion',
+        target: step.toolName,
+        succeeded: false,
+        detail: `${succeededSteps.length}/${run.plan.length} verified; stopped cleanly at ${step.stepId}.`,
+      });
+      defaultServiceHealthMonitor.emitEvent(
+        'partial_completion',
+        run.finalSummary,
+        {
+          runId: run.id,
+          sessionId: run.sessionId,
+          serviceId: step.toolName,
+          metadata: {
+            completedStepCount: succeededSteps.length,
+            totalStepCount: run.plan.length,
+            checkpointId: run.checkpointId,
+          },
+        },
+      );
+    } else {
+      run.state = 'FAILED';
+      run.finalSummary = `Execution failed (${diag.category}): ${diag.summary}`;
+    }
+
     await persistRunProgress(run, callbacks);
     return run;
   }
 
   // All steps finished cleanly!
   run.state = 'VERIFYING';
+  run.partialCompletion = null;
+  run.error = null;
   run.verificationSummary = run.observations
     .map((o) => `${o.toolName}: ${o.verificationEvidence}`)
     .join(' | ');
@@ -937,7 +1430,12 @@ async function runStepLoop(params: {
   run.state = 'COMPLETED';
   run.completedAt = new Date().toISOString();
   run.latencyMs += Date.now() - startedMs;
+  await saveRunCheckpoint(run, false);
   await persistRunProgress(run, callbacks);
+
+  if ((run.recoveryActions?.length ?? 0) > 0 || run.replansUsed > 0) {
+    await persistProceduralRecoveryStrategy(run).catch(() => undefined);
+  }
   return run;
 }
 
@@ -970,6 +1468,7 @@ export async function runAgenticObjective(params: {
     prompt: params.objective,
     hasActiveOrRecentAgentRun: recentRuns.length > 0,
     hasOpenTasks: openTasks.length > 0 || params.tasks.length > 0,
+    companionConnected: defaultCompanionClient.isConnected(),
   });
 
   if (!intent.actionable) {
@@ -1013,6 +1512,8 @@ export async function runAgenticObjective(params: {
     replansUsed: 0,
     maxReplans: AGENT_LIMITS.MAX_REPLANS,
     pendingApproval: null,
+    currentTarget: 'Observing workspace & desktop context',
+    lastObservationSummary: null,
     artifacts: [],
     verificationSummary: null,
     finalSummary: null,
@@ -1027,7 +1528,7 @@ export async function runAgenticObjective(params: {
   try {
     await persistRunProgress(run, params.callbacks);
 
-    // 1. Understand objective & Retrieve context (memories, tasks, notes, files, runs)
+    // 1. Understand objective, observe environment & retrieve context
     run.state = 'PLANNING';
     await persistRunProgress(run, params.callbacks);
     params.callbacks?.onLifecycle?.({
@@ -1035,8 +1536,20 @@ export async function runAgenticObjective(params: {
       provider: params.primaryProvider,
       model: activeModel,
       attempt: 1,
-      detail: 'Planning objective with Capability Registry & memory context',
+      detail: 'Observing environment & planning objective',
     });
+
+    const liveWindowsEnv = defaultCompanionClient.isConnected()
+      ? await defaultCompanionClient.observeEnvironment({
+          includeUiTree: true,
+          includeOcr: false,
+          signal: runController.signal,
+        })
+      : null;
+
+    if (liveWindowsEnv) {
+      run.lastObservationSummary = summarizeEnvSnapshot(liveWindowsEnv);
+    }
 
     const observer = new RuntimeEnvironmentObserver(workingMemory.sessionId);
     const [observations, preRetrievedMemories, notes, files] = await Promise.all([
@@ -1086,13 +1599,30 @@ export async function runAgenticObjective(params: {
       )}`,
       recentRuns.length > 0
         ? `Recent Agent Runs: ${JSON.stringify(
-            recentRuns.slice(0, 3).map((r) => ({
+            recentRuns.slice(0, 4).map((r) => ({
               id: r.id,
               objective: r.objective,
               state: r.state,
               artifacts: r.artifacts,
             })),
           )}`
+        : '',
+      liveWindowsEnv
+        ? `Live Windows Environment Observation: ${JSON.stringify({
+            activeWindow: liveWindowsEnv.activeWindow,
+            openWindows: liveWindowsEnv.openWindows.slice(0, 8).map((w) => ({
+              title: w.title,
+              processName: w.processName,
+              handle: w.handle,
+            })),
+            interactiveElements: liveWindowsEnv.interactiveElements.slice(0, 15).map((e) => ({
+              name: e.name,
+              controlType: e.controlType,
+              automationId: e.automationId,
+            })),
+            detectedWorkspaces: liveWindowsEnv.detectedWorkspaces ?? [],
+            authorizedFolders: liveWindowsEnv.authorizedFolders ?? {},
+          })}`
         : '',
     ]
       .filter(Boolean)
@@ -1142,6 +1672,20 @@ export async function runAgenticObjective(params: {
         verificationEvidence: governed.verification.evidence,
         errorCode: governed.outcome.errorCode,
       });
+      const gap = await recordAndAnalyzeCapabilityGap({
+        objective: params.objective,
+        sessionId: workingMemory.sessionId,
+        runId: run.id,
+        failureErrorCode: governed.outcome.errorCode || 'WINDOWS_COMPANION_DISCONNECTED',
+        failureMessage: governed.outcome.summary,
+        registry,
+      });
+      run.capabilityGap = {
+        id: gap.id,
+        category: gap.category,
+        summary: gap.summary,
+        recommendedAction: gap.recommendedAction,
+      };
       run.state = 'FAILED';
       run.error = governed.outcome.summary;
       run.finalSummary =
@@ -1166,6 +1710,98 @@ export async function runAgenticObjective(params: {
     run.primaryProvider = planned.provider;
     run.model = planned.model;
     addUsage(run.usage, planned.usage);
+
+    if (planned.parsed.mode === 'capability_gap') {
+      const anyUntrusted = recentRuns.some((r) =>
+        r.observations.some((o) => Boolean((o as { untrustedContent?: boolean }).untrustedContent)),
+      );
+      const gap = await recordAndAnalyzeCapabilityGap({
+        objective: params.objective,
+        sessionId: workingMemory.sessionId,
+        runId: run.id,
+        failureMessage: planned.parsed.gapSummary,
+        untrustedSource: anyUntrusted,
+        registry,
+      });
+      run.capabilityGap = {
+        id: gap.id,
+        category: gap.category,
+        summary: gap.summary,
+        recommendedAction: gap.recommendedAction,
+      };
+
+      if (
+        gap.category === 'missing_capability' &&
+        (gap.recommendedAction === 'compose_workflow' ||
+          gap.recommendedAction === 'propose_executable_skill')
+      ) {
+        const staged = await composeOrGenerateAndStageSkill({
+          objective: params.objective,
+          preferWorkflow:
+            planned.parsed.preferWorkflow ??
+            gap.recommendedAction === 'compose_workflow',
+          provider: params.primaryProvider,
+          geminiModel: params.geminiModel,
+          groqModel: params.groqModel,
+          enableFallback: params.enableFallback,
+          gapId: gap.id,
+          runId: run.id,
+          registry,
+          signal: runController.signal,
+        });
+        gap.proposedSkillId = staged.skillId;
+        await upsertCapabilityGap(gap);
+        run.capabilityGap.proposedSkillId = staged.skillId;
+        run.proposedSkillId = staged.skillId;
+        run.proposedSkillRecordId = staged.id;
+        run.artifacts.push({
+          kind: 'dynamic_skill',
+          id: staged.id,
+          label: `${staged.skillId} v${staged.version} (${staged.status})`,
+        });
+
+        if (staged.status === 'AWAITING_APPROVAL') {
+          run.state = 'AWAITING_APPROVAL';
+          run.pendingApproval = {
+            stepId: 'skill_acquisition',
+            toolName: staged.skillId,
+            args: { version: staged.version, type: staged.manifest.implementationType },
+            riskLevel: staged.manifest.riskLevel,
+            requiredPermissions: staged.manifest.requiredPermissions,
+            reason: `Proposed new capability "${staged.manifest.name}" (${staged.skillId}) passed static validation and isolated dry-run tests. Approve in Skills or Tasks to activate and resume.`,
+            requestedAt: new Date().toISOString(),
+          };
+          run.finalSummary =
+            `Detected capability gap: ${gap.summary}\n` +
+            `Staged "${staged.manifest.name}" (${staged.skillId} v${staged.version}, ${staged.manifest.implementationType}). ` +
+            `${staged.testEvidence?.summary ?? ''} Awaiting your explicit approval before activation and execution.`;
+          await persistRunProgress(run, params.callbacks);
+          params.callbacks?.onApprovalRequired?.(structuredClone(run));
+          params.callbacks?.onDelta?.(run.finalSummary);
+          return { handledAsAgent: true, run };
+        }
+
+        run.state = 'FAILED';
+        run.error =
+          staged.testEvidence?.summary ||
+          staged.validationReport?.summary ||
+          'Staged skill cannot run without OS sandbox isolation.';
+        run.finalSummary =
+          `Detected capability gap (${gap.summary}). Staged "${staged.skillId}" as ${staged.status}: ${run.error}`;
+        run.completedAt = new Date().toISOString();
+        await persistRunProgress(run, params.callbacks);
+        params.callbacks?.onDelta?.(run.finalSummary);
+        return { handledAsAgent: true, run };
+      }
+
+      run.state = 'FAILED';
+      run.error = gap.summary;
+      run.finalSummary = `${gap.summary} (${gap.rationale})`;
+      run.completedAt = new Date().toISOString();
+      await persistRunProgress(run, params.callbacks);
+      params.callbacks?.onDelta?.(run.finalSummary);
+      return { handledAsAgent: true, run };
+    }
 
     if (
       planned.parsed.mode === 'conversation' ||
@@ -1314,6 +1950,34 @@ export async function approveAgentRun(
     return existing;
   }
 
+  if (
+    existing.pendingApproval.stepId === 'skill_acquisition' &&
+    existing.proposedSkillRecordId
+  ) {
+    const approved = await approveDynamicSkill(existing.proposedSkillRecordId, {
+      approvedBy: 'local_user',
+      activateImmediately: true,
+      registry,
+    });
+    if (!approved.activated) {
+      const updated = structuredClone(existing);
+      updated.state = 'FAILED';
+      updated.pendingApproval = null;
+      updated.error = approved.note;
+      updated.finalSummary = approved.note;
+      updated.completedAt = new Date().toISOString();
+      updated.updatedAt = new Date().toISOString();
+      await upsertAgentRun(updated);
+      return updated;
+    }
+    const resumed = await resumeObjectiveWithApprovedSkill({
+      runId: existing.id,
+      skillIdOrRecordId: approved.skill.id,
+      registry,
+    });
+    return resumed.run ?? existing;
+  }
+
   const controller = new AbortController();
   activeRunControllers.set(runId, controller);
   const approvedStepId = existing.pendingApproval.stepId;
@@ -1344,10 +2008,22 @@ export async function approveAgentRun(
 export async function rejectAgentRun(
   runId: string,
   reason?: string,
+  registry: CapabilityRegistry = defaultCapabilityRegistry,
 ): Promise<AgentExecutionRun | null> {
   const existing = await getAgentRun(runId);
   if (!existing) return null;
   if (existing.state !== 'AWAITING_APPROVAL') return existing;
+
+  if (
+    existing.pendingApproval?.stepId === 'skill_acquisition' &&
+    existing.proposedSkillRecordId
+  ) {
+    await rejectDynamicSkill(
+      existing.proposedSkillRecordId,
+      reason || 'Rejected by user during agent approval gate.',
+      registry,
+    ).catch(() => undefined);
+  }
 
   const updated = structuredClone(existing);
   const step = updated.plan[updated.currentStepIndex];
@@ -1445,7 +2121,226 @@ export async function rollbackAgentRun(
 
   updated.updatedAt = new Date().toISOString();
   await upsertAgentRun(updated);
+  if (count > 0) {
+    await markIdempotencyRolledBack(runId);
+  }
   return { run: updated, rolledBackSteps: count, notes };
 }
 
+/**
+ * Safely resumes an incomplete, partially completed, failed, or cancelled agent run
+ * from its persisted execution checkpoint without re-executing already-verified steps
+ * or bypassing pending user approval gates.
+ */
+export async function resumeAgentRunFromCheckpoint(
+  runId: string,
+  registry: CapabilityRegistry = defaultCapabilityRegistry,
+  callbacks?: AgentOrchestratorCallbacks,
+): Promise<{
+  resumed: boolean;
+  run: AgentExecutionRun | null;
+  error?: string;
+}> {
+  const existing = await getAgentRun(runId);
+  if (!existing) {
+    return { resumed: false, run: null, error: 'Agent run not found.' };
+  }
+
+  if (existing.state === 'AWAITING_APPROVAL') {
+    return {
+      resumed: false,
+      run: existing,
+      error:
+        'Run is paused AWAITING_APPROVAL; explicit user approval is required before resuming.',
+    };
+  }
+
+  if (existing.state === 'COMPLETED') {
+    return { resumed: true, run: existing };
+  }
+
+  const checkpoint = await getExecutionCheckpoint(runId);
+  const updated = structuredClone(existing);
+  cancelledRunIds.delete(runId);
+
+  const firstIncompleteIndex = updated.plan.findIndex(
+    (s) =>
+      s.status !== 'verified' &&
+      s.status !== 'skipped' &&
+      s.status !== 'rolled_back',
+  );
+
+  if (firstIncompleteIndex === -1) {
+    return {
+      resumed: false,
+      run: updated,
+      error: 'No incomplete steps remain to resume in this run.',
+    };
+  }
+
+  for (let i = firstIncompleteIndex; i < updated.plan.length; i++) {
+    const step = updated.plan[i];
+    if (step.status === 'failed' || step.status === 'cancelled' || step.status === 'running') {
+      step.status = 'pending';
+      step.error = undefined;
+      step.completedAt = undefined;
+    }
+    step.idempotencyKey =
+      step.idempotencyKey ??
+      computeActionIdempotencyKey(updated.id, step.stepId, step.toolName, step.args);
+  }
+
+  const verifiedCount = updated.plan.filter((s) => s.status === 'verified').length;
+  updated.currentStepIndex = firstIncompleteIndex;
+  updated.error = null;
+  updated.completedAt = null;
+  updated.state = 'EXECUTING';
+
+  recordRecoveryAction(updated, {
+    strategy: 'checkpoint_resume',
+    target: checkpoint?.checkpointId ?? runId,
+    succeeded: true,
+    detail: `Resumed from step ${firstIncompleteIndex + 1}/${updated.plan.length} (${verifiedCount} verified steps preserved).`,
+  });
+
+  defaultServiceHealthMonitor.emitEvent(
+    'resumed_from_checkpoint',
+    `Resuming run "${updated.objective.slice(0, 60)}" from step ${firstIncompleteIndex + 1}/${updated.plan.length} (${verifiedCount} verified steps preserved).`,
+    {
+      runId: updated.id,
+      sessionId: updated.sessionId,
+      metadata: {
+        checkpointId: checkpoint?.checkpointId ?? null,
+        firstIncompleteIndex,
+        verifiedCount,
+      },
+    },
+  );
+
+  const controller = new AbortController();
+  activeRunControllers.set(updated.id, controller);
+
+  try {
+    const finalRun = await runStepLoop({
+      run: updated,
+      registry,
+      signal: controller.signal,
+      callbacks,
+    });
+    if (finalRun.state === 'COMPLETED') {
+      await recordCompletedTurn({
+        sessionId: finalRun.sessionId,
+        userPrompt: `Resumed from checkpoint: ${finalRun.objective}`,
+        assistantResponse: finalRun.finalSummary || 'Resumed run completed.',
+        source: 'text',
+        toolsUsed: finalRun.observations.map((o) => o.toolName),
+        interrupted: false,
+      });
+    }
+    return { resumed: finalRun.state === 'COMPLETED', run: finalRun };
+  } finally {
+    activeRunControllers.delete(updated.id);
+  }
+}
+
+/**
+ * Resumes a paused agent run using a newly approved & ACTIVE dynamic skill/workflow.
+ * Verifies user approval integrity (SHA-256 hash match) and blocks unapproved or
+ * non-sandboxed executable skills strictly.
+ */
+export async function resumeObjectiveWithApprovedSkill(params: {
+  runId: string;
+  skillIdOrRecordId: string;
+  inputArgs?: Record<string, unknown>;
+  registry?: CapabilityRegistry;
+}): Promise<{
+  resumed: boolean;
+  run: AgentExecutionRun | null;
+  error?: string;
+}> {
+  const registry = params.registry ?? defaultCapabilityRegistry;
+  const run = await getAgentRun(params.runId);
+  if (!run) {
+    return { resumed: false, run: null, error: 'Agent run not found.' };
+  }
+  const skill = await getDynamicSkill(params.skillIdOrRecordId);
+  if (!skill) {
+    return { resumed: false, run, error: 'Dynamic skill not found.' };
+  }
+
+  const integrity = verifySkillApprovalIntegrity(skill);
+  if (!integrity.valid || skill.status !== 'ACTIVE') {
+    return {
+      resumed: false,
+      run,
+      error:
+        integrity.reason ||
+        `Skill "${skill.skillId}" is "${skill.status}" and cannot resume execution.`,
+    };
+  }
+
+  if (!registry.get(skill.skillId)) {
+    return {
+      resumed: false,
+      run,
+      error: `Approved skill "${skill.skillId}" is not registered in CapabilityRegistry (e.g., OS sandbox unavailable).`,
+    };
+  }
+
+  const stepArgs: Record<string, unknown> =
+    params.inputArgs ?? { topic: run.objective.slice(0, 200) };
+  if (
+    skill.manifest.inputSchema.properties.expression &&
+    !('expression' in stepArgs)
+  ) {
+    const mathMatch = run.objective.match(/[\d(][\d+\-*/().\s%]+/);
+    if (mathMatch) stepArgs.expression = mathMatch[0].trim();
+  }
+
+  const updated = structuredClone(run);
+  const step: AgentPlanStep = {
+    stepId: `step_resumed_${updated.plan.length}`,
+    index: updated.plan.length,
+    title: `Execute approved skill ${skill.manifest.name}`,
+    description: skill.manifest.description,
+    toolName: skill.skillId,
+    args: stepArgs,
+    dependsOn: [],
+    status: 'pending',
+    attempts: 0,
+  };
+  updated.plan.push(step);
+  updated.currentStepIndex = updated.plan.length - 1;
+  updated.pendingApproval = null;
+  updated.resumedFromSkillId = skill.skillId;
+  updated.state = 'EXECUTING';
+
+  const controller = new AbortController();
+  activeRunControllers.set(updated.id, controller);
+
+  try {
+    const completedRun = await runStepLoop({
+      run: updated,
+      registry,
+      signal: controller.signal,
+      approvedStepId: step.stepId,
+    });
+    if (completedRun.state === 'COMPLETED') {
+      await recordCompletedTurn({
+        sessionId: completedRun.sessionId,
+        userPrompt: completedRun.objective,
+        assistantResponse:
+          completedRun.finalSummary || `Completed via ${skill.skillId}`,
+        source: 'text',
+        toolsUsed: [skill.skillId],
+        interrupted: false,
+      });
+    }
+    return { resumed: completedRun.state === 'COMPLETED', run: completedRun };
+  } finally {
+    activeRunControllers.delete(updated.id);
+  }
+}
+
 export type { AgentExecutionRun, AgentPlanStep, AgentTaskState };
+

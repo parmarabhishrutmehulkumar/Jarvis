@@ -1,4 +1,10 @@
 #Requires -Version 5.1
+param(
+    [switch]$Minimized = $false,
+    [switch]$NoTray = $false,
+    [switch]$NoWakeWord = $false
+)
+
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
@@ -27,7 +33,16 @@ Get-Content $envFile | ForEach-Object {
     }
 }
 
+if ($NoTray) {
+    [System.Environment]::SetEnvironmentVariable("COMPANION_TRAY_ENABLED", "false", "Process")
+}
+if ($NoWakeWord) {
+    [System.Environment]::SetEnvironmentVariable("COMPANION_WAKE_WORD_ENABLED", "false", "Process")
+}
+
 Write-Host "Starting PROJECT X Secure Windows Companion on http://$($env:COMPANION_HOST):$($env:COMPANION_PORT)..." -ForegroundColor Cyan
-Write-Host "Press Ctrl+C to stop." -ForegroundColor Gray
+if (-not $Minimized) {
+    Write-Host "Press Ctrl+C to stop (or use the System Tray icon menu)." -ForegroundColor Gray
+}
 
 & $venvPython -m app.main

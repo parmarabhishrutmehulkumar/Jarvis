@@ -17,29 +17,92 @@ from .apps import (
     handle_list_running_apps,
 )
 from .browser import handle_open_website
-from .filesystem import handle_create_folder, handle_list_folder, handle_open_path
+from .browser_automation import (
+    BrowserSessionManager,
+    handle_browser_download,
+    handle_browser_interact,
+    handle_browser_navigate,
+    handle_browser_read_page,
+    handle_browser_search,
+    handle_browser_tabs,
+)
+from .environment import (
+    handle_capture_screen,
+    handle_inspect_ui_tree,
+    handle_observe_environment,
+    handle_ocr_screen,
+)
+from .filesystem import (
+    handle_create_folder,
+    handle_file_metadata,
+    handle_list_folder,
+    handle_manage_file,
+    handle_open_path,
+    handle_read_document,
+    handle_search_files,
+    handle_undo_file_action,
+    handle_write_file,
+)
+from .gui_automation import (
+    handle_focus_window,
+    handle_ui_click,
+    handle_ui_scroll,
+    handle_ui_shortcut,
+    handle_ui_type,
+)
 from .schemas import (
     ActiveWindowArgs,
+    BrowserDownloadArgs,
+    BrowserInteractArgs,
+    BrowserNavigateArgs,
+    BrowserReadPageArgs,
+    BrowserSearchArgs,
+    BrowserTabsArgs,
+    CaptureScreenArgs,
     CompanionCapabilitySpec,
     CreateFolderArgs,
     DiscoverAppsArgs,
+    FileMetadataArgs,
+    FocusWindowArgs,
+    InspectUiTreeArgs,
+    InspectWorkspaceArgs,
     IsAppRunningArgs,
     LaunchAppArgs,
     ListFolderArgs,
     ListRunningAppsArgs,
     ListWindowsArgs,
+    ManageFileArgs,
+    ObserveEnvironmentArgs,
+    OcrScreenArgs,
+    OpenDevWorkspaceArgs,
     OpenPathArgs,
     OpenWebsiteArgs,
+    ReadDevLogsArgs,
+    ReadDocumentArgs,
+    RunDevPresetArgs,
+    SearchFilesArgs,
     SystemMetricsArgs,
+    UiClickArgs,
+    UiScrollArgs,
+    UiShortcutArgs,
+    UiTypeArgs,
+    UndoFileActionArgs,
+    WriteFileArgs,
 )
 from .system_info import handle_system_metrics
 from .windows_ui import handle_active_window, handle_list_windows
+from .workspace_dev import (
+    handle_inspect_workspace,
+    handle_open_dev_workspace,
+    handle_read_dev_logs,
+    handle_run_dev_preset,
+)
 
 EventPublisher = Callable[[Dict[str, Any]], Awaitable[None]]
 
 
 class CapabilityRegistry:
-    """Manages all 11 deterministic Windows capabilities, permission overrides, timeouts, cancellation, and SQLite audit logs."""
+    """Manages all Phase 6 & 7 deterministic Windows capabilities, permissions, confirmations, timeouts, and SQLite audit logs."""
 
     def __init__(
         self,
@@ -52,6 +115,7 @@ class CapabilityRegistry:
         self.security = security
         self.audit_db = audit_db
         self._publish_event = publish_event
+        self.browser_manager = BrowserSessionManager(config, security)
         self._specs: Dict[str, CompanionCapabilitySpec] = self._build_specs()
 
     def set_event_publisher(self, publisher: EventPublisher) -> None:
@@ -72,9 +136,10 @@ class CapabilityRegistry:
 
     def _build_specs(self) -> Dict[str, CompanionCapabilitySpec]:
         specs = [
+            # --- Apps & Process Control ---
             CompanionCapabilitySpec(
                 name="win_discover_apps",
-                description="Discover installed Windows applications from the registry, App Paths, Start Menu shortcuts, and approved built-in apps.",
+                description="Discover installed Windows applications from registry, App Paths, Start Menu, and built-in apps.",
                 category="windows",
                 permission="win_apps",
                 risk_level="low",
@@ -95,7 +160,7 @@ class CapabilityRegistry:
             ),
             CompanionCapabilitySpec(
                 name="win_launch_app",
-                description="Launch an approved Windows application by name or alias and verify it started using process telemetry.",
+                description="Launch an approved Windows application and verify it started using process telemetry.",
                 category="windows",
                 permission="win_apps",
                 risk_level="medium",
@@ -107,7 +172,7 @@ class CapabilityRegistry:
                 input_schema={
                     "type": "object",
                     "properties": {
-                        "appName": {"type": "string", "description": "Approved Windows application name (e.g. Notepad, Calculator, Chrome, VS Code)", "minLength": 1, "maxLength": 120},
+                        "appName": {"type": "string", "description": "Approved Windows application name", "minLength": 1, "maxLength": 120},
                     },
                     "required": ["appName"],
                 },
@@ -148,12 +213,13 @@ class CapabilityRegistry:
                 input_schema={
                     "type": "object",
                     "properties": {
-                        "appName": {"type": "string", "description": "Application or process name to check", "minLength": 1, "maxLength": 120},
+                        "appName": {"type": "string", "description": "Application or process name", "minLength": 1, "maxLength": 120},
                     },
                     "required": ["appName"],
                 },
                 handler=lambda args: handle_is_app_running(args, self.config),
             ),
+            # --- Default Browser & Playwright Structured Browser ---
             CompanionCapabilitySpec(
                 name="win_open_website",
                 description="Open an approved HTTPS website in the user's default Windows browser.",
@@ -175,8 +241,131 @@ class CapabilityRegistry:
                 handler=lambda args: handle_open_website(args, self.security),
             ),
             CompanionCapabilitySpec(
+                name="win_browser_navigate",
+                description="Navigate Playwright structured browser to an approved HTTPS URL and extract DOM/accessibility snapshot.",
+                category="windows",
+                permission="win_browser",
+                risk_level="medium",
+                read_only=False,
+                default_enabled=True,
+                default_require_confirmation=False,
+                timeout_seconds=25.0,
+                args_model=BrowserNavigateArgs,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "url": {"type": "string", "description": "Approved HTTPS URL", "minLength": 4, "maxLength": 2048},
+                        "newTab": {"type": "boolean", "description": "Open in a new managed tab"},
+                    },
+                    "required": ["url"],
+                },
+                handler=lambda args: handle_browser_navigate(args, self.browser_manager, self.security, self.audit_db),
+            ),
+            CompanionCapabilitySpec(
+                name="win_browser_search",
+                description="Search the web via approved search engine in managed Playwright browser and extract structured results.",
+                category="windows",
+                permission="win_browser",
+                risk_level="low",
+                read_only=True,
+                default_enabled=True,
+                default_require_confirmation=False,
+                timeout_seconds=25.0,
+                args_model=BrowserSearchArgs,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "Search query", "minLength": 1, "maxLength": 200},
+                        "engine": {"type": "string", "description": "Search engine", "enum": ["duckduckgo", "google"]},
+                    },
+                    "required": ["query"],
+                },
+                handler=lambda args: handle_browser_search(args, self.browser_manager, self.security, self.audit_db),
+            ),
+            CompanionCapabilitySpec(
+                name="win_browser_read_page",
+                description="Read visible DOM text, links, and non-password controls from active managed browser tab.",
+                category="windows",
+                permission="win_browser",
+                risk_level="low",
+                read_only=True,
+                default_enabled=True,
+                default_require_confirmation=False,
+                timeout_seconds=12.0,
+                args_model=BrowserReadPageArgs,
+                input_schema={"type": "object", "properties": {}, "required": []},
+                handler=lambda args: handle_browser_read_page(args, self.browser_manager, self.security, self.audit_db),
+            ),
+            CompanionCapabilitySpec(
+                name="win_browser_tabs",
+                description="List, switch, or close tabs in the managed Playwright browser.",
+                category="windows",
+                permission="win_browser",
+                risk_level="low",
+                read_only=False,
+                default_enabled=True,
+                default_require_confirmation=False,
+                timeout_seconds=10.0,
+                args_model=BrowserTabsArgs,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "description": "Tab operation", "enum": ["list", "switch", "close"]},
+                        "tabIndex": {"type": "number", "description": "Zero-based tab index", "minimum": 0, "maximum": 50},
+                    },
+                    "required": [],
+                },
+                handler=lambda args: handle_browser_tabs(args, self.browser_manager, self.security, self.audit_db),
+            ),
+            CompanionCapabilitySpec(
+                name="win_browser_interact",
+                description="Interact with authorized webpage DOM elements (click, fill, select, prepare_form, submit). Requires confirmation for submissions/purchases.",
+                category="windows",
+                permission="win_browser",
+                risk_level="high",
+                read_only=False,
+                default_enabled=True,
+                default_require_confirmation=False,
+                timeout_seconds=20.0,
+                args_model=BrowserInteractArgs,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "description": "DOM action", "enum": ["click", "fill", "select", "prepare_form", "submit"]},
+                        "target": {"type": "string", "description": "Accessible button/link/field label", "minLength": 1, "maxLength": 140},
+                        "value": {"type": "string", "description": "Text or option value to enter", "maxLength": 2000},
+                        "role": {"type": "string", "description": "Optional ARIA role", "maxLength": 60},
+                    },
+                    "required": ["action", "target"],
+                },
+                handler=lambda args: handle_browser_interact(args, self.browser_manager, self.security, self.audit_db, approval_granted=False),
+                handler_with_ctx=lambda args, approved: handle_browser_interact(args, self.browser_manager, self.security, self.audit_db, approval_granted=approved),
+            ),
+            CompanionCapabilitySpec(
+                name="win_browser_download",
+                description="Download a non-executable authorized file into the confined Downloads folder.",
+                category="windows",
+                permission="win_browser",
+                risk_level="medium",
+                read_only=False,
+                default_enabled=True,
+                default_require_confirmation=True,
+                timeout_seconds=25.0,
+                args_model=BrowserDownloadArgs,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "url": {"type": "string", "description": "Approved HTTPS download URL", "minLength": 4, "maxLength": 2048},
+                        "filename": {"type": "string", "description": "Safe destination filename", "maxLength": 120},
+                    },
+                    "required": ["url"],
+                },
+                handler=lambda args: handle_browser_download(args, self.browser_manager, self.security, self.audit_db),
+            ),
+            # --- Confined Filesystem & Documents ---
+            CompanionCapabilitySpec(
                 name="win_list_folder",
-                description="List files and subfolders inside an authorized Windows folder (Desktop, Documents, Downloads, or configured folders).",
+                description="List files and subfolders inside an authorized Windows folder.",
                 category="windows",
                 permission="win_files_read",
                 risk_level="low",
@@ -188,16 +377,81 @@ class CapabilityRegistry:
                 input_schema={
                     "type": "object",
                     "properties": {
-                        "path": {"type": "string", "description": "Authorized folder path such as Desktop, Desktop/Research, Documents, or Downloads", "minLength": 1, "maxLength": 260},
-                        "limit": {"type": "number", "description": "Maximum entries to list (1-500)", "minimum": 1, "maximum": 500},
+                        "path": {"type": "string", "description": "Authorized folder path (Desktop, Documents, Downloads)", "minLength": 1, "maxLength": 260},
+                        "limit": {"type": "number", "description": "Maximum entries", "minimum": 1, "maximum": 500},
                     },
                     "required": [],
                 },
                 handler=lambda args: handle_list_folder(args, self.security),
             ),
             CompanionCapabilitySpec(
+                name="win_search_files",
+                description="Recursively search files and folders inside authorized locations by name or extension.",
+                category="windows",
+                permission="win_files_read",
+                risk_level="low",
+                read_only=True,
+                default_enabled=True,
+                default_require_confirmation=False,
+                timeout_seconds=12.0,
+                args_model=SearchFilesArgs,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Authorized root folder", "minLength": 1, "maxLength": 260},
+                        "query": {"type": "string", "description": "Filename or path filter", "maxLength": 120},
+                        "extension": {"type": "string", "description": "File extension filter e.g. .json", "maxLength": 20},
+                        "maxDepth": {"type": "number", "description": "Max folder depth (1-8)", "minimum": 1, "maximum": 8},
+                        "limit": {"type": "number", "description": "Max matches (1-200)", "minimum": 1, "maximum": 200},
+                    },
+                    "required": [],
+                },
+                handler=lambda args: handle_search_files(args, self.security),
+            ),
+            CompanionCapabilitySpec(
+                name="win_file_metadata",
+                description="Inspect confined file or folder size, timestamps, and SHA-256 hash.",
+                category="windows",
+                permission="win_files_read",
+                risk_level="low",
+                read_only=True,
+                default_enabled=True,
+                default_require_confirmation=False,
+                timeout_seconds=8.0,
+                args_model=FileMetadataArgs,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Authorized file or folder path", "minLength": 1, "maxLength": 260},
+                    },
+                    "required": ["path"],
+                },
+                handler=lambda args: handle_file_metadata(args, self.security),
+            ),
+            CompanionCapabilitySpec(
+                name="win_read_document",
+                description="Read supported text, config, source, DOCX, XLSX, or PDF files inside authorized folders with secret redaction.",
+                category="windows",
+                permission="win_files_read",
+                risk_level="low",
+                read_only=True,
+                default_enabled=True,
+                default_require_confirmation=False,
+                timeout_seconds=12.0,
+                args_model=ReadDocumentArgs,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Authorized document path", "minLength": 1, "maxLength": 260},
+                        "maxChars": {"type": "number", "description": "Maximum characters", "minimum": 500, "maximum": 20000},
+                    },
+                    "required": ["path"],
+                },
+                handler=lambda args: handle_read_document(args, self.security),
+            ),
+            CompanionCapabilitySpec(
                 name="win_create_folder",
-                description="Create a new folder inside an authorized Windows folder (Desktop, Documents, Downloads) and verify it exists on disk.",
+                description="Create a new folder inside an authorized Windows folder and verify it exists on disk.",
                 category="windows",
                 permission="win_files_write",
                 risk_level="medium",
@@ -210,15 +464,81 @@ class CapabilityRegistry:
                     "type": "object",
                     "properties": {
                         "folderName": {"type": "string", "description": "New folder name", "minLength": 1, "maxLength": 120},
-                        "parentPath": {"type": "string", "description": "Authorized parent folder (defaults to Desktop)", "minLength": 1, "maxLength": 260},
+                        "parentPath": {"type": "string", "description": "Authorized parent folder", "minLength": 1, "maxLength": 260},
                     },
                     "required": ["folderName"],
                 },
                 handler=lambda args: handle_create_folder(args, self.security),
             ),
             CompanionCapabilitySpec(
+                name="win_write_file",
+                description="Create or write a safe document/report (.txt, .md, .json, .csv, .docx, .xlsx) inside authorized folders with overwrite protection.",
+                category="windows",
+                permission="win_files_write",
+                risk_level="medium",
+                read_only=False,
+                default_enabled=True,
+                default_require_confirmation=False,
+                timeout_seconds=12.0,
+                args_model=WriteFileArgs,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Destination file path in authorized folder", "minLength": 1, "maxLength": 260},
+                        "content": {"type": "string", "description": "File content", "minLength": 1, "maxLength": 500000},
+                        "overwrite": {"type": "boolean", "description": "Overwrite if existing (requires confirmation)"},
+                    },
+                    "required": ["path", "content"],
+                },
+                handler=lambda args: handle_write_file(args, self.security, self.audit_db, approval_granted=False),
+                handler_with_ctx=lambda args, approved: handle_write_file(args, self.security, self.audit_db, approval_granted=approved),
+            ),
+            CompanionCapabilitySpec(
+                name="win_manage_file",
+                description="Rename, copy, or move files/folders inside authorized locations with overwrite protection and undo tracking.",
+                category="windows",
+                permission="win_files_write",
+                risk_level="medium",
+                read_only=False,
+                default_enabled=True,
+                default_require_confirmation=False,
+                timeout_seconds=15.0,
+                args_model=ManageFileArgs,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "description": "Operation", "enum": ["rename", "copy", "move"]},
+                        "sourcePath": {"type": "string", "description": "Authorized source path", "minLength": 1, "maxLength": 260},
+                        "destinationPath": {"type": "string", "description": "Authorized destination path", "minLength": 1, "maxLength": 260},
+                    },
+                    "required": ["action", "sourcePath", "destinationPath"],
+                },
+                handler=lambda args: handle_manage_file(args, self.security, self.audit_db, approval_granted=False),
+                handler_with_ctx=lambda args, approved: handle_manage_file(args, self.security, self.audit_db, approval_granted=approved),
+            ),
+            CompanionCapabilitySpec(
+                name="win_undo_file_action",
+                description="Undo a recent reversible file creation, overwrite, rename, copy, or move recorded in companion undo journal.",
+                category="windows",
+                permission="win_files_write",
+                risk_level="medium",
+                read_only=False,
+                default_enabled=True,
+                default_require_confirmation=False,
+                timeout_seconds=10.0,
+                args_model=UndoFileActionArgs,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "undoId": {"type": "string", "description": "Optional specific undoId (defaults to most recent)", "maxLength": 64},
+                    },
+                    "required": [],
+                },
+                handler=lambda args: handle_undo_file_action(args, self.security, self.audit_db),
+            ),
+            CompanionCapabilitySpec(
                 name="win_open_path",
-                description="Open an authorized non-executable file or folder on Windows (folders open in File Explorer).",
+                description="Open an authorized non-executable file or folder on Windows.",
                 category="windows",
                 permission="win_files_read",
                 risk_level="medium",
@@ -230,15 +550,16 @@ class CapabilityRegistry:
                 input_schema={
                     "type": "object",
                     "properties": {
-                        "path": {"type": "string", "description": "Authorized file or folder path (e.g. Desktop/Research)", "minLength": 1, "maxLength": 260},
+                        "path": {"type": "string", "description": "Authorized file or folder path", "minLength": 1, "maxLength": 260},
                     },
                     "required": ["path"],
                 },
                 handler=lambda args: handle_open_path(args, self.security),
             ),
+            # --- System Telemetry & Environment Awareness ---
             CompanionCapabilitySpec(
                 name="win_system_metrics",
-                description="Retrieve real-time CPU, RAM, battery, and disk storage telemetry from the Windows machine.",
+                description="Retrieve real-time CPU, RAM, battery, and disk storage telemetry.",
                 category="windows",
                 permission="win_system_metrics",
                 risk_level="low",
@@ -251,7 +572,7 @@ class CapabilityRegistry:
                     "type": "object",
                     "properties": {
                         "includeDisks": {"type": "boolean", "description": "Include disk partition usage"},
-                        "includeBattery": {"type": "boolean", "description": "Include battery status if available"},
+                        "includeBattery": {"type": "boolean", "description": "Include battery status"},
                     },
                     "required": [],
                 },
@@ -259,7 +580,7 @@ class CapabilityRegistry:
             ),
             CompanionCapabilitySpec(
                 name="win_active_window",
-                description="Retrieve the currently focused foreground Windows application and window title.",
+                description="Retrieve currently focused foreground Windows application and window title.",
                 category="windows",
                 permission="win_windows_ui",
                 risk_level="low",
@@ -279,7 +600,7 @@ class CapabilityRegistry:
             ),
             CompanionCapabilitySpec(
                 name="win_list_windows",
-                description="List currently open visible Windows application windows with their titles and foreground status.",
+                description="List currently open visible Windows application windows with titles and foreground status.",
                 category="windows",
                 permission="win_windows_ui",
                 risk_level="low",
@@ -291,12 +612,298 @@ class CapabilityRegistry:
                 input_schema={
                     "type": "object",
                     "properties": {
-                        "query": {"type": "string", "description": "Optional window title or process filter", "maxLength": 100},
-                        "limit": {"type": "number", "description": "Maximum windows to return (1-100)", "minimum": 1, "maximum": 100},
+                        "query": {"type": "string", "description": "Optional filter", "maxLength": 100},
+                        "limit": {"type": "number", "description": "Max windows (1-100)", "minimum": 1, "maximum": 100},
                     },
                     "required": [],
                 },
                 handler=lambda args: handle_list_windows(args),
+            ),
+            CompanionCapabilitySpec(
+                name="win_observe_environment",
+                description="Unified environmental observation snapshot: active app/window, open windows, UIA accessibility elements, workspace context, and optional OCR.",
+                category="windows",
+                permission="win_windows_ui",
+                risk_level="low",
+                read_only=True,
+                default_enabled=True,
+                default_require_confirmation=False,
+                timeout_seconds=12.0,
+                args_model=ObserveEnvironmentArgs,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "includeUiTree": {"type": "boolean", "description": "Include Windows UIA interactive elements"},
+                        "includeOcr": {"type": "boolean", "description": "Run local OCR if screen capture policy permits"},
+                        "maxElements": {"type": "number", "description": "Max UI elements (5-120)", "minimum": 5, "maximum": 120},
+                    },
+                    "required": [],
+                },
+                handler=lambda args: handle_observe_environment(args, self.config, self.security, self.audit_db),
+            ),
+            CompanionCapabilitySpec(
+                name="win_inspect_ui_tree",
+                description="Inspect Windows UI Automation accessibility tree and interactive elements for active or named window.",
+                category="windows",
+                permission="win_windows_ui",
+                risk_level="low",
+                read_only=True,
+                default_enabled=True,
+                default_require_confirmation=False,
+                timeout_seconds=10.0,
+                args_model=InspectUiTreeArgs,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "windowTitle": {"type": "string", "description": "Optional target window title/process", "maxLength": 120},
+                        "role": {"type": "string", "description": "Filter by UIA role e.g. Button, Edit, MenuItem", "maxLength": 60},
+                        "query": {"type": "string", "description": "Filter element name/id", "maxLength": 100},
+                        "maxDepth": {"type": "number", "description": "Tree depth (1-8)", "minimum": 1, "maximum": 8},
+                        "limit": {"type": "number", "description": "Max elements (5-120)", "minimum": 5, "maximum": 120},
+                    },
+                    "required": [],
+                },
+                handler=lambda args: handle_inspect_ui_tree(args, self.security, self.audit_db),
+            ),
+            CompanionCapabilitySpec(
+                name="win_capture_screen",
+                description="Authorized on-demand screen or active-window capture with local OCR (requires Screen Capture privacy policy).",
+                category="windows",
+                permission="win_screen_capture",
+                risk_level="high",
+                read_only=True,
+                default_enabled=True,
+                default_require_confirmation=True,
+                timeout_seconds=12.0,
+                args_model=CaptureScreenArgs,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "scope": {"type": "string", "description": "Capture scope", "enum": ["active_window", "full_screen"]},
+                        "includeOcr": {"type": "boolean", "description": "Run local OCR alongside capture"},
+                    },
+                    "required": [],
+                },
+                handler=lambda args: handle_capture_screen(args, self.security, self.audit_db),
+            ),
+            CompanionCapabilitySpec(
+                name="win_ocr_screen",
+                description="Extract text locally from the active window or screen using Tesseract OCR without cloud upload.",
+                category="windows",
+                permission="win_screen_capture",
+                risk_level="medium",
+                read_only=True,
+                default_enabled=True,
+                default_require_confirmation=False,
+                timeout_seconds=12.0,
+                args_model=OcrScreenArgs,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "scope": {"type": "string", "description": "OCR capture scope", "enum": ["active_window", "full_screen"]},
+                    },
+                    "required": [],
+                },
+                handler=lambda args: handle_ocr_screen(args, self.security, self.audit_db),
+            ),
+            # --- Controlled GUI Automation ---
+            CompanionCapabilitySpec(
+                name="win_focus_window",
+                description="Switch to, focus, minimize, maximize, restore, or close an allowed open window.",
+                category="windows",
+                permission="win_gui_automation",
+                risk_level="medium",
+                read_only=False,
+                default_enabled=True,
+                default_require_confirmation=False,
+                timeout_seconds=10.0,
+                args_model=FocusWindowArgs,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "target": {"type": "string", "description": "Window title or process name", "minLength": 1, "maxLength": 140},
+                        "action": {"type": "string", "description": "Window operation", "enum": ["focus", "minimize", "maximize", "restore", "close"]},
+                    },
+                    "required": ["target"],
+                },
+                handler=lambda args: handle_focus_window(args, self.security, self.audit_db),
+            ),
+            CompanionCapabilitySpec(
+                name="win_ui_click",
+                description="Find a Windows UI element by semantic name, role, or automationId and click/invoke it.",
+                category="windows",
+                permission="win_gui_automation",
+                risk_level="high",
+                read_only=False,
+                default_enabled=True,
+                default_require_confirmation=False,
+                timeout_seconds=12.0,
+                args_model=UiClickArgs,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "elementName": {"type": "string", "description": "UI element name/label", "maxLength": 120},
+                        "role": {"type": "string", "description": "Control role e.g. Button, MenuItem, TabItem", "maxLength": 60},
+                        "automationId": {"type": "string", "description": "UIA AutomationId", "maxLength": 100},
+                        "windowTitle": {"type": "string", "description": "Target window title", "maxLength": 140},
+                        "allowCoordinateFallback": {"type": "boolean", "description": "Allow x,y click only if UIA fails"},
+                        "x": {"type": "number", "description": "Fallback X coordinate", "minimum": 0, "maximum": 10000},
+                        "y": {"type": "number", "description": "Fallback Y coordinate", "minimum": 0, "maximum": 10000},
+                    },
+                    "required": [],
+                },
+                handler=lambda args: handle_ui_click(args, self.security, self.audit_db),
+            ),
+            CompanionCapabilitySpec(
+                name="win_ui_type",
+                description="Enter text into a semantic non-password Windows UI element or focused control.",
+                category="windows",
+                permission="win_gui_automation",
+                risk_level="high",
+                read_only=False,
+                default_enabled=True,
+                default_require_confirmation=False,
+                timeout_seconds=12.0,
+                args_model=UiTypeArgs,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "text": {"type": "string", "description": "Text to type", "minLength": 1, "maxLength": 2000},
+                        "elementName": {"type": "string", "description": "Target input name", "maxLength": 120},
+                        "automationId": {"type": "string", "description": "Target AutomationId", "maxLength": 100},
+                        "windowTitle": {"type": "string", "description": "Target window title", "maxLength": 140},
+                        "pressEnter": {"type": "boolean", "description": "Press Enter after typing"},
+                    },
+                    "required": ["text"],
+                },
+                handler=lambda args: handle_ui_type(args, self.security, self.audit_db),
+            ),
+            CompanionCapabilitySpec(
+                name="win_ui_scroll",
+                description="Scroll an active or named Windows application window.",
+                category="windows",
+                permission="win_gui_automation",
+                risk_level="low",
+                read_only=False,
+                default_enabled=True,
+                default_require_confirmation=False,
+                timeout_seconds=8.0,
+                args_model=UiScrollArgs,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "direction": {"type": "string", "description": "Scroll direction", "enum": ["up", "down", "left", "right"]},
+                        "amount": {"type": "number", "description": "Scroll steps (1-12)", "minimum": 1, "maximum": 12},
+                        "windowTitle": {"type": "string", "description": "Optional target window", "maxLength": 140},
+                    },
+                    "required": [],
+                },
+                handler=lambda args: handle_ui_scroll(args, self.security, self.audit_db),
+            ),
+            CompanionCapabilitySpec(
+                name="win_ui_shortcut",
+                description="Send a safe allowlisted navigation/editing keyboard shortcut (e.g. ctrl+f, ctrl+s, escape, enter).",
+                category="windows",
+                permission="win_gui_automation",
+                risk_level="medium",
+                read_only=False,
+                default_enabled=True,
+                default_require_confirmation=False,
+                timeout_seconds=8.0,
+                args_model=UiShortcutArgs,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "shortcut": {"type": "string", "description": "Allowlisted shortcut combo", "minLength": 1, "maxLength": 40},
+                        "windowTitle": {"type": "string", "description": "Optional target window", "maxLength": 140},
+                    },
+                    "required": ["shortcut"],
+                },
+                handler=lambda args: handle_ui_shortcut(args, self.security, self.audit_db),
+            ),
+            # --- Development Workspace Control ---
+            CompanionCapabilitySpec(
+                name="win_inspect_workspace",
+                description="Inspect an authorized project workspace: config files, dependencies, npm/python scripts, and source tree.",
+                category="windows",
+                permission="win_dev_workspace",
+                risk_level="low",
+                read_only=True,
+                default_enabled=True,
+                default_require_confirmation=False,
+                timeout_seconds=12.0,
+                args_model=InspectWorkspaceArgs,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Authorized project folder path", "minLength": 1, "maxLength": 260},
+                    },
+                    "required": ["path"],
+                },
+                handler=lambda args: handle_inspect_workspace(args, self.security),
+            ),
+            CompanionCapabilitySpec(
+                name="win_open_dev_workspace",
+                description="Open an authorized development workspace directory in an approved IDE (e.g. VS Code) or Explorer.",
+                category="windows",
+                permission="win_dev_workspace",
+                risk_level="medium",
+                read_only=False,
+                default_enabled=True,
+                default_require_confirmation=False,
+                timeout_seconds=12.0,
+                args_model=OpenDevWorkspaceArgs,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Authorized project folder", "minLength": 1, "maxLength": 260},
+                        "ide": {"type": "string", "description": "Approved IDE name (default vscode)", "maxLength": 60},
+                    },
+                    "required": ["path"],
+                },
+                handler=lambda args: handle_open_dev_workspace(args, self.config, self.security),
+            ),
+            CompanionCapabilitySpec(
+                name="win_read_dev_logs",
+                description="Read log files and extract error/traceback lines from an authorized project workspace.",
+                category="windows",
+                permission="win_dev_workspace",
+                risk_level="low",
+                read_only=True,
+                default_enabled=True,
+                default_require_confirmation=False,
+                timeout_seconds=12.0,
+                args_model=ReadDevLogsArgs,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Authorized workspace or log file path", "minLength": 1, "maxLength": 260},
+                        "maxLines": {"type": "number", "description": "Max tail lines per log", "minimum": 10, "maximum": 200},
+                    },
+                    "required": ["path"],
+                },
+                handler=lambda args: handle_read_dev_logs(args, self.security),
+            ),
+            CompanionCapabilitySpec(
+                name="win_run_dev_preset",
+                description="Run a strictly predefined safe development operation (list_scripts, git_status, npm_test, npm_build, tsc_check, pytest_check) inside an authorized project.",
+                category="windows",
+                permission="win_dev_workspace",
+                risk_level="high",
+                read_only=False,
+                default_enabled=True,
+                default_require_confirmation=True,
+                timeout_seconds=28.0,
+                args_model=RunDevPresetArgs,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Authorized workspace path", "minLength": 1, "maxLength": 260},
+                        "preset": {"type": "string", "description": "Predefined preset", "enum": ["list_scripts", "git_status", "npm_test", "npm_build", "tsc_check", "pytest_check"]},
+                    },
+                    "required": ["path", "preset"],
+                },
+                handler=lambda args: handle_run_dev_preset(args, self.security),
             ),
         ]
         return {spec.name: spec for spec in specs}
@@ -495,10 +1102,17 @@ class CapabilityRegistry:
             self.security.register_task(req_id, current_task)
 
         try:
-            result = await asyncio.wait_for(spec.handler(clean_args), timeout=effective_timeout)
+            coro = (
+                spec.handler_with_ctx(clean_args, approval_granted)
+                if spec.handler_with_ctx is not None
+                else spec.handler(clean_args)
+            )
+            result = await asyncio.wait_for(coro, timeout=effective_timeout)
             duration_ms = int((time.monotonic() - started) * 1000)
             verified = bool(result.get("verified", True))
             summary = self._summarize_result(tool_name, result)
+            # Strip raw base64 screenshot payload from SQLite audit storage
+            audit_payload = {k: ("[image omitted]" if k == "imageBase64" else v) for k, v in result.items()}
             entry = self.audit_db.record_audit(
                 entry_id=f"aud_{uuid.uuid4().hex[:12]}",
                 request_id=req_id,
@@ -506,7 +1120,7 @@ class CapabilityRegistry:
                 status="verified" if verified else "completed",
                 summary=summary,
                 args=clean_args,
-                result=result,
+                result=audit_payload,
                 verified=verified,
                 duration_ms=duration_ms,
             )
@@ -521,6 +1135,8 @@ class CapabilityRegistry:
                     "auditId": entry["id"],
                 },
             )
+            if tool_name == "win_observe_environment":
+                await self._emit("environment_observed", {"snapshot": audit_payload})
             return {
                 "ok": True,
                 "requestId": req_id,
@@ -582,6 +1198,39 @@ class CapabilityRegistry:
                 "durationMs": duration_ms,
             }
         except SecurityError as exc:
+            if exc.code == "APPROVAL_REQUIRED":
+                approval_id = f"wappr_{uuid.uuid4().hex[:10]}"
+                pending = self.audit_db.save_pending_approval(
+                    approval_id=approval_id,
+                    request_id=req_id,
+                    tool_name=tool_name,
+                    args=clean_args,
+                    reason=exc.message,
+                )
+                self.audit_db.record_audit(
+                    entry_id=f"aud_{uuid.uuid4().hex[:12]}",
+                    request_id=req_id,
+                    tool_name=tool_name,
+                    status="awaiting_approval",
+                    summary=f"'{tool_name}' requires user confirmation (approvalId={approval_id}).",
+                    args=clean_args,
+                    error_code="APPROVAL_REQUIRED",
+                    error_message=exc.message,
+                    verified=False,
+                    duration_ms=0,
+                )
+                await self._emit("approval_required", pending)
+                return {
+                    "ok": False,
+                    "requestId": req_id,
+                    "toolName": tool_name,
+                    "requiresApproval": True,
+                    "approvalId": approval_id,
+                    "verified": False,
+                    "errorCode": "APPROVAL_REQUIRED",
+                    "error": exc.message,
+                    "summary": f"Approval required before executing '{tool_name}'.",
+                }
             duration_ms = int((time.monotonic() - started) * 1000)
             self.audit_db.record_audit(
                 entry_id=f"aud_{uuid.uuid4().hex[:12]}",
@@ -647,11 +1296,35 @@ class CapabilityRegistry:
             return f"{result.get('appName')} is {state} ({result.get('matchCount', 0)} matching process(es))."
         if tool_name == "win_open_website":
             return f"Opened approved website {result.get('url')} (verified={result.get('verified')})."
+        if tool_name == "win_browser_navigate":
+            return f"Navigated managed browser to {result.get('url')} ({result.get('title') or 'loaded'})."
+        if tool_name == "win_browser_search":
+            return f"Searched web ({result.get('engine')}) for '{result.get('query')}'."
+        if tool_name == "win_browser_read_page":
+            return f"Read webpage '{result.get('title')}' ({result.get('url')})."
+        if tool_name == "win_browser_tabs":
+            return f"Browser tabs action '{result.get('action')}' ({len(result.get('tabs', []))} open tabs)."
+        if tool_name == "win_browser_interact":
+            return f"Browser {result.get('action')} on '{result.get('target')}' verified."
+        if tool_name == "win_browser_download":
+            return f"Downloaded authorized file to {result.get('path')} ({result.get('sizeBytes')} bytes)."
         if tool_name == "win_list_folder":
             return f"Listed {result.get('totalEntries', 0)} item(s) in {result.get('path')}."
+        if tool_name == "win_search_files":
+            return f"Found {result.get('totalMatches', 0)} matching item(s) under {result.get('searchRoot')}."
+        if tool_name == "win_file_metadata":
+            return f"Inspected {result.get('kind')} '{result.get('name')}' ({result.get('sizeBytes', 0)} bytes)."
+        if tool_name == "win_read_document":
+            return f"Read document '{result.get('name')}' ({result.get('charCount', 0)} chars)."
         if tool_name == "win_create_folder":
             action = "Verified existing folder" if result.get("alreadyExisted") else "Created and verified folder"
             return f"{action} at {result.get('path')}."
+        if tool_name == "win_write_file":
+            return f"Wrote {result.get('sizeBytes', 0)} bytes to {result.get('path')} (undoId={result.get('undoId')})."
+        if tool_name == "win_manage_file":
+            return f"{str(result.get('action')).capitalize()}d '{result.get('sourcePath')}' -> '{result.get('destinationPath')}'."
+        if tool_name == "win_undo_file_action":
+            return f"Undid {result.get('revertedAction')} on {result.get('path')}."
         if tool_name == "win_open_path":
             return f"Opened {result.get('kind', 'path')} at {result.get('path')} (verified={result.get('verified')})."
         if tool_name == "win_system_metrics":
@@ -662,4 +1335,31 @@ class CapabilityRegistry:
             return f"Foreground window: {result.get('windowTitle') or 'None'} ({result.get('processName') or 'unknown'})."
         if tool_name == "win_list_windows":
             return f"Enumerated {result.get('totalWindows', 0)} visible open windows."
+        if tool_name == "win_observe_environment":
+            fg = (result.get("activeWindow") or {}).get("title") or "None"
+            return f"Observed environment: active='{fg}', {result.get('totalWindows', 0)} windows, {len(result.get('interactiveElements', []))} UI elements."
+        if tool_name == "win_inspect_ui_tree":
+            return f"Inspected UIA tree ({result.get('totalElementsReturned', 0)} elements)."
+        if tool_name == "win_capture_screen":
+            return f"Captured {result.get('scope')} screenshot ({result.get('width')}x{result.get('height')})."
+        if tool_name == "win_ocr_screen":
+            return f"Extracted {result.get('charCount', 0)} OCR characters locally."
+        if tool_name == "win_focus_window":
+            return f"Window {result.get('action')} verified for '{(result.get('targetWindow') or {}).get('title')}'."
+        if tool_name == "win_ui_click":
+            return f"Clicked UI element '{result.get('elementName') or 'coordinate'}' ({result.get('method')})."
+        if tool_name == "win_ui_type":
+            return f"Entered {result.get('charCount', 0)} chars via {result.get('method')}."
+        if tool_name == "win_ui_scroll":
+            return f"Scrolled {result.get('direction')} ({result.get('amount')} step(s))."
+        if tool_name == "win_ui_shortcut":
+            return f"Sent allowlisted shortcut '{result.get('shortcut')}'."
+        if tool_name == "win_inspect_workspace":
+            return f"Inspected workspace '{result.get('workspaceName')}' ({len(result.get('configFiles', []))} config files)."
+        if tool_name == "win_open_dev_workspace":
+            return f"Opened dev workspace '{result.get('path')}' in {result.get('ide')}."
+        if tool_name == "win_read_dev_logs":
+            return f"Inspected {result.get('logsInspected', 0)} workspace log file(s)."
+        if tool_name == "win_run_dev_preset":
+            return f"Ran dev preset '{result.get('preset')}' (exitCode={result.get('exitCode')})."
         return f"Executed {tool_name}."

@@ -1,4 +1,4 @@
-import { OctagonX, PanelRight } from 'lucide-react';
+import { Mic, MicOff, OctagonX, PanelRight } from 'lucide-react';
 import { useAssistant } from '../context/AssistantContext';
 import { NavSection } from '../types/assistant';
 
@@ -19,10 +19,15 @@ export function TopBar() {
     transcript,
     companionStatus,
     triggerEmergencyStop,
+    lifecycleSnapshot,
+    sendLifecycleCommand,
+    micActive,
   } = useAssistant();
 
   const estopActive = Boolean(companionStatus?.emergencyStop?.active);
   const winConnected = Boolean(companionStatus?.connected);
+  const isMuted = Boolean(lifecycleSnapshot?.muted);
+  const isPaused = Boolean(lifecycleSnapshot?.paused);
 
   return (
     <header className="fixed top-0 left-0 right-0 z-40 h-16 px-6 md:px-10 flex items-center justify-between gap-6 bg-black/88 border-b border-white/10">
@@ -63,8 +68,34 @@ export function TopBar() {
         })}
       </nav>
 
-      {/* Zone 3: Companion status + Transcript toggle */}
+      {/* Zone 3: Lifecycle Mic, Companion status + Transcript toggle */}
       <div className="flex items-center gap-3 shrink-0">
+        {lifecycleSnapshot && (
+          <button
+            type="button"
+            onClick={() => void sendLifecycleCommand(isMuted ? 'unmute' : 'mute')}
+            title={`Mic Owner: ${lifecycleSnapshot.micOwner} · Wake Phrase: "${lifecycleSnapshot.config.wakePhrase}" (click to ${isMuted ? 'unmute' : 'mute'})`}
+            className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-mono border border-white/12 text-zinc-400 hover:text-white hover:border-white/30 transition-colors cursor-pointer"
+          >
+            {isMuted ? (
+              <MicOff className="w-3 h-3 text-zinc-500" aria-hidden="true" />
+            ) : (
+              <Mic className={`w-3 h-3 ${micActive ? 'text-white' : 'text-zinc-300'}`} aria-hidden="true" />
+            )}
+            <span>
+              {isMuted
+                ? 'MIC · MUTED'
+                : micActive
+                  ? 'MIC · LIVE'
+                  : isPaused
+                    ? 'WAKE · PAUSED'
+                    : lifecycleSnapshot.config.wakeWordEnabled
+                      ? 'WAKE · READY'
+                      : 'WAKE · OFF'}
+            </span>
+          </button>
+        )}
+
         {companionStatus && (
           <button
             type="button"

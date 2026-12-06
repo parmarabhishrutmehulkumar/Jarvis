@@ -32,6 +32,9 @@ export const ALLOWED_RUNTIME_PERMISSIONS = new Set<CapabilityPermission>([
   'win_files_write',
   'win_system_metrics',
   'win_windows_ui',
+  'win_screen_capture',
+  'win_gui_automation',
+  'win_dev_workspace',
   // Explicitly excluded from active autonomous execution (disconnected web-sandbox placeholder):
   // 'windows_os_control'
 ]);

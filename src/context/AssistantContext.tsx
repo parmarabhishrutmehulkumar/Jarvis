@@ -10,18 +10,29 @@ import {
   AgentExecutionRunSummary,
   AssistantSettings,
   AssistantState,
+  CapabilityGapSummary,
   CapabilityRegistryEntry,
   CompanionAuditEntry,
+  CompanionEnvironmentSnapshot,
   CompanionPendingApproval,
+  CompanionPrivacyPolicy,
   CompanionStatusSnapshot,
+  CompanionUndoEntry,
   ContextBudgetSummary,
+  DynamicSkillRecordSummary,
   GatewayMetricsSummary,
   GeneratedDocumentItem,
+  LifecycleEventItem,
+  LifecycleSnapshot,
   MemoryEntry,
   MemoryRetrievalMetrics,
   NavSection,
   NoteItem,
   ProviderDiagnosticResult,
+  RecoveryHealthOverview,
+  RecoveryProgressEventItem,
+  SkillLifecycleEventItem,
+  SkillSandboxAvailability,
   StateTransitionEvent,
   SystemCapabilities,
   TaskItem,
@@ -37,6 +48,8 @@ import {
   cancelBrowserSynthesis,
   float32ToPcm16Base64,
   GaplessPcmPlayer,
+  playActivationChime,
+  playStandbyChime,
   speakWithBrowserSynthesis,
 } from '../audio/liveAudioSession';
 
@@ -123,6 +136,7 @@ interface AssistantContextValue {
   rejectAgentRun: (runId: string, reason?: string) => Promise<void>;
   cancelAgentRun: (runId: string) => Promise<void>;
   rollbackAgentRun: (runId: string) => Promise<void>;
+  resumeAgentRun: (runId: string) => Promise<void>;
   notes: NoteItem[];
   addNote: (input: { title: string; content: string; tags?: string[] }) => Promise<void>;
   removeNote: (id: string) => Promise<void>;
@@ -132,10 +146,39 @@ interface AssistantContextValue {
   removeUploadedFile: (id: string) => Promise<void>;
   capabilityRegistry: CapabilityRegistryEntry[];
   windowsCompanionSpec: WindowsCompanionSpecSummary | null;
+  dynamicSkills: DynamicSkillRecordSummary[];
+  capabilityGaps: CapabilityGapSummary[];
+  skillSandboxStatus: SkillSandboxAvailability | null;
+  skillEvents: SkillLifecycleEventItem[];
+  recoveryHealth: RecoveryHealthOverview | null;
+  recoveryEvents: RecoveryProgressEventItem[];
+  refreshRecoveryHealth: () => Promise<void>;
+  resetServiceCircuit: (serviceId: string) => Promise<void>;
+  verifySandboxAction: () => Promise<void>;
+  refreshDynamicSkills: () => Promise<void>;
+  composeSkillOrWorkflow: (input: {
+    objective: string;
+    name?: string;
+    preferWorkflow?: boolean;
+  }) => Promise<DynamicSkillRecordSummary>;
+  approveDynamicSkillAction: (id: string, resumeRunId?: string) => Promise<void>;
+  rejectDynamicSkillAction: (id: string, reason?: string) => Promise<void>;
+  toggleDynamicSkillAction: (id: string, enabled: boolean) => Promise<void>;
+  revokeDynamicSkillAction: (id: string, reason?: string) => Promise<void>;
+  rollbackDynamicSkillAction: (id: string, version: string) => Promise<void>;
+  revalidateDynamicSkillAction: (id: string) => Promise<void>;
+  repairDynamicSkillAction: (id: string, failureReason?: string) => Promise<void>;
   companionStatus: CompanionStatusSnapshot | null;
   companionAudit: CompanionAuditEntry[];
   companionApprovals: CompanionPendingApproval[];
+  companionPolicy: CompanionPrivacyPolicy | null;
+  companionEnvironment: CompanionEnvironmentSnapshot | null;
+  companionUndoHistory: CompanionUndoEntry[];
   refreshCompanion: () => Promise<void>;
+  refreshCompanionEnvironment: () => Promise<void>;
+  updateCompanionPolicy: (
+    patch: Partial<Omit<CompanionPrivacyPolicy, 'updatedAt'>>,
+  ) => Promise<void>;
   reconnectCompanion: () => Promise<void>;
   toggleCompanionPermission: (
     toolName: string,
@@ -147,6 +190,12 @@ interface AssistantContextValue {
   workingMemory: WorkingMemorySnapshot | null;
   lastContextBudget: ContextBudgetSummary | null;
   resetContextSession: () => Promise<void>;
+  lifecycleSnapshot: LifecycleSnapshot | null;
+  lifecycleEvents: LifecycleEventItem[];
+  sendLifecycleCommand: (
+    action: string,
+    payload?: Record<string, unknown>,
+  ) => Promise<void>;
   transitionTo: (next: AssistantState, reason: string, force?: boolean) => void;
   sendTextPrompt: (text: string) => Promise<void>;
   cancelActiveRequest: () => void;
@@ -158,6 +207,18 @@ interface AssistantContextValue {
   audioOutputLevelRef: React.MutableRefObject<number>;
   lastError: string | null;
   dismissError: () => void;
+}
+
+const SLEEP_COMMAND_REGEXES: RegExp[] = [
+  /^(?:hey\s+|ok(?:ay)?\s+|please\s+)?(?:jarvis|project\s*x)[,\s]+(?:go to sleep|sleep now|go standby|enter standby|stand\s*by|stop listening|you can sleep(?: now)?|good\s*night|mute yourself|so\s*jao|so\s*ja|sui\s*jao?|sui\s*ja)[.!?]*$/i,
+  /^(?:go to sleep|sleep now|enter standby|go into standby|standby mode|stop listening now|so\s*jao\s*(?:jarvis)?|sui\s*ja\s*(?:jarvis)?)[,.\s!]*(?:jarvis|project\s*x)?[.!?]*$/i,
+  /^(?:jarvis|project\s*x)[,\s]+(?:please\s+)?(?:sleep|standby)[.!?]*$/i,
+];
+
+function isNaturalSleepCommand(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 96 || trimmed.includes('?')) return false;
+  return SLEEP_COMMAND_REGEXES.some((re) => re.test(trimmed));
 }
 
 const DEFAULT_SETTINGS: AssistantSettings = {
@@ -177,6 +238,18 @@ const DEFAULT_SETTINGS: AssistantSettings = {
   enableTools: true,
   requestTimeoutMs: 25000,
   maxRetries: 2,
+  wakeWordEnabled: true,
+  wakePhrase: 'hey jarvis',
+  wakeWordSensitivity: 0.5,
+  inactivityTimeoutSeconds: 45,
+  continuousFollowUp: true,
+  activationChimeEnabled: true,
+  autoStartOnWindowsLogin: false,
+  minimizedTrayStartup: true,
+  lifecycleNotifications: true,
+  micMuted: false,
+  micDevicePreferred: 'default',
+  postSpeechCooldownMs: 1200,
 };
 
 const AssistantContext = createContext<AssistantContextValue | null>(null);
@@ -224,13 +297,28 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
   const [capabilityRegistry, setCapabilityRegistry] = useState<CapabilityRegistryEntry[]>([]);
   const [windowsCompanionSpec, setWindowsCompanionSpec] =
     useState<WindowsCompanionSpecSummary | null>(null);
+  const [dynamicSkills, setDynamicSkills] = useState<DynamicSkillRecordSummary[]>([]);
+  const [capabilityGaps, setCapabilityGaps] = useState<CapabilityGapSummary[]>([]);
+  const [skillSandboxStatus, setSkillSandboxStatus] =
+    useState<SkillSandboxAvailability | null>(null);
+  const [skillEvents, setSkillEvents] = useState<SkillLifecycleEventItem[]>([]);
+  const [recoveryHealth, setRecoveryHealth] =
+    useState<RecoveryHealthOverview | null>(null);
+  const [recoveryEvents, setRecoveryEvents] = useState<RecoveryProgressEventItem[]>([]);
   const [companionStatus, setCompanionStatus] =
     useState<CompanionStatusSnapshot | null>(null);
   const [companionAudit, setCompanionAudit] = useState<CompanionAuditEntry[]>([]);
   const [companionApprovals, setCompanionApprovals] = useState<CompanionPendingApproval[]>([]);
+  const [companionPolicy, setCompanionPolicy] = useState<CompanionPrivacyPolicy | null>(null);
+  const [companionEnvironment, setCompanionEnvironment] =
+    useState<CompanionEnvironmentSnapshot | null>(null);
+  const [companionUndoHistory, setCompanionUndoHistory] = useState<CompanionUndoEntry[]>([]);
   const [workingMemory, setWorkingMemory] = useState<WorkingMemorySnapshot | null>(null);
   const [lastContextBudget, setLastContextBudget] =
     useState<ContextBudgetSummary | null>(null);
+  const [lifecycleSnapshot, setLifecycleSnapshot] =
+    useState<LifecycleSnapshot | null>(null);
+  const [lifecycleEvents, setLifecycleEvents] = useState<LifecycleEventItem[]>([]);
   const [micActive, setMicActive] = useState<boolean>(false);
   const [lastError, setLastError] = useState<string | null>(null);
 
@@ -248,10 +336,60 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
   const playerRef = useRef<GaplessPcmPlayer | null>(null);
   const liveOutputBufferRef = useRef<string>('');
   const liveInputBufferRef = useRef<string>('');
+  const micLeaseIdRef = useRef<string | null>(null);
+  const inactivityTimerRef = useRef<number | null>(null);
+  const stopMicrophoneRef = useRef<((reason?: 'manual' | 'inactivity_timeout' | 'sleep_command' | 'mic_lost') => void) | null>(null);
+  const startMicrophoneRef = useRef<(() => Promise<void>) | null>(null);
 
   useEffect(() => {
     settingsRef.current = settings;
   }, [settings]);
+
+  // Support tray deep-linking such as /#settings
+  useEffect(() => {
+    const syncHash = () => {
+      const hash = window.location.hash.replace('#', '').toLowerCase();
+      if (
+        hash === 'core' ||
+        hash === 'memory' ||
+        hash === 'tasks' ||
+        hash === 'skills' ||
+        hash === 'settings'
+      ) {
+        setActiveSection(hash);
+      }
+    };
+    syncHash();
+    window.addEventListener('hashchange', syncHash);
+    return () => window.removeEventListener('hashchange', syncHash);
+  }, []);
+
+  const postLifecycleCommand = useCallback(
+    async (action: string, payload: Record<string, unknown> = {}) => {
+      try {
+        const res = await fetch('/api/lifecycle/command', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action, ...payload }),
+        });
+        if (res.ok) {
+          const json = (await res.json()) as {
+            lifecycle?: LifecycleSnapshot;
+            claim?: { leaseId?: string | null };
+          };
+          if (json.lifecycle) {
+            setLifecycleSnapshot(json.lifecycle);
+          }
+          if (action === 'claim_browser_mic' && json.claim?.leaseId) {
+            micLeaseIdRef.current = json.claim.leaseId;
+          }
+        }
+      } catch {
+        // Non-fatal lifecycle coordination fallback
+      }
+    },
+    [],
+  );
 
   const transitionTo = useCallback(
     (next: AssistantState, reason: string, force = false) => {
@@ -265,6 +403,11 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
       if (next !== AssistantState.ERROR) {
         setLastError(null);
       }
+      if (next === AssistantState.SPEAKING && current !== AssistantState.SPEAKING) {
+        void postLifecycleCommand('speech_state', { speaking: true });
+      } else if (current === AssistantState.SPEAKING && next !== AssistantState.SPEAKING) {
+        void postLifecycleCommand('speech_state', { speaking: false });
+      }
       setStateHistory((prev) => [
         {
           from: current,
@@ -275,7 +418,7 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
         ...prev.slice(0, 24),
       ]);
     },
-    [],
+    [postLifecycleCommand],
   );
 
   const refreshMemories = useCallback(async () => {
@@ -394,13 +537,17 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
 
   const refreshCompanion = useCallback(async () => {
     try {
-      const [statusRes, auditRes, approvalsRes, regRes, capRes] = await Promise.all([
-        fetch('/api/companion/status'),
-        fetch('/api/companion/audit?limit=80'),
-        fetch('/api/companion/approvals'),
-        fetch('/api/capabilities/registry'),
-        fetch('/api/system/capabilities'),
-      ]);
+      const [statusRes, auditRes, approvalsRes, regRes, capRes, polRes, envRes, undoRes] =
+        await Promise.all([
+          fetch('/api/companion/status'),
+          fetch('/api/companion/audit?limit=80'),
+          fetch('/api/companion/approvals'),
+          fetch('/api/capabilities/registry'),
+          fetch('/api/system/capabilities'),
+          fetch('/api/companion/policy'),
+          fetch('/api/companion/environment'),
+          fetch('/api/companion/undo?limit=30'),
+        ]);
       if (statusRes.ok) {
         const json = (await statusRes.json()) as { status: CompanionStatusSnapshot };
         setCompanionStatus(json.status);
@@ -425,10 +572,300 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
         const capJson = (await capRes.json()) as SystemCapabilities;
         setCapabilities(capJson);
       }
+      if (polRes.ok) {
+        const polJson = (await polRes.json()) as {
+          connected?: boolean;
+          policy: CompanionPrivacyPolicy | null;
+        };
+        setCompanionPolicy(polJson.policy ?? null);
+      }
+      if (envRes.ok) {
+        const envJson = (await envRes.json()) as {
+          connected?: boolean;
+          environment: CompanionEnvironmentSnapshot | null;
+        };
+        setCompanionEnvironment(envJson.environment ?? null);
+      }
+      if (undoRes.ok) {
+        const undoJson = (await undoRes.json()) as { entries: CompanionUndoEntry[] };
+        setCompanionUndoHistory(undoJson.entries ?? []);
+      }
     } catch {
       // Ignore refresh failure
     }
   }, []);
+
+  const refreshDynamicSkills = useCallback(async () => {
+    try {
+      const [dynRes, regRes, capRes] = await Promise.all([
+        fetch('/api/skills/dynamic'),
+        fetch('/api/capabilities/registry'),
+        fetch('/api/system/capabilities'),
+      ]);
+      if (dynRes.ok) {
+        const json = (await dynRes.json()) as {
+          skills: DynamicSkillRecordSummary[];
+          gaps: CapabilityGapSummary[];
+          sandbox: SkillSandboxAvailability;
+        };
+        setDynamicSkills(json.skills ?? []);
+        setCapabilityGaps(json.gaps ?? []);
+        setSkillSandboxStatus(json.sandbox ?? null);
+      }
+      if (regRes.ok) {
+        const regJson = (await regRes.json()) as {
+          capabilities: CapabilityRegistryEntry[];
+          windowsCompanion: WindowsCompanionSpecSummary;
+        };
+        setCapabilityRegistry(regJson.capabilities ?? []);
+        setWindowsCompanionSpec(regJson.windowsCompanion ?? null);
+      }
+      if (capRes.ok) {
+        const capJson = (await capRes.json()) as SystemCapabilities;
+        setCapabilities(capJson);
+      }
+    } catch {
+      // Ignore refresh failure
+    }
+  }, []);
+
+  const refreshRecoveryHealth = useCallback(async () => {
+    try {
+      const res = await fetch('/api/recovery/health');
+      if (res.ok) {
+        const json = (await res.json()) as RecoveryHealthOverview;
+        setRecoveryHealth(json);
+        if (json.recentEvents) {
+          setRecoveryEvents(json.recentEvents);
+        }
+        if (json.sandbox) {
+          setSkillSandboxStatus(json.sandbox);
+        }
+      }
+    } catch {
+      // Ignore refresh failure
+    }
+  }, []);
+
+  const resetServiceCircuit = useCallback(
+    async (serviceId: string) => {
+      const res = await fetch(
+        `/api/recovery/circuits/${encodeURIComponent(serviceId)}/reset`,
+        { method: 'POST' },
+      );
+      if (res.ok) {
+        await refreshRecoveryHealth();
+      }
+    },
+    [refreshRecoveryHealth],
+  );
+
+  const verifySandboxAction = useCallback(async () => {
+    const res = await fetch('/api/skills/sandbox/verify', { method: 'POST' });
+    if (res.ok) {
+      const json = (await res.json()) as { sandbox: SkillSandboxAvailability };
+      setSkillSandboxStatus(json.sandbox);
+      await refreshRecoveryHealth();
+    }
+  }, [refreshRecoveryHealth]);
+
+  const composeSkillOrWorkflow = useCallback(
+    async (input: { objective: string; name?: string; preferWorkflow?: boolean }) => {
+      transitionTo(AssistantState.THINKING, 'Analyzing capability gap & composing skill', true);
+      const res = await fetch('/api/skills/compose', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(input),
+      });
+      const json = (await res.json()) as {
+        skill?: DynamicSkillRecordSummary;
+        error?: string;
+      };
+      if (!res.ok || !json.skill) {
+        const msg = json.error || 'Failed to compose workflow or propose skill.';
+        setLastError(msg);
+        transitionTo(AssistantState.ERROR, msg, true);
+        await refreshDynamicSkills();
+        throw new Error(msg);
+      }
+      await refreshDynamicSkills();
+      transitionTo(
+        AssistantState.STANDBY,
+        `Staged ${json.skill.skillId} (${json.skill.status})`,
+        true,
+      );
+      return json.skill;
+    },
+    [refreshDynamicSkills, transitionTo],
+  );
+
+  const approveDynamicSkillAction = useCallback(
+    async (id: string, resumeRunId?: string) => {
+      transitionTo(AssistantState.EXECUTING, 'Approving & verifying dynamic skill', true);
+      const res = await fetch(`/api/skills/${encodeURIComponent(id)}/approve`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ activateImmediately: true, resumeRunId }),
+      });
+      const json = (await res.json()) as {
+        note?: string;
+        error?: string;
+        resumedRun?: AgentExecutionRunSummary | null;
+      };
+      if (!res.ok) {
+        const msg = json.error || 'Failed to approve skill.';
+        setLastError(msg);
+        transitionTo(AssistantState.ERROR, msg, true);
+        throw new Error(msg);
+      }
+      await Promise.all([refreshDynamicSkills(), refreshAgentRuns(), refreshMemories()]);
+      if (json.resumedRun) {
+        setAgentRuns((prev) => [
+          json.resumedRun!,
+          ...prev.filter((r) => r.id !== json.resumedRun!.id),
+        ]);
+      }
+      transitionTo(
+        AssistantState.STANDBY,
+        json.note || 'Dynamic skill approved and activated',
+        true,
+      );
+    },
+    [refreshAgentRuns, refreshDynamicSkills, refreshMemories, transitionTo],
+  );
+
+  const rejectDynamicSkillAction = useCallback(
+    async (id: string, reason?: string) => {
+      await fetch(`/api/skills/${encodeURIComponent(id)}/reject`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason }),
+      });
+      await Promise.all([refreshDynamicSkills(), refreshAgentRuns()]);
+    },
+    [refreshAgentRuns, refreshDynamicSkills],
+  );
+
+  const toggleDynamicSkillAction = useCallback(
+    async (id: string, enabled: boolean) => {
+      const res = await fetch(
+        `/api/skills/${encodeURIComponent(id)}/${enabled ? 'activate' : 'disable'}`,
+        { method: 'POST' },
+      );
+      const json = (await res.json()) as { error?: string };
+      if (!res.ok) {
+        const msg = json.error || 'Failed to update skill status.';
+        setLastError(msg);
+        transitionTo(AssistantState.ERROR, msg, true);
+        return;
+      }
+      await refreshDynamicSkills();
+    },
+    [refreshDynamicSkills, transitionTo],
+  );
+
+  const revokeDynamicSkillAction = useCallback(
+    async (id: string, reason?: string) => {
+      await fetch(`/api/skills/${encodeURIComponent(id)}/revoke`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason }),
+      });
+      await refreshDynamicSkills();
+    },
+    [refreshDynamicSkills],
+  );
+
+  const rollbackDynamicSkillAction = useCallback(
+    async (id: string, version: string) => {
+      const res = await fetch(`/api/skills/${encodeURIComponent(id)}/rollback`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ version }),
+      });
+      if (!res.ok) {
+        const json = (await res.json()) as { error?: string };
+        setLastError(json.error || 'Rollback failed.');
+      }
+      await refreshDynamicSkills();
+    },
+    [refreshDynamicSkills],
+  );
+
+  const revalidateDynamicSkillAction = useCallback(
+    async (id: string) => {
+      transitionTo(AssistantState.EXECUTING, 'Running static & isolated skill checks', true);
+      await fetch(`/api/skills/${encodeURIComponent(id)}/validate`, {
+        method: 'POST',
+      });
+      await refreshDynamicSkills();
+      transitionTo(AssistantState.STANDBY, 'Skill validation complete', true);
+    },
+    [refreshDynamicSkills, transitionTo],
+  );
+
+  const repairDynamicSkillAction = useCallback(
+    async (id: string, failureReason?: string) => {
+      transitionTo(AssistantState.THINKING, 'Proposing controlled workflow repair', true);
+      const res = await fetch(`/api/skills/${encodeURIComponent(id)}/repair`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ failureReason }),
+      });
+      const json = (await res.json()) as {
+        skill?: DynamicSkillRecordSummary;
+        changesApplied?: string[];
+        error?: string;
+      };
+      if (!res.ok) {
+        const msg = json.error || 'Controlled skill repair failed.';
+        setLastError(msg);
+        transitionTo(AssistantState.ERROR, msg, true);
+        return;
+      }
+      await Promise.all([refreshDynamicSkills(), refreshRecoveryHealth()]);
+      transitionTo(
+        AssistantState.STANDBY,
+        `Repaired ${json.skill?.skillId ?? 'skill'} -> ${json.skill?.status ?? 'AWAITING_APPROVAL'}`,
+        true,
+      );
+    },
+    [refreshDynamicSkills, refreshRecoveryHealth, transitionTo],
+  );
+
+  const refreshCompanionEnvironment = useCallback(async () => {
+    try {
+      const res = await fetch('/api/companion/environment/refresh', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ includeUiTree: true, includeOcr: false }),
+      });
+      if (res.ok) {
+        const json = (await res.json()) as {
+          environment: CompanionEnvironmentSnapshot | null;
+        };
+        setCompanionEnvironment(json.environment ?? null);
+      }
+    } catch {
+      // Ignore refresh failure
+    }
+  }, []);
+
+  const updateCompanionPolicy = useCallback(
+    async (patch: Partial<Omit<CompanionPrivacyPolicy, 'updatedAt'>>) => {
+      const res = await fetch('/api/companion/policy', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      if (res.ok) {
+        const json = (await res.json()) as { policy: CompanionPrivacyPolicy };
+        setCompanionPolicy(json.policy);
+      }
+      await refreshCompanion();
+    },
+    [refreshCompanion],
+  );
 
   const reconnectCompanion = useCallback(async () => {
     const res = await fetch('/api/companion/reconnect', { method: 'POST' });
@@ -605,7 +1042,11 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
           setCapabilityRegistry(regJson.capabilities);
           setWindowsCompanionSpec(regJson.windowsCompanion);
         }
-        await refreshCompanion();
+        await Promise.all([
+          refreshCompanion(),
+          refreshDynamicSkills(),
+          refreshRecoveryHealth(),
+        ]);
       } catch {
         // Non-fatal bootstrap error
       }
@@ -614,7 +1055,102 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
     return () => {
       active = false;
     };
-  }, [refreshCompanion]);
+  }, [refreshCompanion, refreshDynamicSkills, refreshRecoveryHealth]);
+
+  // Subscribe to live Phase 9 recovery, circuit breaker & checkpoint events via SSE
+  useEffect(() => {
+    const recoveryEs = new EventSource('/api/recovery/events');
+
+    recoveryEs.addEventListener('snapshot', (ev) => {
+      try {
+        const payload = JSON.parse((ev as MessageEvent).data) as RecoveryHealthOverview;
+        setRecoveryHealth(payload);
+        if (payload.recentEvents) setRecoveryEvents(payload.recentEvents);
+      } catch {
+        // ignore malformed packet
+      }
+    });
+
+    recoveryEs.addEventListener('recovery_event', (ev) => {
+      try {
+        const payload = JSON.parse((ev as MessageEvent).data) as {
+          event: RecoveryProgressEventItem;
+          services?: RecoveryHealthOverview['services'];
+        };
+        if (payload.event) {
+          setRecoveryEvents((prev) => [payload.event, ...prev.slice(0, 49)]);
+          if (
+            payload.event.type === 'checkpoint_saved' ||
+            payload.event.type === 'partial_completion' ||
+            payload.event.type === 'resumed_from_checkpoint' ||
+            payload.event.type === 'recovery_memory_saved'
+          ) {
+            void refreshAgentRuns();
+            void refreshRecoveryHealth();
+          } else if (payload.event.type === 'skill_repair_staged') {
+            void refreshDynamicSkills();
+            void refreshRecoveryHealth();
+          }
+        }
+        if (payload.services) {
+          setRecoveryHealth((prev) =>
+            prev ? { ...prev, services: payload.services! } : prev,
+          );
+        }
+      } catch {
+        // ignore malformed packet
+      }
+    });
+
+    return () => {
+      recoveryEs.close();
+    };
+  }, [refreshAgentRuns, refreshDynamicSkills, refreshRecoveryHealth]);
+
+  // Subscribe to live Phase 8 dynamic skill lifecycle SSE events
+  useEffect(() => {
+    const skillEs = new EventSource('/api/skills/events');
+
+    skillEs.addEventListener('snapshot', (ev) => {
+      try {
+        const payload = JSON.parse((ev as MessageEvent).data) as {
+          skills?: DynamicSkillRecordSummary[];
+          gaps?: CapabilityGapSummary[];
+          sandbox?: SkillSandboxAvailability;
+        };
+        if (payload.skills) setDynamicSkills(payload.skills);
+        if (payload.gaps) setCapabilityGaps(payload.gaps);
+        if (payload.sandbox) setSkillSandboxStatus(payload.sandbox);
+      } catch {
+        // ignore malformed packet
+      }
+    });
+
+    skillEs.addEventListener('skill_event', (ev) => {
+      try {
+        const item = JSON.parse((ev as MessageEvent).data) as SkillLifecycleEventItem;
+        setSkillEvents((prev) => [item, ...prev.slice(0, 24)]);
+        if (item.type === 'skill_generated' || item.type === 'skill_validated') {
+          transitionTo(AssistantState.EXECUTING, item.detail, true);
+        } else if (item.type === 'skill_awaiting_approval' || item.type === 'skill_activated') {
+          if (stateRef.current === AssistantState.EXECUTING || stateRef.current === AssistantState.THINKING) {
+            transitionTo(AssistantState.STANDBY, item.detail, true);
+          }
+        } else if (item.type === 'skill_failed') {
+          if (stateRef.current === AssistantState.EXECUTING) {
+            transitionTo(AssistantState.ERROR, item.detail, true);
+          }
+        }
+        void refreshDynamicSkills();
+      } catch {
+        // ignore malformed packet
+      }
+    });
+
+    return () => {
+      skillEs.close();
+    };
+  }, [refreshDynamicSkills, transitionTo]);
 
   // Subscribe to live Windows Companion events via SSE and drive 3D orb state transitions
   useEffect(() => {
@@ -661,6 +1197,12 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
             );
           }
           void refreshCompanion();
+        } else if (payload.type === 'environment_observed') {
+          const snap = (payload as { snapshot?: CompanionEnvironmentSnapshot }).snapshot;
+          if (snap) setCompanionEnvironment(snap);
+        } else if (payload.type === 'policy_updated') {
+          const pol = (payload as { policy?: CompanionPrivacyPolicy }).policy;
+          if (pol) setCompanionPolicy(pol);
         } else if (payload.type === 'tool_error') {
           const msg = payload.error || `Windows Companion error (${payload.toolName ?? 'tool'})`;
           setLastError(msg);
@@ -690,6 +1232,165 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
       es.close();
     };
   }, [refreshCompanion, transitionTo]);
+
+  // Subscribe to Phase 10 Always-Available lifecycle SSE & hardware/network events
+  useEffect(() => {
+    const lifecycleEs = new EventSource('/api/lifecycle/events');
+
+    lifecycleEs.addEventListener('snapshot', (ev) => {
+      try {
+        const payload = JSON.parse((ev as MessageEvent).data) as {
+          lifecycle?: LifecycleSnapshot;
+        };
+        if (payload.lifecycle) {
+          setLifecycleSnapshot(payload.lifecycle);
+          if (payload.lifecycle.recentEvents) {
+            setLifecycleEvents(payload.lifecycle.recentEvents);
+          }
+        }
+      } catch {
+        // ignore malformed packet
+      }
+    });
+
+    lifecycleEs.addEventListener('lifecycle_event', (ev) => {
+      try {
+        const payload = JSON.parse((ev as MessageEvent).data) as {
+          event?: LifecycleEventItem;
+          lifecycle?: LifecycleSnapshot;
+        };
+        if (payload.lifecycle) {
+          setLifecycleSnapshot(payload.lifecycle);
+        }
+        const item = payload.event;
+        if (!item) return;
+        setLifecycleEvents((prev) => [item, ...prev.slice(0, 29)]);
+
+        if (item.type === 'wake_word_detected') {
+          if (settingsRef.current.activationChimeEnabled) {
+            playActivationChime();
+          }
+          if (!micStreamRef.current && !settingsRef.current.micMuted) {
+            void startMicrophoneRef.current?.();
+          }
+        } else if (
+          item.type === 'tray_action' &&
+          item.metadata?.action === 'activate'
+        ) {
+          if (settingsRef.current.activationChimeEnabled) {
+            playActivationChime();
+          }
+          if (!micStreamRef.current) {
+            void startMicrophoneRef.current?.();
+          }
+        } else if (
+          item.type === 'inactivity_timeout' ||
+          item.type === 'sleep_command' ||
+          item.type === 'power_suspend' ||
+          item.type === 'mic_device_lost' ||
+          (item.type === 'tray_action' &&
+            (item.metadata?.action === 'mute' ||
+              item.metadata?.action === 'pause' ||
+              item.metadata?.action === 'standby'))
+        ) {
+          if (micStreamRef.current) {
+            stopMicrophoneRef.current?.(
+              item.type === 'inactivity_timeout'
+                ? 'inactivity_timeout'
+                : item.type === 'sleep_command'
+                  ? 'sleep_command'
+                  : item.type === 'mic_device_lost'
+                    ? 'mic_lost'
+                    : 'manual',
+            );
+          }
+        } else if (item.type === 'power_resume') {
+          void refreshCompanion();
+        }
+      } catch {
+        // ignore malformed packet
+      }
+    });
+
+    const handleDeviceChange = () => {
+      if (!navigator.mediaDevices?.enumerateDevices) return;
+      void navigator.mediaDevices
+        .enumerateDevices()
+        .then((devices) => {
+          const hasAudioInput = devices.some((d) => d.kind === 'audioinput');
+          void fetch('/api/lifecycle/device-event', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              kind: 'mic',
+              status: hasAudioInput ? 'restored' : 'lost',
+              detail: hasAudioInput
+                ? 'Audio input device detected by browser hardware watcher.'
+                : 'No microphone input devices available.',
+            }),
+          });
+        })
+        .catch(() => undefined);
+    };
+
+    const handleOnline = () => {
+      void fetch('/api/lifecycle/device-event', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          kind: 'network',
+          status: 'online',
+          detail: 'Browser network connectivity restored.',
+        }),
+      });
+    };
+
+    const handleOffline = () => {
+      void fetch('/api/lifecycle/device-event', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          kind: 'network',
+          status: 'offline',
+          detail: 'Browser detected network interruption.',
+        }),
+      });
+    };
+
+    const handleBeforeUnload = () => {
+      if (micStreamRef.current) {
+        stopMicrophoneRef.current?.('manual');
+        if (navigator.sendBeacon) {
+          const blob = new Blob(
+            [
+              JSON.stringify({
+                action: 'release_browser_mic',
+                handBackToWakeWord: true,
+              }),
+            ],
+            { type: 'application/json' },
+          );
+          navigator.sendBeacon('/api/lifecycle/command', blob);
+        }
+      }
+    };
+
+    navigator.mediaDevices?.addEventListener?.('devicechange', handleDeviceChange);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    window.addEventListener('beforeunload', handleBeforeUnload);
+
+    return () => {
+      lifecycleEs.close();
+      navigator.mediaDevices?.removeEventListener?.(
+        'devicechange',
+        handleDeviceChange,
+      );
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+    };
+  }, [refreshCompanion]);
 
   const updateSettings = useCallback(async (patch: Partial<AssistantSettings>) => {
     setSettings((prev) => {
@@ -1013,10 +1714,67 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
           refreshNotes(),
           refreshDocuments(),
           refreshMemories(),
+          refreshRecoveryHealth(),
         ]);
       }
     },
-    [refreshDocuments, refreshMemories, refreshNotes, refreshTasks, upsertLocalRun],
+    [
+      refreshDocuments,
+      refreshMemories,
+      refreshNotes,
+      refreshRecoveryHealth,
+      refreshTasks,
+      upsertLocalRun,
+    ],
+  );
+
+  const resumeAgentRun = useCallback(
+    async (runId: string) => {
+      transitionTo(AssistantState.EXECUTING, 'Resuming execution from checkpoint', true);
+      try {
+        const res = await fetch(`/api/agent/runs/${encodeURIComponent(runId)}/resume`, {
+          method: 'POST',
+        });
+        const json = (await res.json()) as {
+          item?: AgentExecutionRunSummary;
+          error?: string;
+        };
+        if (json.item) {
+          upsertLocalRun(json.item);
+        }
+        if (!res.ok) {
+          const msg = json.error || 'Checkpoint resumption failed.';
+          setLastError(msg);
+          transitionTo(AssistantState.ERROR, msg, true);
+          return;
+        }
+        await Promise.all([
+          refreshTasks(),
+          refreshNotes(),
+          refreshDocuments(),
+          refreshMemories(),
+          refreshRecoveryHealth(),
+        ]);
+        transitionTo(
+          json.item?.state === 'FAILED' ? AssistantState.ERROR : AssistantState.STANDBY,
+          json.item?.finalSummary || 'Resumed run updated',
+          true,
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Checkpoint resumption failed.';
+        setLastError(msg);
+        transitionTo(AssistantState.ERROR, msg, true);
+      }
+    },
+    [
+      refreshDocuments,
+      refreshMemories,
+      refreshNotes,
+      refreshRecoveryHealth,
+      refreshTasks,
+      transitionTo,
+      upsertLocalRun,
+    ],
   );
 
   const addNote = useCallback(
@@ -1122,55 +1880,112 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
     }
   }, [transitionTo]);
 
-  const stopMicrophone = useCallback(() => {
-    audioInputLevelRef.current = 0;
-    audioOutputLevelRef.current = 0;
-    setInterimTranscript('');
+  const clearInactivityTimer = useCallback(() => {
+    if (inactivityTimerRef.current !== null) {
+      window.clearTimeout(inactivityTimerRef.current);
+      inactivityTimerRef.current = null;
+    }
+  }, []);
 
-    if (micProcessorRef.current) {
-      try {
-        micProcessorRef.current.disconnect();
-      } catch {
-        // Ignore
+  const stopMicrophone = useCallback(
+    (
+      reason: 'manual' | 'inactivity_timeout' | 'sleep_command' | 'mic_lost' = 'manual',
+    ) => {
+      clearInactivityTimer();
+      audioInputLevelRef.current = 0;
+      audioOutputLevelRef.current = 0;
+      setInterimTranscript('');
+
+      if (micProcessorRef.current) {
+        try {
+          micProcessorRef.current.disconnect();
+        } catch {
+          // Ignore
+        }
+        micProcessorRef.current.onaudioprocess = null;
+        micProcessorRef.current = null;
       }
-      micProcessorRef.current.onaudioprocess = null;
-      micProcessorRef.current = null;
-    }
 
-    if (micStreamRef.current) {
-      for (const track of micStreamRef.current.getTracks()) {
-        track.stop();
+      if (micStreamRef.current) {
+        for (const track of micStreamRef.current.getTracks()) {
+          track.onended = null;
+          track.stop();
+        }
+        micStreamRef.current = null;
       }
-      micStreamRef.current = null;
-    }
 
-    if (micCtxRef.current && micCtxRef.current.state !== 'closed') {
-      void micCtxRef.current.close().catch(() => undefined);
-      micCtxRef.current = null;
-    }
-
-    if (wsRef.current) {
-      try {
-        wsRef.current.close();
-      } catch {
-        // Ignore
+      if (micCtxRef.current && micCtxRef.current.state !== 'closed') {
+        void micCtxRef.current.close().catch(() => undefined);
+        micCtxRef.current = null;
       }
-      wsRef.current = null;
-    }
 
-    if (playerRef.current) {
-      void playerRef.current.dispose();
-      playerRef.current = null;
-    }
+      if (wsRef.current) {
+        try {
+          wsRef.current.close();
+        } catch {
+          // Ignore
+        }
+        wsRef.current = null;
+      }
 
-    setMicActive(false);
-    if (
-      stateRef.current === AssistantState.LISTENING ||
-      stateRef.current === AssistantState.SPEAKING
-    ) {
-      transitionTo(AssistantState.STANDBY, 'Microphone session closed', true);
-    }
-  }, [transitionTo]);
+      if (playerRef.current) {
+        void playerRef.current.dispose();
+        playerRef.current = null;
+      }
+
+      setMicActive(false);
+
+      const leaseId = micLeaseIdRef.current;
+      micLeaseIdRef.current = null;
+      void postLifecycleCommand('standby', {
+        reason,
+        leaseId,
+        handBackToWakeWord: reason !== 'mic_lost',
+      });
+
+      if (
+        stateRef.current === AssistantState.LISTENING ||
+        stateRef.current === AssistantState.SPEAKING
+      ) {
+        transitionTo(
+          AssistantState.STANDBY,
+          reason === 'inactivity_timeout'
+            ? 'Returned to standby (inactivity timeout)'
+            : reason === 'sleep_command'
+              ? 'Returned to standby (sleep command)'
+              : 'Microphone session closed',
+          true,
+        );
+      }
+    },
+    [clearInactivityTimer, postLifecycleCommand, transitionTo],
+  );
+
+  useEffect(() => {
+    stopMicrophoneRef.current = stopMicrophone;
+  }, [stopMicrophone]);
+
+  const scheduleInactivityTimeout = useCallback(() => {
+    clearInactivityTimer();
+    const timeoutSec = settingsRef.current.inactivityTimeoutSeconds;
+    if (!micStreamRef.current || timeoutSec <= 0) return;
+    inactivityTimerRef.current = window.setTimeout(() => {
+      if (!micStreamRef.current) return;
+      if (settingsRef.current.activationChimeEnabled) {
+        playStandbyChime();
+      }
+      setTranscript((prev) => [
+        ...prev,
+        makeEntry(
+          'system',
+          `Returning to standby after ${timeoutSec}s of inactivity.`,
+          AssistantState.STANDBY,
+          { source: 'live-voice' },
+        ),
+      ]);
+      stopMicrophone('inactivity_timeout');
+    }, timeoutSec * 1000);
+  }, [clearInactivityTimer, stopMicrophone]);
 
   useEffect(() => {
     return () => {
@@ -1198,6 +2013,33 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
       if (!prompt) return;
 
       cancelBrowserSynthesis();
+
+      if (isNaturalSleepCommand(prompt)) {
+        if (settingsRef.current.activationChimeEnabled) {
+          playStandbyChime();
+        }
+        setTranscript((prev) => [
+          ...prev,
+          makeEntry('user', prompt, stateRef.current, { source: 'text' }),
+          makeEntry(
+            'assistant',
+            'Entering standby mode. Say "Hey Jarvis" whenever you need me.',
+            AssistantState.STANDBY,
+            { source: 'text' },
+          ),
+        ]);
+        if (micStreamRef.current) {
+          stopMicrophone('sleep_command');
+        } else {
+          await postLifecycleCommand('standby', { reason: 'sleep_command' });
+          transitionTo(
+            AssistantState.STANDBY,
+            'Entered standby via sleep command',
+            true,
+          );
+        }
+        return;
+      }
 
       // Forward text to open live voice session if active
       if (
@@ -1363,6 +2205,8 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
               void refreshDocuments();
             } else if (payload.mutatedStore === 'files') {
               void refreshUploadedFiles();
+            } else if (payload.mutatedStore === 'windows') {
+              void refreshCompanion();
             }
           } else if (eventName === 'agent_run' || eventName === 'approval_required') {
             const runObj = payload.run as AgentExecutionRunSummary | undefined;
@@ -1629,12 +2473,22 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
   );
 
   const toggleMicrophone = useCallback(async () => {
-    if (micActive) {
-      stopMicrophone();
+    if (micActive || micStreamRef.current) {
+      stopMicrophone('manual');
       return;
     }
 
     cancelBrowserSynthesis();
+
+    // If microphone was muted, explicit manual click unmutes cleanly
+    if (settingsRef.current.micMuted) {
+      await updateSettings({ micMuted: false });
+      await postLifecycleCommand('unmute');
+    }
+
+    // Coordinated ownership handoff barrier: release Windows Companion wake stream BEFORE opening browser mic
+    await postLifecycleCommand('claim_browser_mic', { force: true });
+
     const mode = settingsRef.current.voiceMode;
     const wsPath =
       mode === 'live-voice'
@@ -1656,6 +2510,24 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       micStreamRef.current = stream;
 
+      for (const track of stream.getTracks()) {
+        track.onended = () => {
+          if (micStreamRef.current === stream) {
+            void fetch('/api/lifecycle/device-event', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                kind: 'mic',
+                status: 'lost',
+                detail: 'Active microphone audio track ended unexpectedly.',
+              }),
+            });
+            setLastError('Microphone disconnected during active voice session.');
+            stopMicrophone('mic_lost');
+          }
+        };
+      }
+
       const inputCtx = new AudioContext({ sampleRate: 16000 });
       micCtxRef.current = inputCtx;
 
@@ -1666,6 +2538,11 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
         () => {
           if (micStreamRef.current && stateRef.current === AssistantState.SPEAKING) {
             transitionTo(AssistantState.LISTENING, 'Listening for follow-up', true);
+            if (settingsRef.current.continuousFollowUp) {
+              scheduleInactivityTimeout();
+            } else {
+              stopMicrophone('manual');
+            }
           }
         },
       );
@@ -1687,6 +2564,7 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
 
           if (msg.type === 'ready') {
             setMicActive(true);
+            scheduleInactivityTimeout();
             transitionTo(
               AssistantState.LISTENING,
               mode === 'live-voice'
@@ -1695,6 +2573,7 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
               true,
             );
           } else if (msg.type === 'audio' && msg.data) {
+            clearInactivityTimer();
             if (stateRef.current !== AssistantState.SPEAKING) {
               transitionTo(
                 AssistantState.SPEAKING,
@@ -1704,11 +2583,13 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
             }
             void player.enqueueBase64Pcm(msg.data);
           } else if (msg.type === 'inputTranscript' && msg.text) {
+            scheduleInactivityTimeout();
             liveInputBufferRef.current += msg.text;
             setInterimTranscript(liveInputBufferRef.current.trim());
           } else if (msg.type === 'outputTranscript' && msg.text) {
             liveOutputBufferRef.current += msg.text;
           } else if (msg.type === 'interimTranscript' && msg.text) {
+            scheduleInactivityTimeout();
             setInterimTranscript(msg.text.trim());
           } else if (msg.type === 'transcript' && msg.text) {
             const finalText = msg.text.trim();
@@ -1720,7 +2601,13 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
                   source: 'live-transcribe',
                 }),
               ]);
+              if (isNaturalSleepCommand(finalText)) {
+                if (settingsRef.current.activationChimeEnabled) playStandbyChime();
+                stopMicrophone('sleep_command');
+                return;
+              }
             }
+            scheduleInactivityTimeout();
           } else if (msg.type === 'turnComplete') {
             const userSaid = liveInputBufferRef.current.trim();
             const assistantSaid = liveOutputBufferRef.current.trim();
@@ -1746,9 +2633,22 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
             if (additions.length > 0) {
               setTranscript((prev) => [...prev, ...additions]);
             }
+            if (userSaid && isNaturalSleepCommand(userSaid)) {
+              if (settingsRef.current.activationChimeEnabled) {
+                playStandbyChime();
+              }
+              stopMicrophone('sleep_command');
+              return;
+            }
+            if (!settingsRef.current.continuousFollowUp) {
+              stopMicrophone('manual');
+              return;
+            }
+            scheduleInactivityTimeout();
             void refreshMemories();
             void refreshMemoryMetrics();
           } else if (msg.type === 'toolCall') {
+            clearInactivityTimer();
             const toolName = (msg as { name?: string }).name || 'tool';
             transitionTo(AssistantState.EXECUTING, `Voice executing ${toolName}`, true);
           } else if (msg.type === 'toolResult') {
@@ -1763,6 +2663,7 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
             if (runObj) upsertLocalRun(runObj);
           } else if (msg.type === 'interrupted') {
             player.stopAll();
+            scheduleInactivityTimeout();
             transitionTo(AssistantState.LISTENING, 'Voice output interrupted', true);
           } else if (msg.type === 'error') {
             const errMsg = msg.message || 'Live WebSocket connection error.';
@@ -1771,7 +2672,7 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
               ...prev,
               makeEntry('system', errMsg, AssistantState.ERROR, { source: mode }),
             ]);
-            stopMicrophone();
+            stopMicrophone('manual');
             transitionTo(AssistantState.ERROR, errMsg, true);
           }
         } catch {
@@ -1782,13 +2683,13 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
       ws.onerror = () => {
         const msg = 'WebSocket connection error while streaming audio.';
         setLastError(msg);
-        stopMicrophone();
+        stopMicrophone('manual');
         transitionTo(AssistantState.ERROR, msg, true);
       };
 
       ws.onclose = () => {
         if (micStreamRef.current) {
-          stopMicrophone();
+          stopMicrophone('manual');
         }
       };
 
@@ -1803,6 +2704,9 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
         const inputData = e.inputBuffer.getChannelData(0);
         const { base64, rms } = float32ToPcm16Base64(inputData);
         audioInputLevelRef.current = Math.min(1, rms * 5.0);
+        if (rms > 0.03) {
+          scheduleInactivityTimeout();
+        }
 
         if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
           wsRef.current.send(JSON.stringify({ audio: base64 }));
@@ -1818,10 +2722,29 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
         ...prev,
         makeEntry('system', msg, AssistantState.ERROR, { source: mode }),
       ]);
-      stopMicrophone();
+      stopMicrophone('mic_lost');
       transitionTo(AssistantState.ERROR, msg, true);
     }
-  }, [micActive, stopMicrophone, transitionTo]);
+  }, [
+    clearInactivityTimer,
+    micActive,
+    postLifecycleCommand,
+    refreshDocuments,
+    refreshMemories,
+    refreshMemoryMetrics,
+    refreshNotes,
+    refreshTasks,
+    refreshUploadedFiles,
+    scheduleInactivityTimeout,
+    stopMicrophone,
+    transitionTo,
+    updateSettings,
+    upsertLocalRun,
+  ]);
+
+  useEffect(() => {
+    startMicrophoneRef.current = toggleMicrophone;
+  }, [toggleMicrophone]);
 
   return (
     <AssistantContext.Provider
@@ -1866,6 +2789,7 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
         rejectAgentRun,
         cancelAgentRun,
         rollbackAgentRun,
+        resumeAgentRun,
         notes,
         addNote,
         removeNote,
@@ -1875,10 +2799,33 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
         removeUploadedFile,
         capabilityRegistry,
         windowsCompanionSpec,
+        dynamicSkills,
+        capabilityGaps,
+        skillSandboxStatus,
+        skillEvents,
+        recoveryHealth,
+        recoveryEvents,
+        refreshRecoveryHealth,
+        resetServiceCircuit,
+        verifySandboxAction,
+        refreshDynamicSkills,
+        composeSkillOrWorkflow,
+        approveDynamicSkillAction,
+        rejectDynamicSkillAction,
+        toggleDynamicSkillAction,
+        revokeDynamicSkillAction,
+        rollbackDynamicSkillAction,
+        revalidateDynamicSkillAction,
+        repairDynamicSkillAction,
         companionStatus,
         companionAudit,
         companionApprovals,
+        companionPolicy,
+        companionEnvironment,
+        companionUndoHistory,
         refreshCompanion,
+        refreshCompanionEnvironment,
+        updateCompanionPolicy,
         reconnectCompanion,
         toggleCompanionPermission,
         triggerEmergencyStop,
@@ -1887,6 +2834,9 @@ export function AssistantProvider({ children }: { children: React.ReactNode }) {
         workingMemory,
         lastContextBudget,
         resetContextSession,
+        lifecycleSnapshot,
+        lifecycleEvents,
+        sendLifecycleCommand: postLifecycleCommand,
         transitionTo,
         sendTextPrompt,
         cancelActiveRequest,

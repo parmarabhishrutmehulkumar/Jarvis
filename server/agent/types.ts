@@ -1,3 +1,9 @@
+import type {
+  PartialCompletionReport,
+  RecoveryActionRecord,
+  RootCauseDiagnosis,
+} from '../recovery/types.ts';
+
 export type AgentTaskState =
   | 'PENDING'
   | 'PLANNING'
@@ -5,6 +11,7 @@ export type AgentTaskState =
   | 'EXECUTING'
   | 'VERIFYING'
   | 'REPLANNING'
+  | 'PARTIALLY_COMPLETED'
   | 'COMPLETED'
   | 'FAILED'
   | 'CANCELLED';
@@ -33,7 +40,10 @@ export type CapabilityPermission =
   | 'win_files_read'
   | 'win_files_write'
   | 'win_system_metrics'
-  | 'win_windows_ui';
+  | 'win_windows_ui'
+  | 'win_screen_capture'
+  | 'win_gui_automation'
+  | 'win_dev_workspace';
 
 export type JsonSchemaType = 'string' | 'number' | 'boolean' | 'array' | 'object';
 
@@ -80,6 +90,8 @@ export interface CapabilityVerificationResult {
 export interface CapabilityExecutionContext {
   sessionId: string;
   runId?: string;
+  stepId?: string;
+  idempotencyKey?: string;
   initiator: 'agent_orchestrator' | 'live_voice' | 'gateway_tool' | 'direct_user';
   signal?: AbortSignal;
   approvalGranted?: boolean;
@@ -168,6 +180,7 @@ export interface AgentPlanStep {
   verificationEvidence?: string;
   rolledBack?: boolean;
   rollbackHandle?: Record<string, unknown>;
+  idempotencyKey?: string;
 }
 
 export interface AgentToolObservation {
@@ -194,7 +207,7 @@ export interface PendingApprovalRequest {
 }
 
 export interface AgentRunArtifact {
-  kind: 'document' | 'note' | 'task' | 'memory' | 'folder' | 'windows_action';
+  kind: 'document' | 'note' | 'task' | 'memory' | 'folder' | 'windows_action' | 'dynamic_skill';
   id: string;
   label: string;
   downloadUrl?: string;
@@ -214,6 +227,8 @@ export interface AgentExecutionRun {
   replansUsed: number;
   maxReplans: number;
   pendingApproval: PendingApprovalRequest | null;
+  currentTarget?: string | null;
+  lastObservationSummary?: string | null;
   artifacts: AgentRunArtifact[];
   verificationSummary: string | null;
   finalSummary: string | null;
@@ -224,6 +239,20 @@ export interface AgentExecutionRun {
     totalTokens: number;
   };
   latencyMs: number;
+  capabilityGap?: {
+    id: string;
+    category: string;
+    summary: string;
+    recommendedAction: string;
+    proposedSkillId?: string;
+  } | null;
+  proposedSkillId?: string | null;
+  proposedSkillRecordId?: string | null;
+  resumedFromSkillId?: string | null;
+  diagnosis?: RootCauseDiagnosis | null;
+  recoveryActions?: RecoveryActionRecord[];
+  partialCompletion?: PartialCompletionReport | null;
+  checkpointId?: string | null;
   createdAt: string;
   updatedAt: string;
   completedAt: string | null;
@@ -291,4 +320,63 @@ export interface CompanionStatusSnapshot {
   capabilities: CompanionRemoteCapabilityInfo[];
   lastConnectedAt: string | null;
   lastError: string | null;
+}
+
+export interface CompanionPrivacyPolicy {
+  allowScreenCapture: boolean;
+  allowCloudVisualDisclosure: boolean;
+  allowBrowserAutomation: boolean;
+  allowGuiAutomation: boolean;
+  allowDevWorkspaceWrite: boolean;
+  blockedApps: string[];
+  allowedApps: string[];
+  updatedAt?: number | null;
+}
+
+export interface CompanionWindowInfo {
+  handle: number;
+  title: string;
+  processName?: string;
+  pid?: number;
+  rect?: { left: number; top: number; right: number; bottom: number };
+  isActive?: boolean;
+  minimized?: boolean;
+}
+
+export interface CompanionUiElement {
+  name: string;
+  controlType: string;
+  automationId?: string;
+  enabled?: boolean;
+  isPassword?: boolean;
+  rect?: { left: number; top: number; right: number; bottom: number };
+}
+
+export interface CompanionEnvironmentSnapshot {
+  observedAt: string;
+  platform: string;
+  windowsHost: boolean;
+  activeWindow: CompanionWindowInfo | null;
+  openWindows: CompanionWindowInfo[];
+  interactiveElements: CompanionUiElement[];
+  ocrExcerpt?: string | null;
+  detectedWorkspaces?: Array<{
+    name: string;
+    path: string;
+    kind?: string;
+    hasPackageJson?: boolean;
+    hasPyproject?: boolean;
+  }>;
+  authorizedFolders?: Record<string, string>;
+}
+
+export interface CompanionUndoEntry {
+  id: string;
+  actionType: string;
+  targetPath: string;
+  previousPath?: string | null;
+  existedBefore: boolean;
+  reverted: boolean;
+  createdAt: number;
+  revertedAt?: number | null;
 }

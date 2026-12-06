@@ -38,12 +38,19 @@ export function SettingsView() {
     runDiagnostics,
     gatewayMetrics,
     refreshMetrics,
+    recoveryHealth,
+    recoveryEvents,
+    refreshRecoveryHealth,
+    resetServiceCircuit,
     state,
     transitionTo,
     stateHistory,
     setActiveSection,
     companionStatus,
     reconnectCompanion,
+    lifecycleSnapshot,
+    lifecycleEvents,
+    sendLifecycleCommand,
   } = useAssistant();
 
   const geminiModels = capabilities?.providerCatalog?.gemini ?? [
@@ -374,6 +381,85 @@ export function SettingsView() {
             )}
           </div>
         )}
+
+        {recoveryHealth && (
+          <div className="pt-4 border-t border-white/10 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-xs font-medium text-white uppercase tracking-wider font-mono">
+                  Self-Healing Circuit Breakers & Service Health
+                </h3>
+                <p className="text-xs text-zinc-500 mt-0.5">
+                  Per-service circuit state, failure classification, and recovery event ledger.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void refreshRecoveryHealth()}
+                className="px-2.5 py-1 rounded border border-white/15 text-[11px] font-mono text-zinc-300 hover:text-white cursor-pointer"
+              >
+                Refresh Health
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              {recoveryHealth.services.map((svc) => (
+                <div
+                  key={svc.serviceId}
+                  className="p-3.5 rounded-lg bg-zinc-950 border border-white/12 space-y-2"
+                >
+                  <div className="flex items-center justify-between gap-2 text-xs font-mono">
+                    <span className="text-white uppercase">{svc.serviceId}</span>
+                    <span
+                      className={`px-2 py-0.5 rounded border text-[10px] ${
+                        svc.state === 'CLOSED'
+                          ? 'text-zinc-200 border-white/25'
+                          : svc.state === 'HALF_OPEN'
+                            ? 'text-white border-white/50 bg-white/10'
+                            : 'text-red-300 border-red-400/40'
+                      }`}
+                    >
+                      {svc.state}
+                    </span>
+                  </div>
+                  <div className="text-[11px] font-mono text-zinc-400 tabular-nums">
+                    ok: {svc.successCount} · fail: {svc.failureCount} · trips: {svc.totalTrips}
+                  </div>
+                  {svc.lastErrorMessage && (
+                    <div className="text-[11px] text-zinc-500 truncate">
+                      {svc.lastErrorMessage}
+                    </div>
+                  )}
+                  {svc.state !== 'CLOSED' && (
+                    <button
+                      type="button"
+                      onClick={() => void resetServiceCircuit(svc.serviceId)}
+                      className="w-full px-2 py-1 rounded border border-white/20 text-[11px] font-mono text-zinc-200 hover:bg-white/10 cursor-pointer"
+                    >
+                      Reset Circuit
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+
+            {recoveryEvents.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-mono text-zinc-400">
+                  Recent Recovery & Circuit Events (SSE)
+                </div>
+                <ul className="space-y-1 text-[11px] font-mono text-zinc-500">
+                  {recoveryEvents.slice(0, 6).map((ev, idx) => (
+                    <li key={`${ev.timestamp}-${idx}`} className="truncate">
+                      [{new Date(ev.timestamp).toLocaleTimeString()}] {ev.type}
+                      {ev.serviceId ? ` (${ev.serviceId})` : ''}: {ev.detail}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Rendering Fidelity */}
@@ -656,6 +742,268 @@ export function SettingsView() {
             )}
           </div>
         )}
+      </div>
+
+      {/* Phase 10: Always-Available Assistant & Windows Lifecycle */}
+      <div className="space-y-4 border-b border-white/10 pb-8">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <h2 className="text-sm font-medium text-white">
+              Always-Available Assistant &amp; Windows Lifecycle
+            </h2>
+            <p className="text-xs text-zinc-400 mt-1">
+              Local openWakeWord (&ldquo;Hey Jarvis&rdquo;) standby, exclusive microphone handoff, continuous follow-up, natural sleep commands, and Windows tray startup.
+            </p>
+          </div>
+          {lifecycleSnapshot && (
+            <span className="text-[11px] font-mono px-2.5 py-1 rounded border border-white/15 text-zinc-300">
+              {lifecycleSnapshot.mode} · MIC: {lifecycleSnapshot.micOwner}
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center justify-between gap-4">
+          <div>
+            <div className="text-sm text-zinc-200">
+              Local Wake-Word Standby (&ldquo;{settings.wakePhrase}&rdquo;)
+            </div>
+            <div className="text-xs text-zinc-500">
+              Listens strictly 100% locally in Companion RAM during standby with zero cloud audio upload
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={settings.wakeWordEnabled}
+            onClick={() =>
+              void updateSettings({ wakeWordEnabled: !settings.wakeWordEnabled })
+            }
+            className={`px-3.5 py-1.5 rounded-lg text-xs font-medium border whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+              settings.wakeWordEnabled
+                ? 'bg-white text-black border-white'
+                : 'bg-zinc-950 text-zinc-400 border-white/15 hover:text-white'
+            }`}
+          >
+            {settings.wakeWordEnabled ? 'Enabled' : 'Disabled'}
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <div className="text-sm text-zinc-200">Wake-Word Sensitivity</div>
+            <div className="text-xs text-zinc-500">
+              Higher thresholds reduce false triggers; lower thresholds trigger faster ({Math.round(settings.wakeWordSensitivity * 100)}%)
+            </div>
+          </div>
+          <div className="flex items-center gap-3">
+            <input
+              type="range"
+              min={0.1}
+              max={0.95}
+              step={0.05}
+              value={settings.wakeWordSensitivity}
+              onChange={(e) =>
+                void updateSettings({
+                  wakeWordSensitivity: Number(e.target.value),
+                })
+              }
+              aria-label="Wake-word sensitivity"
+              className="w-36 accent-white cursor-pointer"
+            />
+            <span className="text-xs font-mono text-zinc-300 w-10 text-right tabular-nums">
+              {settings.wakeWordSensitivity.toFixed(2)}
+            </span>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <div className="text-sm text-zinc-200">Inactivity Auto-Standby Timeout</div>
+            <div className="text-xs text-zinc-500">
+              Automatically returns live conversation to standby and hands microphone back to local wake-word monitoring
+            </div>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {[
+              { sec: 15, label: '15s' },
+              { sec: 30, label: '30s' },
+              { sec: 45, label: '45s' },
+              { sec: 90, label: '90s' },
+              { sec: 0, label: 'Never' },
+            ].map((opt) => (
+              <button
+                key={opt.sec}
+                type="button"
+                onClick={() =>
+                  void updateSettings({ inactivityTimeoutSeconds: opt.sec })
+                }
+                className={`px-3 py-1.5 rounded-lg text-xs font-mono border transition-colors cursor-pointer ${
+                  settings.inactivityTimeoutSeconds === opt.sec
+                    ? 'bg-white text-black border-white'
+                    : 'bg-zinc-950 text-zinc-400 border-white/12 hover:text-white'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between gap-4">
+          <div>
+            <div className="text-sm text-zinc-200">Continuous Multi-Turn Follow-Up</div>
+            <div className="text-xs text-zinc-500">
+              Stay attentive after replies so you can keep talking without repeating &ldquo;Hey Jarvis&rdquo; (say &ldquo;Jarvis, go to sleep&rdquo; anytime)
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={settings.continuousFollowUp}
+            onClick={() =>
+              void updateSettings({
+                continuousFollowUp: !settings.continuousFollowUp,
+              })
+            }
+            className={`px-3.5 py-1.5 rounded-lg text-xs font-medium border whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+              settings.continuousFollowUp
+                ? 'bg-white text-black border-white'
+                : 'bg-zinc-950 text-zinc-400 border-white/15 hover:text-white'
+            }`}
+          >
+            {settings.continuousFollowUp ? 'Continuous' : 'Single Turn'}
+          </button>
+        </div>
+
+        <div className="flex items-center justify-between gap-4">
+          <div>
+            <div className="text-sm text-zinc-200">Activation &amp; Standby Chimes</div>
+            <div className="text-xs text-zinc-500">
+              Subtle local acoustic feedback when &ldquo;Hey Jarvis&rdquo; activates or enters standby
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={settings.activationChimeEnabled}
+            onClick={() =>
+              void updateSettings({
+                activationChimeEnabled: !settings.activationChimeEnabled,
+              })
+            }
+            className={`px-3.5 py-1.5 rounded-lg text-xs font-medium border whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+              settings.activationChimeEnabled
+                ? 'bg-white text-black border-white'
+                : 'bg-zinc-950 text-zinc-400 border-white/15 hover:text-white'
+            }`}
+          >
+            {settings.activationChimeEnabled ? 'Enabled' : 'Silent'}
+          </button>
+        </div>
+
+        <div className="flex items-center justify-between gap-4">
+          <div>
+            <div className="text-sm text-zinc-200">Windows Login Auto-Start &amp; Minimized Tray</div>
+            <div className="text-xs text-zinc-500">
+              Track user preference alongside windows-companion/register-startup.ps1 (Task Scheduler AtLogOn, LeastPrivilege)
+            </div>
+          </div>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={() =>
+                void updateSettings({
+                  autoStartOnWindowsLogin: !settings.autoStartOnWindowsLogin,
+                })
+              }
+              className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
+                settings.autoStartOnWindowsLogin
+                  ? 'bg-white text-black border-white'
+                  : 'bg-zinc-950 text-zinc-400 border-white/12 hover:text-white'
+              }`}
+            >
+              {settings.autoStartOnWindowsLogin ? 'Auto-Start: On' : 'Auto-Start: Off'}
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                void updateSettings({
+                  minimizedTrayStartup: !settings.minimizedTrayStartup,
+                })
+              }
+              className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
+                settings.minimizedTrayStartup
+                  ? 'bg-white text-black border-white'
+                  : 'bg-zinc-950 text-zinc-400 border-white/12 hover:text-white'
+              }`}
+            >
+              {settings.minimizedTrayStartup ? 'Tray Minimized' : 'Open Window'}
+            </button>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          <button
+            type="button"
+            onClick={() =>
+              void sendLifecycleCommand('simulate_wake_word', {
+                phrase: settings.wakePhrase,
+                confidence: 0.92,
+              })
+            }
+            className="px-3 py-1.5 rounded-lg text-xs font-mono border border-white/20 text-white hover:bg-white hover:text-black transition-colors cursor-pointer"
+          >
+            Test Wake (&ldquo;Hey Jarvis&rdquo;)
+          </button>
+          <button
+            type="button"
+            onClick={() => void sendLifecycleCommand('standby', { reason: 'manual' })}
+            className="px-3 py-1.5 rounded-lg text-xs font-mono border border-white/12 text-zinc-300 hover:text-white hover:border-white/30 transition-colors cursor-pointer"
+          >
+            Standby
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              void sendLifecycleCommand(
+                lifecycleSnapshot?.muted ? 'unmute' : 'mute',
+              )
+            }
+            className="px-3 py-1.5 rounded-lg text-xs font-mono border border-white/12 text-zinc-300 hover:text-white hover:border-white/30 transition-colors cursor-pointer"
+          >
+            {lifecycleSnapshot?.muted ? 'Unmute Mic' : 'Mute Mic'}
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              void sendLifecycleCommand(
+                lifecycleSnapshot?.paused ? 'resume' : 'pause',
+              )
+            }
+            className="px-3 py-1.5 rounded-lg text-xs font-mono border border-white/12 text-zinc-300 hover:text-white hover:border-white/30 transition-colors cursor-pointer"
+          >
+            {lifecycleSnapshot?.paused ? 'Resume Wake-Word' : 'Pause Wake-Word'}
+          </button>
+        </div>
+
+        <div className="rounded-lg border border-white/10 bg-zinc-950/70 px-3.5 py-2.5 text-[11px] font-mono text-zinc-400 space-y-1">
+          <div>
+            Security Boundary: Wake-word detection starts listening ONLY and is NOT user authentication. High-risk actions still require explicit UI/Companion approval.
+          </div>
+          {lifecycleSnapshot && (
+            <div className="text-zinc-500">
+              Engine: {lifecycleSnapshot.wakeWordBackend} · Single-Instance Lock:{' '}
+              {lifecycleSnapshot.singleInstanceLockActive ? 'Active' : 'Unlocked'} · Network:{' '}
+              {lifecycleSnapshot.networkOnline ? 'Online' : 'Offline'} · Mic Device:{' '}
+              {lifecycleSnapshot.micDeviceStatus}
+            </div>
+          )}
+          {lifecycleEvents.length > 0 && (
+            <div className="text-zinc-500 truncate">
+              Latest Event: {lifecycleEvents[0].type} — {lifecycleEvents[0].detail}
+            </div>
+          )}
+        </div>
       </div>
 
       {/* State Machine Diagnostics */}

@@ -6,12 +6,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List
 
-PROTOCOL_VERSION = "1.0.0"
+PROTOCOL_VERSION = "1.1.0"
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 DEFAULT_APPROVED_WEB_DOMAINS: List[str] = [
     "google.com",
     "www.google.com",
+    "duckduckgo.com",
+    "html.duckduckgo.com",
     "mail.google.com",
     "calendar.google.com",
     "drive.google.com",
@@ -31,6 +33,26 @@ DEFAULT_APPROVED_WEB_DOMAINS: List[str] = [
     "console.groq.com",
     "news.ycombinator.com",
     "arxiv.org",
+    "npmjs.com",
+    "www.npmjs.com",
+    "pypi.org",
+]
+
+DEFAULT_BLOCKED_SENSITIVE_APPS: List[str] = [
+    "1password",
+    "bitwarden",
+    "keepass",
+    "keepassxc",
+    "lastpass",
+    "dashlane",
+    "nordpass",
+    "roboform",
+    "credential manager",
+    "windows security",
+    "cmd",
+    "powershell",
+    "pwsh",
+    "regedit",
 ]
 
 
@@ -76,6 +98,16 @@ class CompanionConfig:
     default_timeout_seconds: float
     protocol_version: str = PROTOCOL_VERSION
     extra_approved_app_paths: Dict[str, str] = field(default_factory=dict)
+    default_allow_screen_capture: bool = False
+    default_allow_cloud_visual_disclosure: bool = False
+    browser_headless: bool = False
+    blocked_sensitive_apps: List[str] = field(default_factory=lambda: list(DEFAULT_BLOCKED_SENSITIVE_APPS))
+    app_url: str = "http://127.0.0.1:3000"
+    wake_word_enabled: bool = True
+    wake_phrase: str = "hey jarvis"
+    wake_word_sensitivity: float = 0.5
+    wake_word_model_dir: str = ""
+    tray_enabled: bool = True
 
 
 def validate_loopback_host(host: str) -> str:
@@ -131,6 +163,27 @@ def load_config(require_secret: bool = True) -> CompanionConfig:
                 if name.strip() and app_path.strip():
                     extra_apps[name.strip().lower()] = app_path.strip()
 
+    allow_screen = os.environ.get("COMPANION_ALLOW_SCREEN_CAPTURE", "false").strip().lower() == "true"
+    allow_cloud_vision = os.environ.get("COMPANION_ALLOW_CLOUD_VISUAL_DISCLOSURE", "false").strip().lower() == "true"
+    browser_headless = os.environ.get("COMPANION_BROWSER_HEADLESS", "false").strip().lower() == "true"
+    blocked_apps = _parse_csv(
+        os.environ.get("COMPANION_BLOCKED_APPS", ""),
+        DEFAULT_BLOCKED_SENSITIVE_APPS,
+    )
+    default_model_dir = str(Path(__file__).resolve().parent.parent / "models")
+    app_url = os.environ.get("PROJECT_X_APP_URL", "http://127.0.0.1:3000").strip() or "http://127.0.0.1:3000"
+    wake_enabled = os.environ.get("COMPANION_WAKE_WORD_ENABLED", "true").strip().lower() != "false"
+    wake_phrase = os.environ.get("COMPANION_WAKE_PHRASE", "hey jarvis").strip().lower() or "hey jarvis"
+    try:
+        wake_sensitivity = max(
+            0.1,
+            min(0.95, float(os.environ.get("COMPANION_WAKE_WORD_SENSITIVITY", "0.5"))),
+        )
+    except ValueError:
+        wake_sensitivity = 0.5
+    wake_model_dir = os.environ.get("COMPANION_WAKE_MODEL_DIR", default_model_dir).strip() or default_model_dir
+    tray_enabled = os.environ.get("COMPANION_TRAY_ENABLED", "true").strip().lower() != "false"
+
     return CompanionConfig(
         host=host,
         port=port,
@@ -142,6 +195,16 @@ def load_config(require_secret: bool = True) -> CompanionConfig:
         allow_any_public_https=allow_any_public_https,
         db_path=db_path,
         rate_limit_per_minute=max(10, int(os.environ.get("COMPANION_RATE_LIMIT_PER_MIN", "120"))),
-        default_timeout_seconds=max(2.0, float(os.environ.get("COMPANION_DEFAULT_TIMEOUT_SEC", "15.0"))),
+        default_timeout_seconds=max(2.0, float(os.environ.get("COMPANION_DEFAULT_TIMEOUT_SEC", "20.0"))),
         extra_approved_app_paths=extra_apps,
+        default_allow_screen_capture=allow_screen,
+        default_allow_cloud_visual_disclosure=allow_cloud_vision,
+        browser_headless=browser_headless,
+        blocked_sensitive_apps=[a.lower() for a in blocked_apps],
+        app_url=app_url,
+        wake_word_enabled=wake_enabled,
+        wake_phrase=wake_phrase,
+        wake_word_sensitivity=wake_sensitivity,
+        wake_word_model_dir=wake_model_dir,
+        tray_enabled=tray_enabled,
     )

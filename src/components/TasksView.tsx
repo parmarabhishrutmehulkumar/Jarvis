@@ -5,6 +5,7 @@ import {
   Clock,
   Download,
   FileText,
+  Play,
   Plus,
   RotateCcw,
   ShieldAlert,
@@ -37,6 +38,7 @@ const RUN_STATE_STYLE: Record<AgentTaskState, string> = {
   EXECUTING: 'text-white border-white/30',
   VERIFYING: 'text-zinc-200 border-white/25',
   REPLANNING: 'text-zinc-200 border-white/30',
+  PARTIALLY_COMPLETED: 'text-zinc-100 border-white/40 bg-white/8',
   COMPLETED: 'text-white border-white/20',
   FAILED: 'text-red-300 border-red-400/35',
   CANCELLED: 'text-zinc-500 border-white/10',
@@ -53,6 +55,7 @@ export function TasksView() {
     rejectAgentRun,
     cancelAgentRun,
     rollbackAgentRun,
+    resumeAgentRun,
     notes,
     addNote,
     removeNote,
@@ -63,6 +66,7 @@ export function TasksView() {
     companionStatus,
     companionAudit,
     companionApprovals,
+    companionUndoHistory,
     resolveCompanionApproval,
     refreshCompanion,
   } = useAssistant();
@@ -447,6 +451,16 @@ export function TasksView() {
               const hasRollbackable = run.plan.some(
                 (s) => s.status === 'verified' && !s.rolledBack,
               );
+              const isResumable =
+                (run.state === 'PARTIALLY_COMPLETED' ||
+                  run.state === 'FAILED' ||
+                  run.state === 'CANCELLED') &&
+                run.plan.some(
+                  (s) =>
+                    s.status !== 'verified' &&
+                    s.status !== 'skipped' &&
+                    s.status !== 'rolled_back',
+                );
 
               return (
                 <div
@@ -469,10 +483,41 @@ export function TasksView() {
                             · {run.replansUsed} replan(s)
                           </span>
                         )}
+                        {run.capabilityGap && (
+                          <span className="text-zinc-300">
+                            · gap: {run.capabilityGap.category}
+                          </span>
+                        )}
+                        {run.proposedSkillId && (
+                          <span className="text-zinc-300">
+                            · staged: {run.proposedSkillId}
+                          </span>
+                        )}
+                        {run.resumedFromSkillId && (
+                          <span className="text-white">
+                            · resumed: {run.resumedFromSkillId}
+                          </span>
+                        )}
                       </div>
                       <h3 className="text-sm font-medium text-white mt-2">
                         {run.objective}
                       </h3>
+                      {run.capabilityGap && (
+                        <div className="text-[11px] font-mono text-zinc-400 mt-1">
+                          Capability Gap [{run.capabilityGap.recommendedAction}]:{' '}
+                          {run.capabilityGap.summary}
+                        </div>
+                      )}
+                      {run.currentTarget && (
+                        <div className="text-[11px] font-mono text-zinc-400 mt-1">
+                          Target: {run.currentTarget}
+                        </div>
+                      )}
+                      {run.lastObservationSummary && (
+                        <div className="text-[11px] font-mono text-zinc-500 mt-0.5 truncate max-w-2xl">
+                          Observation: {run.lastObservationSummary}
+                        </div>
+                      )}
                     </div>
 
                     <div className="flex items-center gap-2 shrink-0">
@@ -494,6 +539,16 @@ export function TasksView() {
                         >
                           <RotateCcw className="w-3 h-3" />
                           <span>Rollback</span>
+                        </button>
+                      )}
+                      {isResumable && (
+                        <button
+                          type="button"
+                          onClick={() => void resumeAgentRun(run.id)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white text-black text-xs font-medium hover:bg-zinc-200 cursor-pointer"
+                        >
+                          <Play className="w-3 h-3" />
+                          <span>Resume Checkpoint</span>
                         </button>
                       )}
                     </div>
@@ -550,6 +605,50 @@ export function TasksView() {
                             <span>{art.label}</span>
                           </a>
                         ))}
+                    </div>
+                  )}
+
+                  {run.partialCompletion && (
+                    <div className="p-3 rounded-lg bg-black/70 border border-white/15 text-xs space-y-1">
+                      <div className="font-mono text-[11px] text-white">
+                        Partial Completion: {run.partialCompletion.completedStepCount}/
+                        {run.partialCompletion.totalStepCount} verified · Checkpoint{' '}
+                        {run.partialCompletion.resumableCheckpointId || run.checkpointId}
+                      </div>
+                      <div className="text-[11px] font-mono text-zinc-400">
+                        Verified: {run.partialCompletion.succeededSteps.join(', ') || 'none'}
+                      </div>
+                      <div className="text-[11px] font-mono text-red-300">
+                        Incomplete: {run.partialCompletion.failedSteps.join(', ') || 'none'}
+                      </div>
+                    </div>
+                  )}
+
+                  {run.diagnosis && (
+                    <div className="p-3 rounded-lg bg-black/70 border border-white/12 text-xs space-y-1">
+                      <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                        <span className="text-zinc-200">
+                          Diagnosis [{run.diagnosis.category}]
+                        </span>
+                        <span className="text-zinc-500">
+                          · {run.diagnosis.component} · {run.diagnosis.errorCode}
+                        </span>
+                      </div>
+                      <p className="text-zinc-400">{run.diagnosis.summary}</p>
+                    </div>
+                  )}
+
+                  {run.recoveryActions && run.recoveryActions.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 pt-1">
+                      {run.recoveryActions.map((act) => (
+                        <span
+                          key={act.id}
+                          title={act.detail}
+                          className="px-2 py-0.5 rounded border border-white/12 bg-black text-[10px] font-mono text-zinc-300"
+                        >
+                          {act.strategy}: {act.target}
+                        </span>
+                      ))}
                     </div>
                   )}
 
@@ -791,6 +890,34 @@ export function TasksView() {
                 </li>
               ))}
             </ul>
+          )}
+
+          {companionUndoHistory.length > 0 && (
+            <div className="pt-4 border-t border-white/10 space-y-2">
+              <div className="text-xs font-medium text-zinc-300">
+                Undoable Local File Actions ({companionUndoHistory.length})
+              </div>
+              <ul className="divide-y divide-white/10 border border-white/10 rounded-xl px-4 bg-zinc-950/60">
+                {companionUndoHistory.slice(0, 12).map((u) => (
+                  <li
+                    key={u.id}
+                    className="py-2.5 flex items-center justify-between gap-4 text-xs"
+                  >
+                    <div className="min-w-0 font-mono">
+                      <span className="text-white">{u.actionType}</span>
+                      <span className="text-zinc-400 ml-2 truncate">{u.targetPath}</span>
+                    </div>
+                    <span
+                      className={`text-[11px] font-mono shrink-0 ${
+                        u.reverted ? 'text-zinc-500' : 'text-zinc-300'
+                      }`}
+                    >
+                      {u.reverted ? 'reverted' : 'undoable'}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
           )}
         </div>
       )}

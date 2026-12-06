@@ -37,6 +37,7 @@ export type AgentTaskState =
   | 'EXECUTING'
   | 'VERIFYING'
   | 'REPLANNING'
+  | 'PARTIALLY_COMPLETED'
   | 'COMPLETED'
   | 'FAILED'
   | 'CANCELLED';
@@ -65,7 +66,7 @@ export interface AgentPlanStepSummary {
 }
 
 export interface AgentRunArtifact {
-  kind: 'document' | 'note' | 'task' | 'memory' | 'folder' | 'windows_action';
+  kind: 'document' | 'note' | 'task' | 'memory' | 'folder' | 'windows_action' | 'dynamic_skill';
   id: string;
   label: string;
   downloadUrl?: string;
@@ -94,15 +95,116 @@ export interface AgentExecutionRunSummary {
   replansUsed: number;
   maxReplans: number;
   pendingApproval: PendingApprovalSummary | null;
+  currentTarget?: string | null;
+  lastObservationSummary?: string | null;
   artifacts: AgentRunArtifact[];
   verificationSummary: string | null;
   finalSummary: string | null;
   error: string | null;
   usage: TokenUsageMetrics;
   latencyMs: number;
+  capabilityGap?: {
+    id: string;
+    category: string;
+    summary: string;
+    recommendedAction: string;
+    proposedSkillId?: string;
+  } | null;
+  proposedSkillId?: string | null;
+  proposedSkillRecordId?: string | null;
+  resumedFromSkillId?: string | null;
+  diagnosis?: RootCauseDiagnosisSummary | null;
+  recoveryActions?: RecoveryActionSummary[];
+  partialCompletion?: PartialCompletionSummary | null;
+  checkpointId?: string | null;
   createdAt: string;
   updatedAt: string;
   completedAt: string | null;
+}
+
+export interface RootCauseDiagnosisSummary {
+  id: string;
+  category: string;
+  severity: 'low' | 'medium' | 'high' | 'critical';
+  retryable: boolean;
+  recoverableByFallback: boolean;
+  recoverableByReplan: boolean;
+  component: string;
+  capabilityOrService: string;
+  errorCode: string;
+  summary: string;
+  evidence: string[];
+  suggestedActions: string[];
+  diagnosedAt: string;
+}
+
+export interface RecoveryActionSummary {
+  id: string;
+  strategy: string;
+  target: string;
+  succeeded: boolean;
+  detail: string;
+  timestamp: string;
+}
+
+export interface PartialCompletionSummary {
+  completedStepCount: number;
+  failedStepCount: number;
+  totalStepCount: number;
+  succeededSteps: string[];
+  failedSteps: string[];
+  resumableCheckpointId?: string | null;
+}
+
+export type CircuitBreakerState = 'CLOSED' | 'OPEN' | 'HALF_OPEN';
+
+export interface ServiceHealthRecord {
+  serviceId: string;
+  state: CircuitBreakerState;
+  failureCount: number;
+  consecutiveFailures: number;
+  successCount: number;
+  lastFailureAt: string | null;
+  lastSuccessAt: string | null;
+  openedAt: string | null;
+  cooldownUntil: string | null;
+  totalTrips: number;
+  lastErrorMessage?: string;
+  lastDiagnosis?: RootCauseDiagnosisSummary;
+}
+
+export interface ExecutionCheckpointSummary {
+  checkpointId: string;
+  runId: string;
+  sessionId: string;
+  objective: string;
+  state: string;
+  completedStepIds: string[];
+  nextStepIndex: number;
+  idempotencyKeys: string[];
+  artifactCount: number;
+  updatedAt: string;
+  resumable: boolean;
+  lastError?: string | null;
+}
+
+export interface RecoveryProgressEventItem {
+  type: string;
+  timestamp: number;
+  runId?: string;
+  sessionId?: string;
+  serviceId?: string;
+  detail: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface RecoveryHealthOverview {
+  services: ServiceHealthRecord[];
+  recentDiagnoses: RootCauseDiagnosisSummary[];
+  recentEvents: RecoveryProgressEventItem[];
+  persistedDiagnoses: RootCauseDiagnosisSummary[];
+  checkpoints: ExecutionCheckpointSummary[];
+  sandbox: SkillSandboxAvailability;
 }
 
 export interface NoteItem {
@@ -218,6 +320,63 @@ export interface CompanionStatusSnapshot {
   lastError: string | null;
 }
 
+export interface CompanionPrivacyPolicy {
+  allowScreenCapture: boolean;
+  allowCloudVisualDisclosure: boolean;
+  allowBrowserAutomation: boolean;
+  allowGuiAutomation: boolean;
+  allowDevWorkspaceWrite: boolean;
+  blockedApps: string[];
+  allowedApps: string[];
+  updatedAt?: number | null;
+}
+
+export interface CompanionWindowInfo {
+  handle: number;
+  title: string;
+  processName?: string;
+  pid?: number;
+  isActive?: boolean;
+  minimized?: boolean;
+}
+
+export interface CompanionUiElement {
+  name: string;
+  controlType: string;
+  automationId?: string;
+  enabled?: boolean;
+  isPassword?: boolean;
+}
+
+export interface CompanionEnvironmentSnapshot {
+  observedAt: string;
+  platform: string;
+  windowsHost: boolean;
+  activeWindow: CompanionWindowInfo | null;
+  openWindows: CompanionWindowInfo[];
+  interactiveElements: CompanionUiElement[];
+  ocrExcerpt?: string | null;
+  detectedWorkspaces?: Array<{
+    name: string;
+    path: string;
+    kind?: string;
+    hasPackageJson?: boolean;
+    hasPyproject?: boolean;
+  }>;
+  authorizedFolders?: Record<string, string>;
+}
+
+export interface CompanionUndoEntry {
+  id: string;
+  actionType: string;
+  targetPath: string;
+  previousPath?: string | null;
+  existedBefore: boolean;
+  reverted: boolean;
+  createdAt: number;
+  revertedAt?: number | null;
+}
+
 export interface TranscriptEntry {
   id: string;
   role: 'user' | 'assistant' | 'system';
@@ -324,6 +483,18 @@ export interface AssistantSettings {
   enableTools: boolean;
   requestTimeoutMs: number;
   maxRetries: number;
+  wakeWordEnabled: boolean;
+  wakePhrase: string;
+  wakeWordSensitivity: number;
+  inactivityTimeoutSeconds: number;
+  continuousFollowUp: boolean;
+  activationChimeEnabled: boolean;
+  autoStartOnWindowsLogin: boolean;
+  minimizedTrayStartup: boolean;
+  lifecycleNotifications: boolean;
+  micMuted: boolean;
+  micDevicePreferred: string;
+  postSpeechCooldownMs: number;
 }
 
 export interface SkillModuleInfo {
@@ -439,4 +610,199 @@ export interface StateTransitionEvent {
   to: AssistantState;
   reason: string;
   timestamp: string;
+}
+
+export type DynamicSkillLifecycleState =
+  | 'PROPOSED'
+  | 'GENERATED'
+  | 'VALIDATING'
+  | 'TESTING'
+  | 'AWAITING_APPROVAL'
+  | 'APPROVED'
+  | 'ACTIVE'
+  | 'FAILED'
+  | 'REJECTED'
+  | 'DISABLED'
+  | 'REVOKED';
+
+export interface DynamicSkillRecordSummary {
+  id: string;
+  skillId: string;
+  status: DynamicSkillLifecycleState;
+  version: string;
+  contentHash: string;
+  approvedVersionHash: string | null;
+  approvedAt: string | null;
+  rejectedReason: string | null;
+  revokedReason: string | null;
+  executionEnvironment:
+    | 'governed_capability_workflow'
+    | 'unverified_no_os_sandbox'
+    | 'external_os_sandbox';
+  manifest: {
+    skillId: string;
+    name: string;
+    description: string;
+    version: string;
+    implementationType: 'declarative_workflow' | 'executable_code';
+    category: string;
+    requiredPermissions: string[];
+    dependencies: string[];
+    documentation: string;
+    verificationCriteria: string;
+    rollbackStrategy: string;
+    riskLevel: 'low' | 'moderate' | 'high';
+    mutating: boolean;
+    inputSchema: Record<string, unknown>;
+    outputSchema: Record<string, unknown>;
+  };
+  implementation:
+    | {
+        type: 'declarative_workflow';
+        steps: Array<{
+          stepId: string;
+          title: string;
+          capabilityName: string;
+          dependsOn: string[];
+          onError: string;
+        }>;
+        errorHandling: string;
+        sourceCodePreview: string;
+      }
+    | {
+        type: 'executable_code';
+        language: 'javascript' | 'python';
+        sourceCode: string;
+        entrypoint: string;
+      };
+  validationReport: {
+    valid: boolean;
+    checkedAt: string;
+    checks: Array<{ name: string; passed: boolean; severity: string; detail: string }>;
+    staticSecurityFindings: string[];
+    summary: string;
+  } | null;
+  testEvidence: {
+    executedAt: string;
+    sandboxEnvironment: string;
+    sandboxAvailable: boolean;
+    sandboxStatus: string;
+    passed: boolean;
+    totalTests: number;
+    passedTests: number;
+    cases: Array<{
+      id: string;
+      description: string;
+      passed: boolean;
+      executedInSandbox: boolean;
+      outputSummary: string;
+      error?: string;
+    }>;
+    summary: string;
+  } | null;
+  versions: Array<{
+    version: string;
+    contentHash: string;
+    createdAt: string;
+    changeNote: string;
+  }>;
+  usageCount: number;
+  pendingResumeRunId?: string | null;
+  originObjective?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CapabilityGapSummary {
+  id: string;
+  objective: string;
+  category: string;
+  summary: string;
+  rationale: string;
+  matchedExistingCapabilities: string[];
+  recommendedAction: string;
+  proposedSkillId?: string;
+  createdAt: string;
+}
+
+export interface SkillSandboxAvailability {
+  osSandboxAvailable: boolean;
+  declarativeWorkflowIsolationAvailable: boolean;
+  environment: string;
+  verificationMethod?: string;
+  isolationMechanism?: string;
+  attestedAt?: string;
+  reason: string;
+}
+
+export interface SkillLifecycleEventItem {
+  type: string;
+  timestamp: number;
+  skillId?: string;
+  skillRecordId?: string;
+  status?: DynamicSkillLifecycleState;
+  detail: string;
+}
+
+export type LifecycleMode =
+  | 'STANDBY'
+  | 'LISTENING_ACTIVE'
+  | 'CONVERSING'
+  | 'SPEAKING'
+  | 'PAUSED'
+  | 'MUTED'
+  | 'RECOVERING'
+  | 'SHUTTING_DOWN';
+
+export type MicOwner =
+  | 'none'
+  | 'companion_wake_word'
+  | 'browser_live_audio'
+  | 'releasing';
+
+export interface LifecycleEventItem {
+  id: string;
+  type: string;
+  timestamp: number;
+  mode: LifecycleMode;
+  micOwner: MicOwner;
+  detail: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface LifecycleSnapshot {
+  mode: LifecycleMode;
+  micOwner: MicOwner;
+  micLeaseId: string | null;
+  micDeviceStatus: 'ready' | 'disconnected' | 'recovering' | 'unavailable';
+  assistantSpeaking: boolean;
+  wakeWordSuppressedUntil: number;
+  wakeWordSuppressed: boolean;
+  paused: boolean;
+  muted: boolean;
+  companionLifecycleConnected: boolean;
+  wakeWordEngineReady: boolean;
+  wakeWordBackend: string;
+  singleInstanceLockActive: boolean;
+  networkOnline: boolean;
+  lastWakeAt: number | null;
+  lastSleepAt: number | null;
+  lastPowerResumeAt: number | null;
+  lastError: string | null;
+  recentEvents: LifecycleEventItem[];
+  config: {
+    wakeWordEnabled: boolean;
+    wakePhrase: string;
+    wakeWordSensitivity: number;
+    inactivityTimeoutSeconds: number;
+    continuousFollowUp: boolean;
+    activationChimeEnabled: boolean;
+    autoStartOnWindowsLogin: boolean;
+    minimizedTrayStartup: boolean;
+    lifecycleNotifications: boolean;
+    micMuted: boolean;
+    micDevicePreferred: string;
+    postSpeechCooldownMs: number;
+  };
+  securityBoundaryNotice: string;
 }

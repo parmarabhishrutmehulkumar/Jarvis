@@ -120,6 +120,25 @@ export class RuntimeEnvironmentObserver implements EnvironmentObserver {
       observedAt: now.toISOString(),
     });
 
+    const lastEnv = defaultCompanionClient.getLastEnvironment();
+    if (companion.connected && lastEnv) {
+      const activeLabel = lastEnv.activeWindow
+        ? `${lastEnv.activeWindow.title} (${lastEnv.activeWindow.processName || 'app'})`
+        : 'Unknown';
+      const workspacesLabel =
+        lastEnv.detectedWorkspaces && lastEnv.detectedWorkspaces.length > 0
+          ? `; dev projects: ${lastEnv.detectedWorkspaces.map((w) => w.name).slice(0, 6).join(', ')}`
+          : '';
+      base.push({
+        id: 'windows-environment-observation',
+        source: 'workspace',
+        label: 'Windows Environment',
+        summary: `Active window: ${activeLabel}; open windows: ${lastEnv.openWindows.length}; UI elements: ${lastEnv.interactiveElements.length}${workspacesLabel}`,
+        sensitivity: 'standard',
+        observedAt: lastEnv.observedAt || now.toISOString(),
+      });
+    }
+
     const custom = sessionObservations.get(this.sessionId) ?? [];
     const extra = input?.extraObservations ?? [];
     return [...base, ...custom, ...extra];

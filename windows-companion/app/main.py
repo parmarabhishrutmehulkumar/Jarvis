@@ -18,7 +18,14 @@ from pydantic import BaseModel, ConfigDict, Field
 from .audit_db import AuditDatabase
 from .capabilities.registry import CapabilityRegistry
 from .config import CompanionConfig, PROTOCOL_VERSION, load_config
+from .lifecycle import (
+    CompanionLifecycleService,
+    DuplicateInstanceError,
+    SingleInstanceLock,
+    WakeWordConfig,
+)
 from .security import SecurityError, SecurityKernel
+from .tray import CompanionSystemTray
 
 
 class AuthSessionRequest(BaseModel):
@@ -52,6 +59,32 @@ class EmergencyStopRequest(BaseModel):
     reason: str = Field(default="User triggered emergency stop", max_length=200)
 
 
+class UpdatePolicyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    allowScreenCapture: Optional[bool] = None
+    allowCloudVisualDisclosure: Optional[bool] = None
+    allowBrowserAutomation: Optional[bool] = None
+    allowGuiAutomation: Optional[bool] = None
+    allowDevWorkspaceWrite: Optional[bool] = None
+    blockedApps: Optional[list[str]] = None
+    allowedApps: Optional[list[str]] = None
+
+
+class LifecycleConfigPatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    wakeWordEnabled: Optional[bool] = None
+    wakePhrase: Optional[str] = Field(default=None, min_length=2, max_length=48)
+    sensitivity: Optional[float] = Field(default=None, ge=0.1, le=0.95)
+    muted: Optional[bool] = None
+    postSpeechCooldownMs: Optional[int] = Field(default=None, ge=250, le=5000)
+
+
+class LifecycleCommandRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: str = Field(min_length=1, max_length=40)
+    payload: Dict[str, Any] = Field(default_factory=dict)
+
+
 class WebSocketHub:
     def __init__(self) -> None:
         self._clients: Set[WebSocket] = set()
@@ -82,16 +115,53 @@ class WebSocketHub:
                     self._clients.discard(ws)
 
 
-def create_app(config: Optional[CompanionConfig] = None) -> FastAPI:
+def create_app(
+    config: Optional[CompanionConfig] = None,
+    *,
+    enable_background_lifecycle: bool = False,
+) -> FastAPI:
     cfg = config or load_config(require_secret=True)
     audit_db = AuditDatabase(cfg.db_path)
     security = SecurityKernel(cfg)
     ws_hub = WebSocketHub()
     registry = CapabilityRegistry(cfg, security, audit_db, publish_event=ws_hub.broadcast)
+    lifecycle = CompanionLifecycleService(
+        wake_config=WakeWordConfig(
+            enabled=cfg.wake_word_enabled,
+            phrase=cfg.wake_phrase,
+            sensitivity=cfg.wake_word_sensitivity,
+            model_dir=cfg.wake_word_model_dir,
+        ),
+        publish_async=ws_hub.broadcast,
+        on_exit_requested=lambda: os._exit(0) if enable_background_lifecycle else None,
+        on_restart_requested=lambda: (
+            os.execv(sys.executable, [sys.executable, "-m", "app.main"])
+            if enable_background_lifecycle
+            else None
+        ),
+    )
+    tray_holder: Dict[str, Any] = {"tray": None}
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        loop = asyncio.get_running_loop()
+        lifecycle.bind_event_loop(loop)
+        if enable_background_lifecycle:
+            lifecycle.startup(loop)
+            if cfg.tray_enabled:
+                tray = CompanionSystemTray(
+                    lifecycle=lifecycle,
+                    app_url=cfg.app_url,
+                    loop=loop,
+                    on_exit=lambda: os.kill(os.getpid(), 15),
+                )
+                tray_holder["tray"] = tray
+                tray.start()
         yield
+        if tray_holder["tray"] is not None:
+            tray_holder["tray"].stop()
+        lifecycle.shutdown()
+        await registry.browser_manager.close_all()
         audit_db.close()
 
     app = FastAPI(
@@ -113,6 +183,7 @@ def create_app(config: Optional[CompanionConfig] = None) -> FastAPI:
     app.state.security = security
     app.state.registry = registry
     app.state.ws_hub = ws_hub
+    app.state.lifecycle = lifecycle
 
     @app.exception_handler(SecurityError)
     async def security_error_handler(_request: Request, exc: SecurityError) -> JSONResponse:
@@ -307,6 +378,73 @@ def create_app(config: Optional[CompanionConfig] = None) -> FastAPI:
             "entries": audit_db.list_audit(limit=limit),
         }
 
+    @app.get("/v1/environment")
+    async def get_environment(
+        includeUiTree: bool = True,
+        includeOcr: bool = False,
+        _auth: Dict[str, Any] = Depends(require_auth),
+    ) -> JSONResponse:
+        outcome = await registry.execute(
+            tool_name="win_observe_environment",
+            raw_args={"includeUiTree": includeUiTree, "includeOcr": includeOcr, "maxElements": 35},
+        )
+        return JSONResponse(status_code=200 if outcome.get("ok") else 501, content=outcome)
+
+    @app.get("/v1/policy")
+    async def get_policy(_auth: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
+        return {
+            "ok": True,
+            "policy": security.get_effective_policy(audit_db.get_policy_map()),
+        }
+
+    @app.patch("/v1/policy")
+    async def update_policy(
+        body: UpdatePolicyRequest,
+        _auth: Dict[str, Any] = Depends(require_auth),
+    ) -> Dict[str, Any]:
+        patch = {k: v for k, v in body.model_dump().items() if v is not None}
+        if patch:
+            audit_db.set_policy_values(patch)
+        effective = security.get_effective_policy(audit_db.get_policy_map())
+        await ws_hub.broadcast({"type": "policy_updated", "policy": effective})
+        return {"ok": True, "policy": effective}
+
+    @app.get("/v1/undo-history")
+    async def get_undo_history(limit: int = 30, _auth: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
+        return {"ok": True, "entries": audit_db.list_undo_entries(limit=limit)}
+
+    @app.get("/v1/lifecycle/status")
+    async def get_lifecycle_status(_auth: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
+        return {"ok": True, "lifecycle": lifecycle.get_status()}
+
+    @app.patch("/v1/lifecycle/config")
+    async def patch_lifecycle_config(
+        body: LifecycleConfigPatchRequest,
+        _auth: Dict[str, Any] = Depends(require_auth),
+    ) -> Dict[str, Any]:
+        patch: Dict[str, Any] = {}
+        if body.wakeWordEnabled is not None:
+            patch["enabled"] = body.wakeWordEnabled
+        if body.wakePhrase is not None:
+            patch["phrase"] = body.wakePhrase
+        if body.sensitivity is not None:
+            patch["sensitivity"] = body.sensitivity
+        if body.muted is not None:
+            patch["muted"] = body.muted
+        if body.postSpeechCooldownMs is not None:
+            patch["post_speech_cooldown_ms"] = body.postSpeechCooldownMs
+        status = lifecycle.update_config(patch)
+        await ws_hub.broadcast({"type": "lifecycle_updated", "lifecycle": status})
+        return {"ok": True, "lifecycle": status}
+
+    @app.post("/v1/lifecycle/command")
+    async def run_lifecycle_command(
+        body: LifecycleCommandRequest,
+        _auth: Dict[str, Any] = Depends(require_auth),
+    ) -> Dict[str, Any]:
+        status = await lifecycle.handle_command(body.action, body.payload)
+        return {"ok": True, "lifecycle": status}
+
     @app.websocket("/v1/ws")
     async def companion_ws(websocket: WebSocket) -> None:
         origin = websocket.headers.get("origin")
@@ -348,9 +486,19 @@ def create_app(config: Optional[CompanionConfig] = None) -> FastAPI:
 
 
 def run_server() -> None:
-    cfg = load_config(require_secret=True)
-    app = create_app(cfg)
-    uvicorn.run(app, host=cfg.host, port=cfg.port, log_level=os.environ.get("COMPANION_LOG_LEVEL", "info"))
+    lock = SingleInstanceLock()
+    try:
+        lock.acquire()
+    except DuplicateInstanceError as exc:
+        print(f"[PROJECT X Companion] {exc}", file=sys.stderr)
+        sys.exit(2)
+
+    try:
+        cfg = load_config(require_secret=True)
+        app = create_app(cfg, enable_background_lifecycle=True)
+        uvicorn.run(app, host=cfg.host, port=cfg.port, log_level=os.environ.get("COMPANION_LOG_LEVEL", "info"))
+    finally:
+        lock.release()
 
 
 if __name__ == "__main__":

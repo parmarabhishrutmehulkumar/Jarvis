@@ -1,6 +1,220 @@
 {
   "memories": [
     {
+      "id": "dbfb4158-6fb5-43a9-b789-26ba7278ba26",
+      "title": "Skill Workflow: Persist Check e4e4f8",
+      "content": "Approved reusable workflow \"wf_persist_check_e4e4f8\" (v1.0.0): Reusable declarative workflow composed from: calculate_expression.. Steps: calculate_expression. Trigger hints: persist, math, check, workflow.",
+      "category": "procedure",
+      "memoryType": "procedural",
+      "sensitivity": "standard",
+      "confidence": "confirmed",
+      "certaintyScore": 0.98,
+      "importance": 4,
+      "source": "system",
+      "tags": [
+        "dynamic_skill",
+        "wf_persist_check_e4e4f8",
+        "persist",
+        "math",
+        "check",
+        "workflow"
+      ],
+      "conflictKey": "skill:wf_persist_check_e4e4f8",
+      "version": 1,
+      "expiresAt": null,
+      "accessCount": 0,
+      "createdAt": "2026-12-06T11:20:31.200Z",
+      "updatedAt": "2026-12-06T11:20:31.200Z"
+    },
+    {
+      "id": "48cf16a3-baae-4abf-8f52-17ae6e1e1992",
+      "title": "Skill Workflow: Hash Check 5e4621",
+      "content": "Approved reusable workflow \"wf_hash_check_5e4621\" (v1.0.0): Reusable declarative workflow composed from: create_note.. Steps: create_note. Trigger hints: hash, check, note, workflow.",
+      "category": "procedure",
+      "memoryType": "procedural",
+      "sensitivity": "standard",
+      "confidence": "confirmed",
+      "certaintyScore": 0.98,
+      "importance": 4,
+      "source": "system",
+      "tags": [
+        "dynamic_skill",
+        "wf_hash_check_5e4621",
+        "hash",
+        "check",
+        "note",
+        "workflow"
+      ],
+      "conflictKey": "skill:wf_hash_check_5e4621",
+      "version": 1,
+      "expiresAt": null,
+      "accessCount": 0,
+      "createdAt": "2026-12-06T11:20:31.137Z",
+      "updatedAt": "2026-12-06T11:20:31.137Z"
+    },
+    {
+      "id": "283be28a-ec9d-4507-a5bf-7fa99b8b2f2e",
+      "title": "Skill Workflow: Persist Check 6456ce",
+      "content": "Approved reusable workflow \"wf_persist_check_6456ce\" (v1.0.0): Reusable declarative workflow composed from: calculate_expression.. Steps: calculate_expression. Trigger hints: persist, math, check, workflow.",
+      "category": "procedure",
+      "memoryType": "procedural",
+      "sensitivity": "standard",
+      "confidence": "confirmed",
+      "certaintyScore": 0.98,
+      "importance": 4,
+      "source": "system",
+      "tags": [
+        "dynamic_skill",
+        "wf_persist_check_6456ce",
+        "persist",
+        "math",
+        "check",
+        "workflow"
+      ],
+      "conflictKey": "skill:wf_persist_check_6456ce",
+      "version": 1,
+      "expiresAt": null,
+      "lastAccessedAt": "2026-12-06T11:20:29.289Z",
+      "accessCount": 1,
+      "createdAt": "2026-12-06T11:20:06.381Z",
+      "updatedAt": "2026-12-06T11:20:29.290Z"
+    },
+    {
+      "id": "4b42ceb3-44fd-4a43-8a6d-b3af9b72060f",
+      "title": "Skill Workflow: Hash Check f5bcea",
+      "content": "Approved reusable workflow \"wf_hash_check_f5bcea\" (v1.0.0): Reusable declarative workflow composed from: create_note.. Steps: create_note. Trigger hints: hash, check, note, workflow.",
+      "category": "procedure",
+      "memoryType": "procedural",
+      "sensitivity": "standard",
+      "confidence": "confirmed",
+      "certaintyScore": 0.98,
+      "importance": 4,
+      "source": "system",
+      "tags": [
+        "dynamic_skill",
+        "wf_hash_check_f5bcea",
+        "hash",
+        "check",
+        "note",
+        "workflow"
+      ],
+      "conflictKey": "skill:wf_hash_check_f5bcea",
+      "version": 1,
+      "expiresAt": null,
+      "lastAccessedAt": "2026-12-06T11:20:29.294Z",
+      "accessCount": 1,
+      "createdAt": "2026-12-06T11:20:06.317Z",
+      "updatedAt": "2026-12-06T11:20:29.295Z"
+    },
+    {
+      "id": "c351d07f-f6ae-4361-8b81-2cb211fd125f",
+      "title": "Skill Workflow: Persist Check 5b3744",
+      "content": "Approved reusable workflow \"wf_persist_check_5b3744\" (v1.0.0): Reusable declarative workflow composed from: calculate_expression.. Steps: calculate_expression. Trigger hints: persist, math, check, workflow.",
+      "category": "procedure",
+      "memoryType": "procedural",
+      "sensitivity": "standard",
+      "confidence": "confirmed",
+      "certaintyScore": 0.98,
+      "importance": 4,
+      "source": "system",
+      "tags": [
+        "dynamic_skill",
+        "wf_persist_check_5b3744",
+        "persist",
+        "math",
+        "check",
+        "workflow"
+      ],
+      "conflictKey": "skill:wf_persist_check_5b3744",
+      "version": 1,
+      "expiresAt": null,
+      "lastAccessedAt": "2026-12-06T11:20:29.298Z",
+      "accessCount": 2,
+      "createdAt": "2026-12-06T11:02:42.713Z",
+      "updatedAt": "2026-12-06T11:20:29.299Z"
+    },
+    {
+      "id": "8ff416b4-ce65-4fad-93e7-7d7cd7a8bac6",
+      "title": "Skill Workflow: Hash Check 60178c",
+      "content": "Approved reusable workflow \"wf_hash_check_60178c\" (v1.0.0): Reusable declarative workflow composed from: create_note.. Steps: create_note. Trigger hints: hash, check, note, workflow.",
+      "category": "procedure",
+      "memoryType": "procedural",
+      "sensitivity": "standard",
+      "confidence": "confirmed",
+      "certaintyScore": 0.98,
+      "importance": 4,
+      "source": "system",
+      "tags": [
+        "dynamic_skill",
+        "wf_hash_check_60178c",
+        "hash",
+        "check",
+        "note",
+        "workflow"
+      ],
+      "conflictKey": "skill:wf_hash_check_60178c",
+      "version": 1,
+      "expiresAt": null,
+      "lastAccessedAt": "2026-12-06T11:20:29.302Z",
+      "accessCount": 2,
+      "createdAt": "2026-12-06T11:02:42.654Z",
+      "updatedAt": "2026-12-06T11:20:29.304Z"
+    },
+    {
+      "id": "eb339938-e2fa-44a6-ae0a-c13a77a95a1f",
+      "title": "Skill Workflow: Persist Check d4c726",
+      "content": "Approved reusable workflow \"wf_persist_check_d4c726\" (v1.0.0): Reusable declarative workflow composed from: calculate_expression.. Steps: calculate_expression. Trigger hints: persist, math, check, workflow.",
+      "category": "procedure",
+      "memoryType": "procedural",
+      "sensitivity": "standard",
+      "confidence": "confirmed",
+      "certaintyScore": 0.98,
+      "importance": 4,
+      "source": "system",
+      "tags": [
+        "dynamic_skill",
+        "wf_persist_check_d4c726",
+        "persist",
+        "math",
+        "check",
+        "workflow"
+      ],
+      "conflictKey": "skill:wf_persist_check_d4c726",
+      "version": 1,
+      "expiresAt": null,
+      "lastAccessedAt": "2026-12-06T11:20:29.307Z",
+      "accessCount": 3,
+      "createdAt": "2026-12-06T11:02:18.511Z",
+      "updatedAt": "2026-12-06T11:20:29.308Z"
+    },
+    {
+      "id": "67d7694d-1a11-4bf3-a734-551906b1f2ad",
+      "title": "Skill Workflow: Hash Check 6664b8",
+      "content": "Approved reusable workflow \"wf_hash_check_6664b8\" (v1.0.0): Reusable declarative workflow composed from: create_note.. Steps: create_note. Trigger hints: hash, check, note, workflow.",
+      "category": "procedure",
+      "memoryType": "procedural",
+      "sensitivity": "standard",
+      "confidence": "confirmed",
+      "certaintyScore": 0.98,
+      "importance": 4,
+      "source": "system",
+      "tags": [
+        "dynamic_skill",
+        "wf_hash_check_6664b8",
+        "hash",
+        "check",
+        "note",
+        "workflow"
+      ],
+      "conflictKey": "skill:wf_hash_check_6664b8",
+      "version": 1,
+      "expiresAt": null,
+      "lastAccessedAt": "2026-12-06T11:20:29.316Z",
+      "accessCount": 3,
+      "createdAt": "2026-12-06T11:02:18.446Z",
+      "updatedAt": "2026-12-06T11:20:29.317Z"
+    },
+    {
       "id": "1588f7c6-73b3-485b-af91-b7919a297785",
       "title": "Workflow: Calculate (15 * 4) + sqrt(81) and save a short note titled Smoke",
       "content": "Verified 2-step workflow (calculate_expression -> create_note): • (15 * 4) + sqrt(81) = 69\n• Created note \"Smoke Math\"",
@@ -14,8 +228,8 @@
       "tags": [],
       "version": 1,
       "expiresAt": null,
-      "lastAccessedAt": "2026-12-05T18:43:34.122Z",
-      "accessCount": 2,
+      "lastAccessedAt": "2026-12-06T11:20:29.321Z",
+      "accessCount": 10,
       "embedding": [
         -0.010887638,
         -0.0110411905,
@@ -3092,7 +3306,7 @@
       ],
       "embeddingHash": "7e0e86001f534fc5",
       "createdAt": "2026-12-05T17:57:08.783Z",
-      "updatedAt": "2026-12-05T18:43:34.123Z"
+      "updatedAt": "2026-12-06T11:20:29.322Z"
     }
   ],
   "tasks": [],
@@ -3216,6 +3430,168 @@
       "completedAt": "2026-12-05T17:57:08.767Z"
     }
   ],
+  "dynamicSkills": [],
+  "capabilityGaps": [
+    {
+      "id": "f489991e-eb2c-482c-a4f0-26c88d8b9508",
+      "objective": "Create a folder called Research on my Desktop and open it",
+      "sessionId": "hosted-win-test",
+      "runId": "8d556b1b-d770-4eec-88d0-40b6fc4f2d85",
+      "category": "companion_disconnected",
+      "summary": "Local Windows Companion is disconnected.",
+      "rationale": "Matching Windows capabilities exist in the protocol, but the local Windows Companion bridge is currently offline.",
+      "matchedExistingCapabilities": [],
+      "recommendedAction": "connect_companion",
+      "createdAt": "2026-12-06T11:20:34.622Z",
+      "resolvedAt": null
+    },
+    {
+      "id": "1ee58329-07ed-4295-97fa-cf600d49bdc6",
+      "objective": "Create a folder called Research on my Desktop and open it",
+      "sessionId": "hosted-win-test",
+      "runId": "ed8c06af-daaa-4576-a946-fd831636d272",
+      "category": "companion_disconnected",
+      "summary": "Local Windows Companion is disconnected.",
+      "rationale": "Matching Windows capabilities exist in the protocol, but the local Windows Companion bridge is currently offline.",
+      "matchedExistingCapabilities": [],
+      "recommendedAction": "connect_companion",
+      "createdAt": "2026-12-06T11:20:09.857Z",
+      "resolvedAt": null
+    },
+    {
+      "id": "2f0d5924-2e88-4022-8ec8-1765780032cb",
+      "objective": "Create a folder called Research on my Desktop and open it",
+      "sessionId": "hosted-win-test",
+      "runId": "1df74a28-f5dc-418a-b8b3-ea05ff28e7b5",
+      "category": "companion_disconnected",
+      "summary": "Local Windows Companion is disconnected.",
+      "rationale": "Matching Windows capabilities exist in the protocol, but the local Windows Companion bridge is currently offline.",
+      "matchedExistingCapabilities": [],
+      "recommendedAction": "connect_companion",
+      "createdAt": "2026-12-06T11:02:43.793Z",
+      "resolvedAt": null
+    },
+    {
+      "id": "eb213155-9b65-4eda-90f2-c05d48b11fd0",
+      "objective": "Create a folder called Research on my Desktop and open it",
+      "sessionId": "hosted-win-test",
+      "runId": "aaa91dac-ee7f-4b04-850f-2342f903505c",
+      "category": "companion_disconnected",
+      "summary": "Local Windows Companion is disconnected.",
+      "rationale": "Matching Windows capabilities exist in the protocol, but the local Windows Companion bridge is currently offline.",
+      "matchedExistingCapabilities": [],
+      "recommendedAction": "connect_companion",
+      "createdAt": "2026-12-06T11:02:19.607Z",
+      "resolvedAt": null
+    }
+  ],
+  "checkpoints": [
+    {
+      "checkpointId": "chk_dde37f2f-fab",
+      "runId": "dde37f2f-fab7-4560-ac10-1fb0fc1f912b",
+      "sessionId": "phase8-resume-c762ae",
+      "objective": "Compute revenue projection (40 * 5)",
+      "state": "COMPLETED",
+      "completedStepIds": [
+        "step_resumed_0"
+      ],
+      "nextStepIndex": 1,
+      "idempotencyKeys": [
+        "dde37f2f-fab7-4560-ac10-1fb0fc1f912b:step_resumed_0:wf_resume_calc_aa8b5e:e003148b31176ac68fa888b9"
+      ],
+      "artifactCount": 0,
+      "updatedAt": "2026-12-06T11:20:31.955Z",
+      "resumable": false,
+      "lastError": null
+    },
+    {
+      "checkpointId": "chk_909ab410-87c",
+      "runId": "909ab410-87c3-4c45-aa4c-6eabe0925fe5",
+      "sessionId": "test-approval",
+      "objective": "Delete task Temporary Delete Candidate",
+      "state": "COMPLETED",
+      "completedStepIds": [
+        "step_0"
+      ],
+      "nextStepIndex": 1,
+      "idempotencyKeys": [
+        "909ab410-87c3-4c45-aa4c-6eabe0925fe5:step_0:delete_task:7413d9445a521ed9f1d0d790"
+      ],
+      "artifactCount": 0,
+      "updatedAt": "2026-12-06T11:20:27.378Z",
+      "resumable": false,
+      "lastError": null
+    },
+    {
+      "checkpointId": "chk_4c3adf2a-de6",
+      "runId": "4c3adf2a-de67-4518-b126-f871bc9290b8",
+      "sessionId": "phase8-resume-1a7392",
+      "objective": "Compute revenue projection (40 * 5)",
+      "state": "COMPLETED",
+      "completedStepIds": [
+        "step_resumed_0"
+      ],
+      "nextStepIndex": 1,
+      "idempotencyKeys": [
+        "4c3adf2a-de67-4518-b126-f871bc9290b8:step_resumed_0:wf_resume_calc_49d66a:e003148b31176ac68fa888b9"
+      ],
+      "artifactCount": 0,
+      "updatedAt": "2026-12-06T11:20:07.107Z",
+      "resumable": false,
+      "lastError": null
+    },
+    {
+      "checkpointId": "chk_9487f8c1-3df",
+      "runId": "9487f8c1-3dfc-4adc-92fd-d7df7e8ad272",
+      "sessionId": "test-approval",
+      "objective": "Delete task Temporary Delete Candidate",
+      "state": "COMPLETED",
+      "completedStepIds": [
+        "step_0"
+      ],
+      "nextStepIndex": 1,
+      "idempotencyKeys": [
+        "9487f8c1-3dfc-4adc-92fd-d7df7e8ad272:step_0:delete_task:00d8bb87bd6318f6d0775e24"
+      ],
+      "artifactCount": 0,
+      "updatedAt": "2026-12-06T11:20:02.550Z",
+      "resumable": false,
+      "lastError": null
+    }
+  ],
+  "idempotencyRecords": [
+    {
+      "key": "909ab410-87c3-4c45-aa4c-6eabe0925fe5:step_0:delete_task:7413d9445a521ed9f1d0d790",
+      "capabilityName": "delete_task",
+      "argsHash": "7413d9445a521ed9f1d0d790",
+      "runId": "909ab410-87c3-4c45-aa4c-6eabe0925fe5",
+      "stepId": "step_0",
+      "outcomeData": {
+        "deletedId": "f1b42bac-7d75-40ea-aa2c-248a7a25dc4d",
+        "deletedTitle": "Temporary Delete Candidate"
+      },
+      "outcomeSummary": "Deleted task \"Temporary Delete Candidate\"",
+      "verificationEvidence": "Tool \"delete_task\" completed cleanly (Deleted task \"Temporary Delete Candidate\").",
+      "mutatedStore": "tasks",
+      "createdAt": "2026-12-06T11:20:26.862Z"
+    },
+    {
+      "key": "9487f8c1-3dfc-4adc-92fd-d7df7e8ad272:step_0:delete_task:00d8bb87bd6318f6d0775e24",
+      "capabilityName": "delete_task",
+      "argsHash": "00d8bb87bd6318f6d0775e24",
+      "runId": "9487f8c1-3dfc-4adc-92fd-d7df7e8ad272",
+      "stepId": "step_0",
+      "outcomeData": {
+        "deletedId": "9176288c-16fa-4f23-ad8b-c57177ae6055",
+        "deletedTitle": "Temporary Delete Candidate"
+      },
+      "outcomeSummary": "Deleted task \"Temporary Delete Candidate\"",
+      "verificationEvidence": "Tool \"delete_task\" completed cleanly (Deleted task \"Temporary Delete Candidate\").",
+      "mutatedStore": "tasks",
+      "createdAt": "2026-12-06T11:20:02.057Z"
+    }
+  ],
+  "recoveryDiagnoses": [],
   "settings": {
     "lightweightMode": false,
     "orbGeometry": "auto",
