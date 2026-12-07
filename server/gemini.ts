@@ -252,6 +252,7 @@ export async function executeLiveVoiceToolCalls(params: {
   approvalSignal?: (id: string | undefined) => AbortSignal;
   userRequest?: string;
   isCurrentTurn?: () => boolean;
+  reserveVisual?: (args: Record<string, unknown>) => boolean;
 }): Promise<void> {
   const responses: Array<{
     id?: string;
@@ -265,6 +266,12 @@ export async function executeLiveVoiceToolCalls(params: {
     const toolName = call.name;
     if (!toolName) continue;
     const rawArgs = call.args ?? {};
+    if (toolName === 'analyze_screen_multimodal' && params.reserveVisual?.(rawArgs) === false) {
+      responses.push({ id: call.id, name: toolName, response: {
+        ok: false, verified: false, errorCode: 'DUPLICATE_CAPTURE', summary: 'This same capture was already requested for this turn.',
+      } });
+      continue;
+    }
     const approvalSignal = params.approvalSignal?.(call.id);
     const targetingError = params.userRequest === undefined ? undefined : windowsTargetingError(toolName, params.userRequest);
     if (targetingError) {
@@ -291,7 +298,8 @@ export async function executeLiveVoiceToolCalls(params: {
       const pendingRun: AgentExecutionRun = {
         id: crypto.randomUUID(),
         sessionId: params.sessionId,
-        objective: toolName.startsWith('win_clipboard_') && params.userRequest
+        liveVisualOnly: toolName === 'analyze_screen_multimodal' && Boolean(approvalSignal),
+        objective: params.userRequest
           ? sanitizeForCloudProvider(params.userRequest).sanitizedText : `Voice request: ${toolName}`,
         state: 'AWAITING_APPROVAL',
         language: 'multilingual',
@@ -495,6 +503,7 @@ export async function handleLiveVoiceSocket(
   let inputSequence = 0;
   let interrupted = false;
   let visualContinuationTurn: number | undefined;
+  const requestedVisuals = new Set<string>();
   const diagnostics = process.env.OPHION_AUDIO_DIAGNOSTICS === '1';
   const trace = (event: string, fields: Record<string, string | number | boolean> = {}) => {
     if (diagnostics) console.debug('[ophion-audio] ' + JSON.stringify({
@@ -547,6 +556,12 @@ export async function handleLiveVoiceSocket(
               sessionId: workingMemory.sessionId,
               userRequest: liveInputAccum + (content?.inputTranscription?.text ?? ''),
               isCurrentTurn: () => requestedTurn === audioTurn && !interrupted,
+              reserveVisual: (args) => {
+                const key = JSON.stringify([args.scope ?? 'active_window', args.hwnd, String(args.question ?? '').trim().toLowerCase()]);
+                if (requestedTurn !== audioTurn || requestedVisuals.has(key)) return false;
+                requestedVisuals.add(key);
+                return true;
+              },
               approvalSignal: (id) => id ? AbortSignal.any([sessionApproval.signal, approvalCalls.get(id)!.signal]) : sessionApproval.signal,
               sendToolResponse: (payload) => {
                 if (closed) return;
@@ -664,6 +679,7 @@ export async function handleLiveVoiceSocket(
             }
             trace('turn_complete', { sequence: audioSequence, interrupted });
             clientWs.send(JSON.stringify({ type: 'turnComplete', turn: audioTurn++ }));
+            requestedVisuals.clear();
             audioSequence = 0;
             interrupted = false;
           }

@@ -40,9 +40,12 @@ const VALID_WIN_PERMISSIONS = new Set<CapabilityPermission>([
   'win_windows_ui',
   'win_screen_capture',
   'win_clipboard',
+  'win_undo',
   'win_gui_automation',
   'win_dev_workspace',
 ]);
+
+const JOURNALED_TOOLS = new Set(['win_create_folder', 'win_write_file', 'win_manage_file', 'win_volume', 'win_brightness', 'win_focus_window', 'win_switch_app']);
 
 function normalizePermission(raw: string): CapabilityPermission | undefined {
   return VALID_WIN_PERMISSIONS.has(raw as CapabilityPermission)
@@ -442,11 +445,20 @@ export class WindowsCompanionClient {
             (['win_focus_window', 'win_user_browser_tabs'].includes(cap.name) && args.action === 'close');
         },
         handler: async (args, ctx) => {
+          if (cap.name === 'win_ocr_screen' && ctx.initiator !== 'direct_user' && !(await this.getPolicy(true))?.allowCloudVisualDisclosure) {
+            return { ok: false, errorCode: 'CLOUD_DISCLOSURE_DENIED', summary: 'Cloud disclosure of screen OCR is disabled.', data: {} };
+          }
           const result = await this.executeTool(cap.name, args, {
             signal: ctx.signal,
             approvalGranted: Boolean(ctx.approvalGranted),
             timeoutMs: cap.timeoutMs,
           });
+          if (JOURNALED_TOOLS.has(cap.name) && result.ok) {
+            const { undoId, requestId, verified } = result.data as Record<string, unknown>;
+            if (verified === true && typeof undoId === 'string' && typeof requestId === 'string') {
+              return { ...result, rollbackHandle: { undoId, originalRequestId: requestId } };
+            }
+          }
           if (cap.name !== 'win_clipboard_read' || !result.ok) return result;
           const { clipboardText, ...metadata } = result.data as Record<string, unknown>;
           if (typeof clipboardText !== 'string') return result;
@@ -473,6 +485,14 @@ export class WindowsCompanionClient {
               : `Windows Companion returned unverified state for ${cap.name}.`,
           };
         },
+        ...(JOURNALED_TOOLS.has(cap.name) ? { rollback: async (_args, outcome, ctx) => {
+          const handle = outcome.rollbackHandle;
+          if (typeof handle?.undoId !== 'string' || typeof handle.originalRequestId !== 'string') {
+            return { ok: false, summary: 'This step has no verified reversible journal entry.' };
+          }
+          const restored = await this.registry.executeWithGovernance('win_undo_action', handle, { ...ctx, approvalGranted: true });
+          return { ok: restored.outcome.ok && restored.verification.verified, summary: restored.outcome.summary };
+        } } : {}),
       };
       this.registry.register(def);
     }
@@ -934,6 +954,7 @@ export class WindowsCompanionClient {
     hwnd?: number;
     approvalGranted?: boolean;
     signal?: AbortSignal;
+    requireAnalysisProvider?: boolean;
   }) {
     if (!this.isConnected()) {
       return {
@@ -962,6 +983,9 @@ export class WindowsCompanionClient {
           'Cloud visual disclosure is disabled in Windows Companion Privacy Policy. Enable "Allow Cloud Visual Disclosure" before sending an on-demand screenshot to Gemini.',
         data: { error: 'Cloud visual disclosure is disabled by user privacy policy.' },
       };
+    }
+    if (params.requireAnalysisProvider && !process.env.GEMINI_API_KEY?.trim()) {
+      return { ok: false as const, errorCode: 'PROVIDER_UNAVAILABLE', summary: 'Gemini is unavailable.', data: {} };
     }
 
     const capture = await this.executeTool('win_capture_screen', {
@@ -1001,10 +1025,10 @@ export class WindowsCompanionClient {
     approvalGranted?: boolean;
     signal?: AbortSignal;
   }) {
+    const capture = await this.captureVisualObservation({ ...params, requireAnalysisProvider: true });
+    if (!capture.ok || !capture.image) return capture;
     const apiKey = process.env.GEMINI_API_KEY?.trim();
     if (!apiKey) return { ok: false, errorCode: 'PROVIDER_UNAVAILABLE', summary: 'Gemini is unavailable.', data: {} };
-    const capture = await this.captureVisualObservation(params);
-    if (!capture.ok || !capture.image) return capture;
     const ai = new GoogleGenAI({
       apiKey,
       httpOptions: {

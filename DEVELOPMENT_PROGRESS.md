@@ -245,3 +245,26 @@ Verified file paths, application/window identities, visual observations, and exc
 Changed the context adapters, retrieval, capability verification hook, text planner and gateway, and the companion's window results. The context, privacy, and Live approval regressions passed (8 focused tests). A fully spoken follow-up workflow remains a physical test.
 
 Demo: **Open the sample report**, followed by **Open that file again**. After a verified desktop switch, try **Switch back to the previous application**.
+
+## Showcase checkpoint 5 - Verified undo and handover
+
+Added `win_list_undo_actions` and `win_undo_action` through the existing permission kernel and approval flow. The Companion now advertises **46 capabilities** over protocol `1.1.0`. Volumes, supported brightness settings, minimize/maximize/restore actions, file and empty-folder creation, bounded document overwrites, and eligible file moves, renames and copies use the existing SQLite journal. Records carry the original execution ID, prior state and verified resulting state. Reversal checks the target again before mutating it. Workflow rollback walks eligible steps in reverse order and marks idempotency only for steps it actually restored.
+
+This checkpoint changes `windows-companion/app/audit_db.py`, the Companion capability modules and registry, `window_state.py`, the Node Companion bridge and agent permissions, intent, orchestration, and storage. It also hardens Live screen cancellation and prevents duplicate capture requests for the same question and target in a turn.
+
+- Final regression results are **70 Node tests**, **31 Python tests**, TypeScript checks, and a successful Vite production build. The Vite chunk-size and upstream Starlette deprecation warnings remain.
+- Authenticated loopback on the real Windows host verified protocol `1.1.0`, all 46 capability entries, both clipboard and both undo capabilities in Node text descriptors and Gemini Live declarations, actual clipboard format inspection, and exact folder rollback through the Node capability rollback hook. FastAPI integration also verified approval gating, refusal of a mismatched execution ID and refusal to delete a later-edited file.
+- Actual Windows tests verified a one-shot crop distinguished two colors on a disposable window, Core Audio readback, a one-point brightness adjustment restored from the journal, and minimize/restore of an owned fixture. Gemini Live accepted a synthetic image and identified its color on follow-up. This was provider and capture verification in separate controlled tests, not an end-to-end microphone demonstration.
+- Both tested Gemini Search models returned HTTP 429. No real research result was claimed. The current clipboard already held data, and Windows denied creation of an isolated window station, so the live clipboard was left intact. Physically verify copy/write with sample data, native approval clicks, spoken visual follow-ups, smooth playback and interruption, app switching, and return to standby before presenting.
+- Legacy undo rows without a post-action fingerprint, modified or nonempty folder targets, large/unbacked files, sent messages, and external submissions are outside verified undo. The optional report and workflow-learning expansions were deferred.
+
+### Restart and demonstration
+
+From `C:\Users\ABHISHRUT\Desktop\X\Jarvis`, quit the running OPHION instance from its tray menu, then run:
+
+```powershell
+npm.cmd run build
+.\windows-companion\start-all.ps1
+```
+
+Use the current credentials and environment. OPHION starts in standby. Say **Hey Jarvis** or select **Activate OPHION**. For the screen demo, enable the existing **Allow Screen Capture** and **Allow Cloud Visual Disclosure** policies and use a non-sensitive fixture. Ask **What does this window show?** and approve the request. Follow with **What color was the previous screen?**. For clipboard, copy a short public Python example, then ask **Explain what I just copied** or **Translate the clipboard content into Gujarati and copy the result**. For undo, ask **Create a folder named OPHION Demo on my Desktop** and then **Undo that folder creation**. Try web research when provider quota is available.

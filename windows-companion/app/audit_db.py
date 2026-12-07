@@ -4,8 +4,12 @@ import json
 import sqlite3
 import threading
 import time
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+
+undo_execution: ContextVar[tuple[str, str] | None] = ContextVar('undo_execution', default=None)
 
 
 class AuditDatabase:
@@ -93,6 +97,10 @@ class AuditDatabase:
                 );
                 """
             )
+            undo_columns = {row['name'] for row in self._conn.execute('PRAGMA table_info(undo_journal)')}
+            for column in ('before_json', 'after_json', 'request_id', 'tool_name'):
+                if column not in undo_columns:
+                    self._conn.execute(f'ALTER TABLE undo_journal ADD COLUMN {column} TEXT')
             self._conn.commit()
 
     def close(self) -> None:
@@ -380,16 +388,19 @@ class AuditDatabase:
         source_path: str,
         target_path: Optional[str] = None,
         backup_content: Optional[str] = None,
+        before_state: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         ts = int(time.time() * 1000)
+        request_id, tool_name = undo_execution.get() or (None, None)
         with self._lock:
             self._conn.execute(
                 """
                 INSERT INTO undo_journal (
-                    undo_id, action_type, source_path, target_path, backup_content, undone, created_at
-                ) VALUES (?, ?, ?, ?, ?, 0, ?)
+                    undo_id, action_type, source_path, target_path, backup_content, undone, created_at, before_json, request_id, tool_name
+                ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
                 """,
-                (undo_id, action_type, source_path, target_path, backup_content, ts),
+                (undo_id, action_type, source_path, target_path, backup_content, ts,
+                 json.dumps(before_state) if before_state is not None else None, request_id, tool_name),
             )
             self._conn.commit()
         return {
@@ -401,14 +412,19 @@ class AuditDatabase:
             "createdAt": ts,
         }
 
+    def confirm_undo_entry(self, undo_id: str, after_state: Dict[str, Any]) -> None:
+        with self._lock:
+            self._conn.execute('UPDATE undo_journal SET after_json = ? WHERE undo_id = ?', (json.dumps(after_state), undo_id))
+            self._conn.commit()
+
     def list_undo_entries(self, limit: int = 30) -> List[Dict[str, Any]]:
         safe_limit = max(1, min(100, int(limit)))
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT undo_id, action_type, source_path, target_path, undone, created_at
+                SELECT undo_id, action_type, source_path, target_path, undone, created_at, request_id, after_json
                 FROM undo_journal
-                ORDER BY created_at DESC
+                ORDER BY rowid DESC
                 LIMIT ?
                 """,
                 (safe_limit,),
@@ -421,30 +437,34 @@ class AuditDatabase:
                 "targetPath": row["target_path"],
                 "undone": bool(row["undone"]),
                 "createdAt": int(row["created_at"]),
+                "requestId": row["request_id"],
+                "reversible": bool(row["after_json"] and not row["undone"]),
             }
             for row in rows
         ]
 
-    def get_latest_undoable_entry(self, undo_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    def get_latest_undoable_entry(self, undo_id: Optional[str] = None, *, files_only: bool = False) -> Optional[Dict[str, Any]]:
         with self._lock:
             if undo_id:
                 row = self._conn.execute(
                     """
-                    SELECT undo_id, action_type, source_path, target_path, backup_content, undone, created_at
+                    SELECT *
                     FROM undo_journal
-                    WHERE undo_id = ? AND undone = 0
+                    WHERE undo_id = ? AND undone = 0 AND after_json IS NOT NULL
+                      AND (? = 0 OR action_type IN ('create_folder', 'create_file', 'overwrite_file', 'copy', 'move', 'rename'))
                     """,
-                    (undo_id,),
+                    (undo_id, files_only),
                 ).fetchone()
             else:
                 row = self._conn.execute(
                     """
-                    SELECT undo_id, action_type, source_path, target_path, backup_content, undone, created_at
+                    SELECT *
                     FROM undo_journal
-                    WHERE undone = 0
-                    ORDER BY created_at DESC
+                    WHERE undone = 0 AND after_json IS NOT NULL
+                      AND (? = 0 OR action_type IN ('create_folder', 'create_file', 'overwrite_file', 'copy', 'move', 'rename'))
+                    ORDER BY rowid DESC
                     LIMIT 1
-                    """
+                    """, (files_only,)
                 ).fetchone()
         if not row:
             return None
@@ -454,6 +474,10 @@ class AuditDatabase:
             "sourcePath": row["source_path"],
             "targetPath": row["target_path"],
             "backupContent": row["backup_content"],
+            "before": json.loads(row["before_json"]) if row["before_json"] else {},
+            "after": json.loads(row["after_json"]),
+            "requestId": row["request_id"],
+            "toolName": row["tool_name"],
             "undone": bool(row["undone"]),
             "createdAt": int(row["created_at"]),
         }

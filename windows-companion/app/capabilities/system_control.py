@@ -4,10 +4,20 @@ import asyncio
 import ctypes
 import sys
 import time
+import uuid
 from ctypes import wintypes
+from threading import RLock
 from typing import Any
 
 from ..security import SecurityError
+from ..audit_db import AuditDatabase
+
+_SYSTEM_MUTATION_LOCK = RLock()
+
+
+def _verify_expected(current: dict[str, Any], entry: dict[str, Any] | None) -> None:
+    if entry and current != entry['after']:
+        raise SecurityError('UNDO_STATE_CHANGED', 'The device or its current setting has changed since the original action.', 409)
 
 
 def _require_windows() -> None:
@@ -22,7 +32,8 @@ def _level(args: dict[str, Any]) -> float:
     return float(value)
 
 
-async def handle_volume(args: dict[str, Any], _config: Any) -> dict[str, Any]:
+async def handle_volume(args: dict[str, Any], _config: Any, audit_db: AuditDatabase | None = None,
+                        *, undo_entry: dict[str, Any] | None = None) -> dict[str, Any]:
     _require_windows()
     action = args.get("action", "get")
     level = _level(args) if action == "set" else None
@@ -39,16 +50,38 @@ async def handle_volume(args: dict[str, Any], _config: Any) -> dict[str, Any]:
         try:
             device = AudioUtilities.GetSpeakers()
             endpoint = device.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None).QueryInterface(IAudioEndpointVolume)
-            if action == "set":
-                endpoint.SetMasterVolumeLevelScalar(level / 100, None)
-            elif action in ("mute", "unmute"):
-                endpoint.SetMute(action == "mute", None)
-            current = round(endpoint.GetMasterVolumeLevelScalar() * 100, 2)
-            muted = bool(endpoint.GetMute())
-            verified = (action == "get" or
-                        (action == "set" and abs(current - level) <= 1) or
-                        (action in ("mute", "unmute") and muted == (action == "mute")))
-            return {"verified": verified, "action": action, "volumePercent": current, "muted": muted}
+            with _SYSTEM_MUTATION_LOCK:
+                device_id = device.GetId() if audit_db or undo_entry else ''
+
+                def read():
+                    return {'device': device_id, 'volumePercent': round(endpoint.GetMasterVolumeLevelScalar() * 100, 2),
+                            'muted': bool(endpoint.GetMute())}
+
+                before = read()
+                _verify_expected(before, undo_entry)
+                undo_id = None
+                if audit_db and action != 'get':
+                    undo_id = f'undo_{uuid.uuid4().hex}'
+                    audit_db.record_undo_entry(undo_id=undo_id, action_type='volume', source_path='Default audio output', before_state=before)
+                if undo_entry:
+                    original = undo_entry['before']
+                    endpoint.SetMasterVolumeLevelScalar(original['volumePercent'] / 100, None)
+                    endpoint.SetMute(original['muted'], None)
+                elif action == "set":
+                    endpoint.SetMasterVolumeLevelScalar(level / 100, None)
+                elif action in ("mute", "unmute"):
+                    endpoint.SetMute(action == "mute", None)
+                after = read()
+                if undo_entry:
+                    verified = abs(after['volumePercent'] - original['volumePercent']) <= 1 and after['muted'] == original['muted']
+                else:
+                    verified = (action == 'get' or (action == 'set' and abs(after['volumePercent'] - level) <= 1)
+                                or (action in ('mute', 'unmute') and after['muted'] == (action == 'mute')))
+                reversible = bool(undo_id and verified and before != after)
+                if reversible:
+                    audit_db.confirm_undo_entry(undo_id, after)
+                return {'verified': verified, 'action': action, 'volumePercent': after['volumePercent'], 'muted': after['muted'],
+                        **({'undoId': undo_id} if reversible else {})}
         except (OSError, AttributeError, COMError) as exc:
             raise SecurityError("VOLUME_UNSUPPORTED", "The Windows default audio output is unavailable.", 501) from exc
         finally:
@@ -107,7 +140,8 @@ def _set_brightness(wmi: Any, name: str, target: int) -> dict[str, Any]:
     return {"verified": accepted and applied == target, "action": "set", "device": name, "brightnessPercent": applied}
 
 
-async def handle_brightness(args: dict[str, Any], _config: Any) -> dict[str, Any]:
+async def handle_brightness(args: dict[str, Any], _config: Any, audit_db: AuditDatabase | None = None,
+                            *, undo_entry: dict[str, Any] | None = None) -> dict[str, Any]:
     _require_windows()
     action = args.get("action", "get")
     target = round(_level(args)) if action == "set" else None
@@ -121,16 +155,28 @@ async def handle_brightness(args: dict[str, Any], _config: Any) -> dict[str, Any
         wmi = None
         try:
             wmi = GetObject(r"winmgmts:!\\.\root\WMI")
-            displays = _brightness_endpoints(wmi)
-            if not displays:
-                raise SecurityError("BRIGHTNESS_UNSUPPORTED", "No active display exposes WMI brightness control.", 501)
-            if action == "get":
-                return {"verified": True, "action": action, "displays": [
-                    {"device": name, "brightnessPercent": value} for name, value in displays.items()
-                ]}
-            if len(displays) != 1:
-                raise SecurityError("DISPLAY_AMBIGUOUS", "Multiple displays expose brightness control. No setting was changed.", 409)
-            return _set_brightness(wmi, next(iter(displays)), target)
+            with _SYSTEM_MUTATION_LOCK:
+                displays = _brightness_endpoints(wmi)
+                if not displays:
+                    raise SecurityError("BRIGHTNESS_UNSUPPORTED", "No active display exposes WMI brightness control.", 501)
+                if action == "get" and not undo_entry:
+                    return {"verified": True, "action": action, "displays": [
+                        {"device": name, "brightnessPercent": value} for name, value in displays.items()
+                    ]}
+                if len(displays) != 1:
+                    raise SecurityError("DISPLAY_AMBIGUOUS", "Multiple displays expose brightness control. No setting was changed.", 409)
+                name, current = next(iter(displays.items()))
+                before = {'device': name, 'brightnessPercent': current}
+                _verify_expected(before, undo_entry)
+                undo_id = None
+                if audit_db:
+                    undo_id = f'undo_{uuid.uuid4().hex}'
+                    audit_db.record_undo_entry(undo_id=undo_id, action_type='brightness', source_path='Display brightness', before_state=before)
+                result = _set_brightness(wmi, name, undo_entry['before']['brightnessPercent'] if undo_entry else target)
+                if undo_id and result['verified'] and result['brightnessPercent'] != current:
+                    audit_db.confirm_undo_entry(undo_id, {'device': name, 'brightnessPercent': result['brightnessPercent']})
+                    result['undoId'] = undo_id
+                return result
         except com_error as exc:
             raise SecurityError("BRIGHTNESS_UNSUPPORTED", "This device does not expose supported WMI brightness control.", 501) from exc
         finally:

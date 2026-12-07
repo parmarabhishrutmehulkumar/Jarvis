@@ -44,6 +44,7 @@ export type CapabilityPermission =
   | 'win_windows_ui'
   | 'win_screen_capture'
   | 'win_clipboard'
+  | 'win_undo'
   | 'win_gui_automation'
   | 'win_dev_workspace';
 
@@ -98,6 +99,7 @@ export interface CapabilityExecutionContext {
   initiator: 'agent_orchestrator' | 'live_voice' | 'gateway_tool' | 'direct_user';
   signal?: AbortSignal;
   approvalGranted?: boolean;
+  liveVisualOnly?: boolean;
 }
 
 export interface CapabilityDefinition {
@@ -219,6 +221,7 @@ export interface AgentRunArtifact {
 }
 
 export interface AgentExecutionRun {
+  liveVisualOnly?: boolean;
   id: string;
   sessionId: string;
   objective: string;

@@ -35,6 +35,7 @@ export const ALLOWED_RUNTIME_PERMISSIONS = new Set<CapabilityPermission>([
   'win_windows_ui',
   'win_screen_capture',
   'win_clipboard',
+  'win_undo',
   'win_gui_automation',
   'win_dev_workspace',
   // Explicitly excluded from active autonomous execution (disconnected web-sandbox placeholder):

@@ -1109,6 +1109,7 @@ async function runStepLoop(params: {
         initiator: 'agent_orchestrator',
         signal,
         approvalGranted,
+        liveVisualOnly: run.liveVisualOnly,
       },
     );
 
@@ -2185,13 +2186,17 @@ export async function rollbackAgentRun(
 
   const updated = structuredClone(existing);
   let count = 0;
+  const rolledBackIds: string[] = [];
   const notes: string[] = [];
 
   for (let i = updated.plan.length - 1; i >= 0; i--) {
     const step = updated.plan[i];
     if (step.status !== 'verified' || step.rolledBack) continue;
     const cap = registry.get(step.toolName);
-    if (!cap?.rollback) continue;
+    if (!cap?.rollback) {
+      if (cap?.mutating) notes.push(`${step.toolName}: No verified reversal is available.`);
+      continue;
+    }
     const outcomeData = step.outputData ?? {};
     const res = await cap.rollback(
       step.args,
@@ -2211,14 +2216,16 @@ export async function rollbackAgentRun(
       step.rolledBack = true;
       step.status = 'rolled_back';
       count += 1;
+      rolledBackIds.push(step.stepId);
     }
     notes.push(`${step.toolName}: ${res.summary}`);
+    if (!res.ok && step.rollbackHandle) break;
   }
 
   updated.updatedAt = new Date().toISOString();
   await upsertAgentRun(updated);
   if (count > 0) {
-    await markIdempotencyRolledBack(runId);
+    await markIdempotencyRolledBack(runId, rolledBackIds);
   }
   return { run: updated, rolledBackSteps: count, notes };
 }

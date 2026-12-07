@@ -149,6 +149,8 @@ export function diagnoseFailure(input: FailureDiagnosisInput): RootCauseDiagnosi
       'Verify Windows Companion is running on Windows 11 with WINDOWS_COMPANION_SECRET configured.',
       'Re-probe companion health via /api/companion/reconnect.',
     );
+  } else if (['UNDO_STATE_CHANGED', 'UNDO_BACKUP_INVALID', 'NOTHING_TO_UNDO'].includes(errorCode)) {
+    category = 'capability_unavailable';
   } else if (['FOREGROUND_DENIED', 'FOREGROUND_CHANGED', 'WINDOWS_INPUT_REJECTED', 'INPUT_MODIFIER_HELD'].includes(errorCode)) {
     category = 'capability_unavailable';
     if (errorCode === 'FOREGROUND_DENIED' || errorCode === 'FOREGROUND_CHANGED') {

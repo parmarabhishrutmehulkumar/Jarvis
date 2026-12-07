@@ -190,17 +190,12 @@ async def handle_focus_window(
         from .apps import ctypes_win32, _set_foreground, _validate_app_window, _wait_for_window
         user32 = ctypes_win32()
         _validate_app_window(match, user32, security, policy)
-        SW_RESTORE = 9
-        SW_MINIMIZE = 6
-        SW_MAXIMIZE = 3
         WM_CLOSE = 0x0010
+        state_result = {}
 
-        if action == "minimize":
-            user32.ShowWindow(hwnd, SW_MINIMIZE)
-        elif action == "maximize":
-            user32.ShowWindow(hwnd, SW_MAXIMIZE)
-        elif action == "restore":
-            user32.ShowWindow(hwnd, SW_RESTORE)
+        if action in ('minimize', 'maximize', 'restore'):
+            from .window_state import change_window_state
+            state_result = change_window_state(user32, match, action, audit_db)
         elif action == "close":
             ctypes.set_last_error(0)
             if not user32.PostMessageW(hwnd, WM_CLOSE, 0, 0):
@@ -216,12 +211,13 @@ async def handle_focus_window(
             'maximize': lambda: bool(user32.IsWindow(hwnd) and user32.IsZoomed(hwnd)),
             'restore': lambda: bool(user32.IsWindow(hwnd) and not user32.IsZoomed(hwnd) and not user32.IsIconic(hwnd)),
         }
-        verified = _wait_for_window(checks[action], 3.0 if action == 'close' else 1.0)
+        verified = state_result['verified'] if state_result else _wait_for_window(checks[action], 3.0 if action == 'close' else 1.0)
         fg = _enumerate_windows_enriched_sync(30).get('activeWindow')
 
         return {
             "verified": verified,
             "action": action,
+            **state_result,
             "targetWindow": match,
             "previousWindow": win_data.get("activeWindow") if action == "focus" else None,
             "foregroundAfter": fg,

@@ -1934,6 +1934,7 @@ export function buildStarterCapabilities(): CapabilityDefinition[] {
           approvalGranted: Boolean(ctx.approvalGranted),
           signal: ctx.signal,
         } as const;
+        if (!live && ctx.liveVisualOnly) return { ok: false, errorCode: 'CANCELLED', summary: 'The approved visual turn is no longer active.', data: {} };
         if (!live) return defaultCompanionClient.analyzeScreenWithGemini({ question, ...options });
         const signal = ctx.signal ? AbortSignal.any([ctx.signal, live.signal]) : live.signal;
         const frame = await defaultCompanionClient.captureVisualObservation({ ...options, signal });

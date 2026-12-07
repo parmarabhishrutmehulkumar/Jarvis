@@ -889,11 +889,11 @@ export async function upsertIdempotencyRecord(
   return copy;
 }
 
-export async function markIdempotencyRolledBack(runId: string): Promise<number> {
+export async function markIdempotencyRolledBack(runId: string, stepIds?: readonly string[]): Promise<number> {
   return mutateStore((store) => {
     let updated = 0;
     for (const rec of store.idempotencyRecords) {
-      if (rec.runId === runId && !rec.rolledBack) {
+      if (rec.runId === runId && !rec.rolledBack && (!stepIds || stepIds.includes(rec.stepId))) {
         rec.rolledBack = true;
         updated += 1;
       }

@@ -418,6 +418,34 @@ class TestCompanionFastAPIEndpoints(unittest.TestCase):
         self.client.__exit__(None, None, None)
         self.tmp.cleanup()
 
+    def test_unified_undo_binds_exact_action_and_refuses_later_changes(self) -> None:
+        auth = self.client.post('/v1/auth/session', json={'sharedSecret': self.config.shared_secret, 'clientName': 'undo-test'})
+        headers = {'Authorization': f"Bearer {auth.json()['sessionToken']}"}
+
+        def execute(tool, args, **kwargs):
+            return self.client.post('/v1/execute', headers=headers, json={'toolName': tool, 'args': args, **kwargs})
+
+        created = execute('win_create_folder', {'folderName': 'UndoFixture'}, requestId='fixture-folder-create').json()
+        folder = Path(created['data']['path'])
+        journal = execute('win_list_undo_actions', {}).json()['data']['actions']
+        entry = next(action for action in journal if action['undoId'] == created['data']['undoId'])
+        self.assertEqual(entry['requestId'], 'fixture-folder-create')
+        args = {'undoId': entry['undoId'], 'originalRequestId': entry['requestId']}
+        self.assertEqual(execute('win_undo_action', args).status_code, 202)
+        self.assertTrue(folder.exists())
+        wrong = execute('win_undo_action', {**args, 'originalRequestId': 'different-execution'}, approvalGranted=True)
+        self.assertEqual(wrong.json()['errorCode'], 'NOTHING_TO_UNDO')
+        self.assertTrue(execute('win_undo_action', args, approvalGranted=True).json()['verified'])
+        self.assertFalse(folder.exists())
+        self.assertFalse(execute('win_undo_action', args, approvalGranted=True).json()['ok'])
+
+        written = execute('win_write_file', {'path': 'Documents/undo-fixture.txt', 'content': 'Original generated text'}).json()
+        path = Path(written['data']['path'])
+        path.write_text('User edited it later', encoding='utf8')
+        refused = execute('win_undo_action', {'undoId': written['data']['undoId']}, approvalGranted=True)
+        self.assertEqual(refused.json()['errorCode'], 'UNDO_STATE_CHANGED')
+        self.assertEqual(path.read_text(encoding='utf8'), 'User edited it later')
+
     def test_auth_capabilities_execute_and_emergency_stop_flow(self) -> None:
         health = self.client.get("/v1/health")
         self.assertEqual(health.status_code, 200)
@@ -440,7 +468,7 @@ class TestCompanionFastAPIEndpoints(unittest.TestCase):
         self.assertEqual(caps.status_code, 200)
         specs = caps.json()["capabilities"]
         names = [c["name"] for c in specs]
-        self.assertEqual(len(names), 44)
+        self.assertEqual(len(names), 46)
         self.assertTrue({'win_clipboard_read', 'win_clipboard_write'}.issubset(names))
         self.assertEqual(len(set(names)), len(names))
         self.assertTrue({"win_switch_app", "win_close_app", "win_user_browser_tabs",

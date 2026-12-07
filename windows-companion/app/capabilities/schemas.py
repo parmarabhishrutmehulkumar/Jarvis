@@ -232,6 +232,11 @@ class ManageFileArgs(StrictModel):
     destinationPath: str = Field(min_length=1, max_length=260)
 
 
+class UndoActionArgs(StrictModel):
+    undoId: str = Field(min_length=1, max_length=64)
+    originalRequestId: Optional[str] = Field(default=None, max_length=128)
+
+
 class UndoFileActionArgs(StrictModel):
     undoId: Optional[str] = Field(default=None, max_length=64)
 

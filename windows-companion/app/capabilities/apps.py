@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from ..audit_db import AuditDatabase
 from ..config import CompanionConfig
 from ..security import SecurityError, SecurityKernel
 
@@ -911,7 +912,7 @@ def _validate_app_window(window: Dict[str, Any], user32: Any, security: Optional
 
 
 async def handle_switch_app(args: Dict[str, Any], config: CompanionConfig, security: Optional[SecurityKernel] = None,
-                            policy: Optional[Dict[str, object]] = None) -> Dict[str, Any]:
+                            policy: Optional[Dict[str, object]] = None, audit_db: AuditDatabase | None = None) -> Dict[str, Any]:
     if sys.platform != 'win32':
         raise SecurityError('WINDOWS_REQUIRED', 'Switching applications requires Windows.', 501)
     if policy is not None and not policy.get('allowGuiAutomation', True):
@@ -931,19 +932,17 @@ async def handle_switch_app(args: Dict[str, Any], config: CompanionConfig, secur
         user32 = ctypes_win32()
         hwnd = _validate_app_window(target, user32, security, policy)
         previous = _enumerate_windows_enriched_sync(1).get('activeWindow') if action == 'focus' else None
+        state_result = {}
         if action == 'focus':
             verified = _set_foreground(hwnd)
             if not verified:
                 raise SecurityError('FOREGROUND_DENIED', 'Windows did not let the companion focus that window. Bring it to the foreground and try again.', 409)
         else:
-            user32.ShowWindow(hwnd, {'minimize': 6, 'maximize': 3, 'restore': 9}[action])
-            verified = _wait_for_window(lambda: {
-                'minimize': bool(user32.IsIconic(hwnd)),
-                'maximize': bool(user32.IsZoomed(hwnd)),
-                'restore': not user32.IsIconic(hwnd) and not user32.IsZoomed(hwnd),
-            }[action] and bool(user32.IsWindow(hwnd)))
+            from .window_state import change_window_state
+            state_result = change_window_state(user32, target, action, audit_db)
+            verified = state_result['verified']
         return {'switched': verified, 'verified': verified, 'action': action, 'appName': name,
-                'targetWindow': target, 'previousWindow': previous, 'foregroundAfter': int(user32.GetForegroundWindow() or 0)}
+                **state_result, 'targetWindow': target, 'previousWindow': previous, 'foregroundAfter': int(user32.GetForegroundWindow() or 0)}
 
     return await asyncio.to_thread(switch)
 

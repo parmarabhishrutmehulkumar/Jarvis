@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import csv
 import hashlib
 import io
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import uuid
 from pathlib import Path
+from threading import RLock
 from typing import Any, Dict, List, Optional
 
 from ..audit_db import AuditDatabase
@@ -36,6 +38,32 @@ PROMPT_INJECTION_DOC_RE = re.compile(
     r"\b(ignore|disregard|override|bypass)\s+(all\s+)?(previous|prior|system|developer)\s+(instructions?|rules?)\b|<\|system\|>|\[SYSTEM\]",
     re.IGNORECASE,
 )
+
+_FILE_MUTATION_LOCK = RLock()
+
+
+async def _mutate_file(operation):
+    def locked():
+        with _FILE_MUTATION_LOCK:
+            return operation()
+
+    return await asyncio.to_thread(locked)
+
+
+def _file_stamp(path: Path) -> dict[str, Any] | None:
+    if not path.exists() or SecurityKernel._is_reparse_point_or_symlink(path):
+        return None
+    stat = path.stat()
+    identity = {'inode': stat.st_ino, 'device': stat.st_dev, 'mtime': stat.st_mtime_ns}
+    if path.is_dir():
+        return {**identity, 'directory': True} if not any(path.iterdir()) else None
+    if stat.st_size > 16_000_000:
+        return None
+    with path.open('rb') as stream:
+        digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+    if path.stat().st_mtime_ns != stat.st_mtime_ns:
+        return None
+    return {**identity, 'sha256': digest}
 
 
 async def handle_list_folder(args: Dict[str, Any], security: SecurityKernel) -> Dict[str, Any]:
@@ -82,7 +110,7 @@ async def handle_list_folder(args: Dict[str, Any], security: SecurityKernel) -> 
     return await asyncio.to_thread(_scan)
 
 
-async def handle_create_folder(args: Dict[str, Any], security: SecurityKernel) -> Dict[str, Any]:
+async def handle_create_folder(args: Dict[str, Any], security: SecurityKernel, audit_db: AuditDatabase | None = None) -> Dict[str, Any]:
     folder_name = security.validate_folder_name(args["folderName"])
     parent_path, root_key = security.resolve_confined_path(
         args.get("parentPath", "Desktop"),
@@ -110,8 +138,16 @@ async def handle_create_folder(args: Dict[str, Any], security: SecurityKernel) -
                 f"A non-folder file already exists at '{confined_target}'.",
                 409,
             )
-        confined_target.mkdir(parents=False, exist_ok=True)
+        undo_id = None
+        if not already_existed:
+            if audit_db:
+                undo_id = f'undo_{uuid.uuid4().hex}'
+                audit_db.record_undo_entry(undo_id=undo_id, action_type='create_folder', source_path=str(confined_target), before_state={'absent': True})
+            confined_target.mkdir(parents=False, exist_ok=False)
         verified = confined_target.is_dir() and not security._is_reparse_point_or_symlink(confined_target)
+        stamp = _file_stamp(confined_target) if verified and undo_id else None
+        if stamp:
+            audit_db.confirm_undo_entry(undo_id, stamp)
         return {
             "created": True,
             "alreadyExisted": already_existed,
@@ -119,9 +155,10 @@ async def handle_create_folder(args: Dict[str, Any], security: SecurityKernel) -
             "folderName": folder_name,
             "path": str(confined_target),
             "rootKey": matched_key,
+            **({"undoId": undo_id} if stamp else {}),
         }
 
-    return await asyncio.to_thread(_create_and_verify)
+    return await _mutate_file(_create_and_verify)
 
 
 async def handle_open_path(args: Dict[str, Any], security: SecurityKernel) -> Dict[str, Any]:
@@ -412,21 +449,32 @@ async def handle_write_file(
             )
 
     def _write_sync() -> Dict[str, Any]:
-        backup_text: Optional[str] = None
-        if target.exists() and target.suffix.lower() not in (".docx", ".xlsx"):
-            try:
-                backup_text = target.read_text(encoding="utf-8", errors="replace")[:200_000]
-            except OSError:
-                backup_text = None
+        existed = target.exists()
+        if existed and (not overwrite or not approval_granted or target.is_dir()):
+            raise SecurityError('OVERWRITE_PROTECTED', 'The target changed before the write. Recheck the intended file.', 409)
+        before = _file_stamp(target) if existed else {'absent': True}
+        backup = None
+        if existed and before and target.stat().st_size <= 500_000:
+            backup = target.read_bytes()
+            if hashlib.sha256(backup).hexdigest() != before.get('sha256') or _file_stamp(target) != before:
+                raise SecurityError('FILE_CHANGED', 'The file changed before it could be backed up.', 409)
+        undo_id = None
+        if before and (not existed or backup is not None):
+            undo_id = f'undo_{uuid.uuid4().hex}'
+            audit_db.record_undo_entry(undo_id=undo_id, action_type='overwrite_file' if existed else 'create_file',
+                                       source_path=str(target), before_state=before,
+                                       backup_content=base64.b64encode(backup).decode('ascii') if backup is not None else None)
 
         suffix = target.suffix.lower()
+        mode = 'wb' if existed else 'xb'
         if suffix == ".docx":
             if python_docx is None:
                 raise SecurityError("DEPENDENCY_MISSING", "python-docx is not installed to write .docx files.", 501)
             doc = python_docx.Document()
             for para in content.splitlines():
                 doc.add_paragraph(para)
-            doc.save(str(target))
+            with target.open(mode) as stream:
+                doc.save(stream)
         elif suffix == ".xlsx":
             if openpyxl is None:
                 raise SecurityError("DEPENDENCY_MISSING", "openpyxl is not installed to write .xlsx spreadsheets.", 501)
@@ -446,28 +494,26 @@ async def handle_write_file(
                 except Exception:
                     for line in content.splitlines()[:500]:
                         ws.append([cell.strip() for cell in line.split(",")] if "," in line else [line])
-            wb.save(str(target))
+            with target.open(mode) as stream:
+                wb.save(stream)
             wb.close()
         else:
-            target.write_text(content, encoding="utf-8")
+            with target.open(mode.removesuffix('b'), encoding='utf-8') as stream:
+                stream.write(content)
 
-        undo_id = f"undo_{uuid.uuid4().hex[:10]}"
-        audit_db.record_undo_entry(
-            undo_id=undo_id,
-            action_type="overwrite_file" if backup_text is not None else "create_file",
-            source_path=str(target),
-            backup_content=backup_text,
-        )
+        stamp = _file_stamp(target) if undo_id else None
+        if stamp:
+            audit_db.confirm_undo_entry(undo_id, stamp)
         return {
             "written": True,
             "verified": target.is_file(),
             "path": str(target),
             "rootKey": root_key,
             "sizeBytes": int(target.stat().st_size),
-            "undoId": undo_id,
+            **({"undoId": undo_id} if stamp else {}),
         }
 
-    return await asyncio.to_thread(_write_sync)
+    return await _mutate_file(_write_sync)
 
 
 async def handle_manage_file(
@@ -514,6 +560,14 @@ async def handle_manage_file(
         )
 
     def _apply_sync() -> Dict[str, Any]:
+        if dst.exists():
+            raise SecurityError('OVERWRITE_PROTECTED', 'The destination is already occupied.', 409)
+        undo_id = None
+        before = _file_stamp(src)
+        if before:
+            undo_id = f'undo_{uuid.uuid4().hex}'
+            audit_db.record_undo_entry(undo_id=undo_id, action_type=action, source_path=str(src),
+                                       target_path=str(dst), before_state=before)
         if action == "copy":
             if src.is_dir():
                 shutil.copytree(src, dst, symlinks=False)
@@ -522,24 +576,21 @@ async def handle_manage_file(
         else:
             shutil.move(str(src), str(dst))
 
-        undo_id = f"undo_{uuid.uuid4().hex[:10]}"
-        audit_db.record_undo_entry(
-            undo_id=undo_id,
-            action_type=action,
-            source_path=str(src),
-            target_path=str(dst),
-        )
+        verified = dst.exists() and (action == 'copy' or not src.exists())
+        stamp = _file_stamp(dst) if undo_id and verified else None
+        if stamp:
+            audit_db.confirm_undo_entry(undo_id, stamp)
         return {
             "completed": True,
-            "verified": dst.exists() and (action == "copy" or not src.exists()),
+            "verified": verified,
             "action": action,
             "sourcePath": str(src),
             "destinationPath": str(dst),
             "rootKey": dst_root,
-            "undoId": undo_id,
+            **({"undoId": undo_id} if stamp else {}),
         }
 
-    return await asyncio.to_thread(_apply_sync)
+    return await _mutate_file(_apply_sync)
 
 
 async def handle_undo_file_action(
@@ -547,44 +598,43 @@ async def handle_undo_file_action(
     security: SecurityKernel,
     audit_db: AuditDatabase,
 ) -> Dict[str, Any]:
-    undo_id = args.get("undoId")
-    entry = audit_db.get_latest_undoable_entry(str(undo_id) if undo_id else None)
-    if not entry:
-        raise SecurityError("NOTHING_TO_UNDO", "No reversible file operation is available in undo journal.", 404)
+    def reverse():
+        entry = audit_db.get_latest_undoable_entry(args.get('undoId'), files_only=True)
+        if not entry:
+            raise SecurityError('NOTHING_TO_UNDO', 'No verified reversible file operation matches this request.', 404)
+        action = entry['actionType']
+        source, _ = security.resolve_confined_path(entry['sourcePath'], allow_executable_target=True)
+        target = (security.resolve_confined_path(entry['targetPath'], allow_executable_target=True)[0]
+                  if entry.get('targetPath') else source)
+        if _file_stamp(target) != entry['after']:
+            raise SecurityError('UNDO_STATE_CHANGED', 'The filesystem target changed after the original operation.', 409)
 
-    def _undo_sync() -> Dict[str, Any]:
-        action = entry["actionType"]
-        src_confined, _ = security.resolve_confined_path(entry["sourcePath"], allow_executable_target=True)
-        if action in ("rename", "move"):
-            dst_confined, _ = security.resolve_confined_path(str(entry["targetPath"]), allow_executable_target=True)
-            if not dst_confined.exists():
-                raise SecurityError("UNDO_TARGET_MISSING", f"Cannot undo {action}: '{dst_confined}' no longer exists.", 404)
-            if src_confined.exists():
-                raise SecurityError("OVERWRITE_PROTECTED", f"Cannot restore '{src_confined}': path already occupied.", 409)
-            shutil.move(str(dst_confined), str(src_confined))
-            verified = src_confined.exists()
-        elif action == "copy":
-            dst_confined, _ = security.resolve_confined_path(str(entry["targetPath"]), allow_executable_target=True)
-            if dst_confined.is_file():
-                dst_confined.unlink()
-            verified = not dst_confined.exists()
-        elif action == "create_file":
-            if src_confined.is_file():
-                src_confined.unlink()
-            verified = not src_confined.exists()
-        elif action == "overwrite_file" and entry.get("backupContent") is not None:
-            src_confined.write_text(str(entry["backupContent"]), encoding="utf-8")
-            verified = src_confined.exists()
+        if action in ('move', 'rename'):
+            if source.exists() or not source.parent.is_dir():
+                raise SecurityError('OVERWRITE_PROTECTED', 'The original path is occupied or its parent is missing.', 409)
+            if sys.platform == 'win32':
+                os.rename(target, source)  # Windows refuses replacement if the destination raced into existence.
+            else:
+                shutil.move(str(target), str(source))
+            restored = _file_stamp(source)
+            verified = not target.exists() and bool(restored and (
+                restored.get('sha256') == entry['before'].get('sha256') if not restored.get('directory') else entry['before'].get('directory')
+            ))
+        elif action == 'overwrite_file':
+            backup = base64.b64decode(entry['backupContent'], validate=True)
+            expected = entry['before']['sha256']
+            if hashlib.sha256(backup).hexdigest() != expected:
+                raise SecurityError('UNDO_BACKUP_INVALID', 'The saved backup failed integrity verification.', 409)
+            target.write_bytes(backup)
+            os.utime(target, ns=(target.stat().st_atime_ns, entry['before']['mtime']))
+            restored = _file_stamp(target)
+            verified = bool(restored and restored.get('sha256') == expected)
         else:
-            raise SecurityError("UNDO_UNSUPPORTED", f"Undo is not supported for '{action}'.", 400)
+            target.rmdir() if entry['after'].get('directory') else target.unlink()
+            verified = not target.exists()
+        if verified:
+            audit_db.mark_undo_applied(entry['undoId'])
+        return {'undone': verified, 'verified': verified, 'undoId': entry['undoId'],
+                'revertedAction': action, 'path': entry['sourcePath'], 'originalRequestId': entry['requestId']}
 
-        audit_db.mark_undo_applied(entry["undoId"])
-        return {
-            "undone": True,
-            "verified": verified,
-            "undoId": entry["undoId"],
-            "revertedAction": action,
-            "path": entry["sourcePath"],
-        }
-
-    return await asyncio.to_thread(_undo_sync)
+    return await _mutate_file(reverse)

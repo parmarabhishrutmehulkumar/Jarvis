@@ -7,7 +7,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from pydantic import ValidationError
 
-from ..audit_db import AuditDatabase
+from ..audit_db import AuditDatabase, undo_execution
 from ..config import CompanionConfig
 from ..security import SecurityError, SecurityKernel
 from .apps import (
@@ -97,6 +97,7 @@ from .schemas import (
     UiShortcutArgs,
     UiTypeArgs,
     UndoFileActionArgs,
+    UndoActionArgs,
     UserBrowserTabsArgs,
     VolumeArgs,
     WriteFileArgs,
@@ -144,6 +145,7 @@ class CapabilityRegistry:
         self._publish_event = publish_event
         self.browser_manager = BrowserSessionManager(config, security)
         self._specs: Dict[str, CompanionCapabilitySpec] = self._build_specs()
+        self._undo_lock = asyncio.Lock()
 
     def set_event_publisher(self, publisher: EventPublisher) -> None:
         self._publish_event = publisher
@@ -497,7 +499,7 @@ class CapabilityRegistry:
                     },
                     "required": ["folderName"],
                 },
-                handler=lambda args: handle_create_folder(args, self.security),
+                handler=lambda args: handle_create_folder(args, self.security, self.audit_db),
             ),
             CompanionCapabilitySpec(
                 name="win_write_file",
@@ -564,6 +566,26 @@ class CapabilityRegistry:
                     "required": [],
                 },
                 handler=lambda args: handle_undo_file_action(args, self.security, self.audit_db),
+            ),
+            CompanionCapabilitySpec(
+                name="win_list_undo_actions",
+                description="Find recent verified reversible operations and exact undo IDs for an explicit user undo request.",
+                category="windows", permission="win_undo", risk_level="low", read_only=True,
+                default_enabled=True, default_require_confirmation=False, timeout_seconds=4.0,
+                args_model=DisplayInfoArgs, input_schema={"type": "object", "properties": {}, "required": []},
+                handler=lambda args: self._list_undo_actions(),
+            ),
+            CompanionCapabilitySpec(
+                name="win_undo_action",
+                description="Undo one exact journaled reversible operation. Discover the undoId first, then use the ID corresponding to the user's request.",
+                category="windows", permission="win_undo", risk_level="high", read_only=False,
+                default_enabled=True, default_require_confirmation=True, timeout_seconds=10.0,
+                args_model=UndoActionArgs,
+                input_schema={"type": "object", "properties": {
+                    "undoId": {"type": "string", "maxLength": 64},
+                    "originalRequestId": {"type": "string", "maxLength": 128},
+                }, "required": ["undoId"]},
+                handler=lambda args: self._undo_action(args),
             ),
             CompanionCapabilitySpec(
                 name="win_open_path",
@@ -899,7 +921,7 @@ class CapabilityRegistry:
                     },
                     "required": ["appName"],
                 },
-                handler=lambda args: handle_switch_app(args, self.config, self.security, self.security.get_effective_policy(self.audit_db.get_policy_map())),
+                handler=lambda args: handle_switch_app(args, self.config, self.security, self.security.get_effective_policy(self.audit_db.get_policy_map()), self.audit_db),
                 output_schema=_result_schema({
                     "verified": "boolean", "switched": "boolean", "action": "string", "appName": "string",
                     "targetWindow": _WINDOW_RESULT, "foregroundAfter": "integer",
@@ -983,7 +1005,7 @@ class CapabilityRegistry:
                     },
                     "required": [],
                 },
-                handler=lambda args: handle_volume(args, self.config),
+                handler=lambda args: handle_volume(args, self.config, self.audit_db),
                 output_schema=_result_schema({"verified": "boolean", "action": "string", "volumePercent": "number", "muted": "boolean"}),
                 output_description='Default audio endpoint volume percent and mute state read back through Core Audio.',
             ),
@@ -1033,7 +1055,7 @@ class CapabilityRegistry:
                     },
                     "required": [],
                 },
-                handler=lambda args: handle_brightness(args, self.config),
+                handler=lambda args: handle_brightness(args, self.config, self.audit_db),
                 output_schema=_result_schema({
                     "verified": "boolean", "action": "string", "device": "string", "brightnessPercent": _NULLABLE_INTEGER,
                     "displays": {"type": "array", "items": _result_schema({"device": "string", "brightnessPercent": "integer"})},
@@ -1126,6 +1148,37 @@ class CapabilityRegistry:
             ),
         ]
         return {spec.name: spec for spec in specs}
+
+    async def _list_undo_actions(self) -> Dict[str, Any]:
+        rows = await asyncio.to_thread(self.audit_db.list_undo_entries, 20)
+        return {"verified": True, "actions": [entry for entry in rows if entry["reversible"]]}
+
+    async def _undo_action(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        async with self._undo_lock:
+            return await self._apply_undo_action(args)
+
+    async def _apply_undo_action(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        entry = self.audit_db.get_latest_undoable_entry(args['undoId'])
+        if not entry or (args.get('originalRequestId') and args['originalRequestId'] != entry['requestId']):
+            raise SecurityError('NOTHING_TO_UNDO', 'No matching verified reversible operation exists.', 404)
+        original = self._specs.get(entry['toolName'] or '')
+        if original is None or not self.get_effective_permission(original)['enabled']:
+            raise SecurityError('TOOL_DISABLED', 'Permission for the original operation is unavailable.', 403)
+        kind = entry['actionType']
+        if kind == 'volume':
+            result = await handle_volume({}, self.config, undo_entry=entry)
+        elif kind == 'brightness':
+            result = await handle_brightness({}, self.config, undo_entry=entry)
+        elif kind == 'window_state':
+            from .window_state import restore_window_state
+            policy = self.security.get_effective_policy(self.audit_db.get_policy_map())
+            result = await asyncio.to_thread(restore_window_state, entry, self.security, policy)
+        else:
+            return await handle_undo_file_action(args, self.security, self.audit_db)
+        if result['verified']:
+            self.audit_db.mark_undo_applied(entry['undoId'])
+        return {**result, 'undoId': entry['undoId'], 'undone': result['verified'],
+                'revertedAction': kind, 'originalRequestId': entry['requestId']}
 
     def get_effective_permission(self, spec: CompanionCapabilitySpec) -> Dict[str, Any]:
         override = self.audit_db.get_permission_override(spec.name)
@@ -1277,7 +1330,7 @@ class CapabilityRegistry:
                 "auditId": entry["id"],
             }
 
-        needs_confirmation = perm['requireConfirmation'] or (
+        needs_confirmation = tool_name == 'win_undo_action' or perm['requireConfirmation'] or (
             tool_name in ('win_user_browser_tabs', 'win_focus_window') and clean_args.get('action') == 'close'
         )
         if needs_confirmation and not approval_granted:
@@ -1325,6 +1378,7 @@ class CapabilityRegistry:
         if current_task is not None:
             self.security.register_task(req_id, current_task)
 
+        execution = undo_execution.set((req_id, tool_name))
         try:
             coro = (
                 spec.handler_with_ctx(clean_args, approval_granted)
@@ -1505,6 +1559,7 @@ class CapabilityRegistry:
                 "durationMs": duration_ms,
             }
         finally:
+            undo_execution.reset(execution)
             self.security.unregister_task(req_id)
 
     @staticmethod
@@ -1565,8 +1620,10 @@ class CapabilityRegistry:
             return f"Wrote {result.get('sizeBytes', 0)} bytes to {result.get('path')} (undoId={result.get('undoId')})."
         if tool_name == "win_manage_file":
             return f"{str(result.get('action')).capitalize()}d '{result.get('sourcePath')}' -> '{result.get('destinationPath')}'."
-        if tool_name == "win_undo_file_action":
-            return f"Undid {result.get('revertedAction')} on {result.get('path')}."
+        if tool_name in ("win_undo_file_action", "win_undo_action"):
+            action = result.get('revertedAction')
+            path = result.get('path')
+            return f"Verified undo of {action} on {path}." if path else f"Verified restoration of the previous {action} setting."
         if tool_name == "win_open_path":
             return f"Opened {result.get('kind', 'path')} at {result.get('path')} (verified={result.get('verified')})."
         if tool_name == "win_system_metrics":
