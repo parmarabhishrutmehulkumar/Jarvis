@@ -165,7 +165,7 @@ def create_app(
         audit_db.close()
 
     app = FastAPI(
-        title="PROJECT X Secure Windows Companion",
+        title="OPHION Secure Windows Companion",
         version=PROTOCOL_VERSION,
         lifespan=lifespan,
     )
@@ -492,7 +492,7 @@ def run_server() -> None:
     try:
         lock.acquire()
     except DuplicateInstanceError as exc:
-        print(f"[PROJECT X Companion] {exc}", file=sys.stderr)
+        print(f"[OPHION Companion] {exc}", file=sys.stderr)
         sys.exit(2)
 
     try:

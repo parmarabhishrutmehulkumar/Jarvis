@@ -15,19 +15,23 @@ test('the native orb centers in monitor coordinates and retains valid saved sett
     __dirname: fileURLToPath(new URL('.', main)),
     require: (id: string) => {
       if (id === 'electron') return {
-        app: { setName() {}, commandLine: { appendSwitch() {} }, requestSingleInstanceLock: () => false, quit() {}, getPath: () => '' },
+        app: { setName() {}, setPath() {}, commandLine: { appendSwitch() {} }, requestSingleInstanceLock: () => false, quit() {}, getPath: () => '' },
         screen: { getCursorScreenPoint: () => ({ x: -200, y: 100 }), getDisplayNearestPoint: () => secondary,
           getAllDisplays: () => [primary, secondary], getDisplayMatching: () => primary },
       };
-      if (id === 'node:fs') return { readFileSync: () => JSON.stringify(saved) };
+      if (id === 'node:fs') return { mkdirSync() {}, readFileSync: () => JSON.stringify(saved) };
       if (id === './approvalWindow.cjs') return {};
       return require(id);
     },
   };
   const getBounds = runInNewContext(`${readFileSync(main, 'utf8')}\ngetOrbBounds`, context) as () => object;
-  assert.deepEqual({ ...getBounds() }, { x: -800, y: 190, width: 320, height: 320 });
+  assert.deepEqual({ ...getBounds() }, { x: -880, y: 110, width: 480, height: 480 });
+  saved = { version: 3, x: 1044, y: 370, size: 320 };
+  assert.deepEqual({ ...getBounds() }, { x: -880, y: 110, width: 480, height: 480 });
   saved = { version: 3, x: 100, y: 200, size: 410 };
+  assert.deepEqual({ ...getBounds() }, { x: -880, y: 110, width: 480, height: 480 });
+  saved = { version: 4, x: 100, y: 200, size: 410 };
   assert.deepEqual({ ...getBounds() }, { x: 100, y: 200, width: 410, height: 410 });
-  saved = { version: 3, x: 9000, y: 9000, size: 500 };
+  saved = { version: 4, x: 9000, y: 9000, size: 500 };
   assert.deepEqual({ ...getBounds() }, { x: -890, y: 100, width: 500, height: 500 });
 });

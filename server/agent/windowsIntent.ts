@@ -10,6 +10,7 @@ export const WINDOWS_TARGETING_GUIDANCE = [
   'For a tab in the user’s existing browser, use win_user_browser_tabs with the browser or verified window handle and unique tab title. win_browser_tabs and other win_browser_* tools address only the isolated Playwright session.',
   'Never substitute typing, shortcuts, clicking or isolated session actions for an unsupported app, window or tab switch. Ask the user to clarify ambiguity. For intentional text entry use win_ui_type only with the named application/window and verified input control.',
   'Use win_volume, win_display_info and win_brightness for the corresponding system controls. Report unsupported or unverified outcomes honestly.',
+  'Report the Windows error you received. A foreground refusal, an unsupported UI Automation pattern, or a rejected keyboard event does not establish UIPI. WINDOWS_INTEGRITY_MISMATCH means the companion verified that the target runs at higher integrity.',
 ].join('\n');
 
 export function requestsWindowsControl(prompt: string, connected = false): boolean {

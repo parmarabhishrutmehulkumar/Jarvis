@@ -755,7 +755,7 @@ export class WindowsCompanionClient {
       }>('/v1/emergency-stop', {
         method: 'POST',
         body: JSON.stringify({
-          reason: reason || 'Triggered from PROJECT X control interface',
+          reason: reason || 'Triggered from OPHION control interface',
         }),
       });
       this.emergencyStop = res.emergencyStop;

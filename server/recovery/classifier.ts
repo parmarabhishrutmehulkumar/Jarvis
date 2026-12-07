@@ -149,6 +149,21 @@ export function diagnoseFailure(input: FailureDiagnosisInput): RootCauseDiagnosi
       'Verify Windows Companion is running on Windows 11 with WINDOWS_COMPANION_SECRET configured.',
       'Re-probe companion health via /api/companion/reconnect.',
     );
+  } else if (['FOREGROUND_DENIED', 'FOREGROUND_CHANGED', 'WINDOWS_INPUT_REJECTED', 'INPUT_MODIFIER_HELD'].includes(errorCode)) {
+    category = 'capability_unavailable';
+    if (errorCode === 'FOREGROUND_DENIED' || errorCode === 'FOREGROUND_CHANGED') {
+      suggestedActions.push('Bring the intended window to the foreground before retrying keyboard input.');
+    }
+  } else if (['WINDOW_NOT_FOUND', 'WINDOW_AMBIGUOUS', 'WINDOW_TARGET_CHANGED', 'UI_ELEMENT_CHANGED', 'UI_ELEMENT_NOT_FOUND', 'UI_CONTROL_CHANGED'].includes(errorCode)) {
+    category = 'validation_error';
+    severity = 'low';
+    recoverableByReplan = true;
+    suggestedActions.push('Inspect the current windows and controls to resolve the intended target.');
+  } else if (['UIA_PROVIDER_ERROR', 'UIA_PATTERN_UNSUPPORTED', 'UI_CLICK_UNSUPPORTED', 'UI_TYPE_UNSUPPORTED', 'UI_SCROLL_UNSUPPORTED', 'BROWSER_TAB_UNSUPPORTED'].includes(errorCode)) {
+    category = 'capability_unavailable';
+  } else if (errorCode === 'WINDOWS_INTEGRITY_MISMATCH' || errorCode === 'UIA_ACCESS_DENIED') {
+    category = 'auth_or_permission';
+    severity = 'high';
   } else if (
     DETERMINISTIC_PERMISSION_CODES.has(errorCode) ||
     statusCode === 401 ||

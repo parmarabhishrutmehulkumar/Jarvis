@@ -40,7 +40,7 @@ if ($NoWakeWord) {
     [System.Environment]::SetEnvironmentVariable("COMPANION_WAKE_WORD_ENABLED", "false", "Process")
 }
 
-Write-Host "Starting PROJECT X Secure Windows Companion on http://$($env:COMPANION_HOST):$($env:COMPANION_PORT)..." -ForegroundColor Cyan
+Write-Host "Starting OPHION Secure Windows Companion on http://$($env:COMPANION_HOST):$($env:COMPANION_PORT)..." -ForegroundColor Cyan
 if (-not $Minimized) {
     Write-Host "Press Ctrl+C to stop (or use the System Tray icon menu)." -ForegroundColor Gray
 }

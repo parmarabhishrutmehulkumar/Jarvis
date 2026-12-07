@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { requestsWindowsControl, windowsTargetingError } from '../server/agent/windowsIntent.ts';
 import { executeLiveVoiceToolCalls } from '../server/gemini.ts';
 import { executeServerTool } from '../server/tools.ts';
+import { diagnoseFailure } from '../server/recovery/classifier.ts';
 
 test('window and tab navigation cannot fall back to typing or isolated browser tabs', async () => {
   for (const prompt of ['Switch to the other Brave tab', 'Switch to the Type tab']) {
@@ -30,4 +31,17 @@ test('Gemini Live rejects a mistargeted type call before dispatching or requesti
   });
   assert.equal(responses[0]?.errorCode, 'WINDOWS_TARGET_REQUIRED');
   assert.equal(responses[0]?.verified, false);
+});
+
+test('Windows diagnostics distinguish focus, target, provider support, and verified integrity mismatches', () => {
+  const failure = {
+    component: 'windows_companion' as const,
+    capabilityOrService: 'win_ui_shortcut',
+    message: 'Windows GUI request failed',
+  };
+  assert.equal(diagnoseFailure({ ...failure, errorCode: 'FOREGROUND_DENIED' }).category, 'capability_unavailable');
+  assert.equal(diagnoseFailure({ ...failure, errorCode: 'WINDOW_TARGET_CHANGED' }).category, 'validation_error');
+  assert.equal(diagnoseFailure({ ...failure, errorCode: 'UIA_PATTERN_UNSUPPORTED', statusCode: 501 }).category, 'capability_unavailable');
+  assert.equal(diagnoseFailure({ ...failure, errorCode: 'WINDOWS_INPUT_REJECTED' }).retryable, false);
+  assert.equal(diagnoseFailure({ ...failure, errorCode: 'WINDOWS_INTEGRITY_MISMATCH' }).category, 'auth_or_permission');
 });

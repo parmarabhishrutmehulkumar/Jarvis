@@ -10,7 +10,8 @@ const origin = 'http://127.0.0.1:3000';
 const orbUrl = `${origin}/orb`;
 const minOrbSize = 150;
 const maxOrbSize = 500;
-const defaultOrbSize = 320;
+const defaultOrbSize = 480;
+const orbPositionVersion = 4;
 const desktopToken = randomBytes(32).toString('hex');
 const children = [];
 let orb;
@@ -18,7 +19,11 @@ let tray;
 let quitting = false;
 let saveTimer;
 
-app.setName('Project X');
+app.setName('OPHION');
+// Keep the existing profile so the renamed app opens the same local data.
+const userData = path.join(app.getPath('appData'), 'Project X');
+fs.mkdirSync(userData, { recursive: true });
+app.setPath('userData', userData);
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 
 function trayIcon() {
@@ -62,15 +67,14 @@ function getOrbBounds() {
   let size = defaultOrbSize;
   try {
     const bounds = JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'orb-position.json'), 'utf8'));
-    if (bounds.version === 3 && Number.isInteger(bounds.size)) {
+    if (bounds.version === orbPositionVersion && Number.isInteger(bounds.size)) {
       size = Math.max(minOrbSize, Math.min(bounds.size, maxOrbSize));
       if (Number.isSafeInteger(bounds.x) && Number.isSafeInteger(bounds.y)) {
         return fitOrb({ x: bounds.x, y: bounds.y, width: size, height: size });
       }
     }
-    if (bounds.version === 2 && Number.isSafeInteger(bounds.x) && Number.isSafeInteger(bounds.y)) {
-      const offset = Math.round((440 - size) / 2);
-      return fitOrb({ x: bounds.x + offset, y: bounds.y + offset, width: size, height: size });
+    if (bounds.version === 3 && Number.isInteger(bounds.size)) {
+      size = Math.max(defaultOrbSize, Math.min(bounds.size, maxOrbSize));
     }
   } catch { /* The first run has no saved position. */ }
   return centeredOrb(activeDisplay(), size);
@@ -95,10 +99,10 @@ function startChild(executable, args, cwd, env, ipc = false) {
   }
   children.push(child);
   child.on('error', (error) => {
-    if (!quitting) dialog.showErrorBox('Project X startup', error.message);
+    if (!quitting) dialog.showErrorBox('OPHION startup', error.message);
   });
   child.on('exit', () => {
-    if (!quitting) tray?.setToolTip('Project X · Service offline. See logs.');
+    if (!quitting) tray?.setToolTip('OPHION · Service offline. See logs.');
   });
   return child;
 }
@@ -113,13 +117,13 @@ async function command(action) {
 }
 
 function trayCommand(action) {
-  void command(action).catch(() => tray?.setToolTip('Project X · Service unavailable'));
+  void command(action).catch(() => tray?.setToolTip('OPHION · Service unavailable'));
 }
 
 async function start() {
   app.setAppUserModelId('ProjectX.Assistant');
   app.setAppLogsPath();
-  if (!fs.existsSync(path.join(root, 'dist', 'index.html'))) throw new Error('Build Project X with npm run build first.');
+  if (!fs.existsSync(path.join(root, 'dist', 'index.html'))) throw new Error('Build OPHION with npm run build first.');
   const companionRoot = path.join(root, 'windows-companion');
   const python = path.join(companionRoot, '.venv', 'Scripts', 'python.exe');
   if (!fs.existsSync(python)) throw new Error('Run windows-companion\\setup.ps1 first.');
@@ -163,7 +167,7 @@ async function start() {
     callback({ requestHeaders: { ...details.requestHeaders, 'X-Project-X-Desktop': desktopToken } });
   });
   orb = new BrowserWindow({
-    ...getOrbBounds(), show: false,
+    ...getOrbBounds(), title: 'OPHION', show: false,
     frame: false, transparent: true, backgroundColor: '#00000000', alwaysOnTop: true,
     skipTaskbar: true, focusable: false, resizable: false, hasShadow: false,
     webPreferences: { session: isolated, preload: path.join(__dirname, 'preload.cjs'),
@@ -172,8 +176,9 @@ async function start() {
   function saveOrbBounds() {
     if (orb.isDestroyed()) return;
     const { x, y, width } = orb.getBounds();
-    fs.writeFileSync(path.join(app.getPath('userData'), 'orb-position.json'), JSON.stringify({ version: 3, x, y, size: width }));
+    fs.writeFileSync(path.join(app.getPath('userData'), 'orb-position.json'), JSON.stringify({ version: orbPositionVersion, x, y, size: width }));
   }
+  saveOrbBounds();
   function scheduleSave() {
     clearTimeout(saveTimer);
     saveTimer = setTimeout(saveOrbBounds, 180);
@@ -227,9 +232,9 @@ async function start() {
   await orb.loadURL(orbUrl);
   startApprovalWindow({ app, orb, origin, desktopToken, session: isolated });
   tray = new Tray(trayIcon());
-  tray.setToolTip('Project X');
+  tray.setToolTip('OPHION');
   tray.setContextMenu(Menu.buildFromTemplate([
-    { label: 'Activate Jarvis', click: () => trayCommand('activate') },
+    { label: 'Activate OPHION', click: () => trayCommand('activate') },
     { label: 'Return to standby', click: () => trayCommand('standby') },
     { label: 'Mute microphone', click: () => trayCommand('mute') },
     { label: 'Unmute microphone', click: () => trayCommand('unmute') },
@@ -239,7 +244,7 @@ async function start() {
     } },
     { label: 'Open dashboard', click: () => shell.openExternal(`${origin}/#settings`) },
     { label: 'Open logs', click: () => shell.openPath(app.getPath('logs')) },
-    { type: 'separator' }, { label: 'Quit Project X', click: () => app.quit() },
+    { type: 'separator' }, { label: 'Quit OPHION', click: () => app.quit() },
   ]));
   startChild(python, ['-m', 'app.main'], companionRoot, {
     PROJECT_X_DESKTOP_PARENT_PID: String(process.pid), COMPANION_TRAY_ENABLED: 'false', PYTHONUNBUFFERED: '1',
@@ -256,7 +261,7 @@ else {
     }
   });
   void app.whenReady().then(start).catch((error) => {
-    dialog.showErrorBox('Project X startup', error.message);
+    dialog.showErrorBox('OPHION startup', error.message);
     app.quit();
   });
 }

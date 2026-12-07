@@ -853,7 +853,7 @@ export function SettingsView() {
           <div>
             <div className="text-sm text-zinc-200">Continuous Multi-Turn Follow-Up</div>
             <div className="text-xs text-zinc-500">
-              Stay attentive after replies so you can keep talking without repeating &ldquo;Hey Jarvis&rdquo; (say &ldquo;Jarvis, go to sleep&rdquo; anytime)
+              Stay attentive after replies so you can keep talking without repeating &ldquo;Hey Jarvis&rdquo; (say &ldquo;OPHION, go to sleep&rdquo; anytime)
             </div>
           </div>
           <button

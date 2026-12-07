@@ -573,7 +573,7 @@ export async function generateExecutionPlan(params: {
 }> {
   const catalog = buildCapabilityCatalogPrompt(params.registry);
   const plannerSystem = [
-    'You are the PROJECT X Planning Engine.',
+    'You are the OPHION Planning Engine.',
     'Given a user objective, context, active/completed tasks, and the Dynamic Capability Registry, output ONLY a valid JSON object (no prose outside JSON).',
     'Rules:',
     '1. Only choose tools that exist verbatim in the Capability Registry.',
@@ -663,7 +663,7 @@ async function generateRecoveryReplan(params: {
     : 'No live desktop environment snapshot.';
 
   const systemInstruction = [
-    'You are the PROJECT X Bounded Error Recovery Planner.',
+    'You are the OPHION Bounded Error Recovery Planner.',
     'A plan step failed. Decide whether an alternative valid registered tool or corrected arguments can recover the objective, OR return {"recoverable":false,"steps":[]}.',
     'Output ONLY valid JSON: {"recoverable":true|false,"steps":[{"title":"...","description":"...","toolName":"...","args":{...},"dependsOn":[]}]}.',
     'Never invent tools. Never repeat the exact same failed action+arguments. Never retry an unavailable capability like windows_companion_action or a disabled privacy policy.',
@@ -789,7 +789,7 @@ async function synthesizeFinalRunSummary(params: {
     .join('\n');
 
   const systemInstruction = [
-    'You are PROJECT X summarizing an autonomous execution run for the user.',
+    'You are OPHION summarizing an autonomous execution run for the user.',
     `Reply naturally in the user's detected language register (${params.language}; supports English, Hindi, Gujarati, Hinglish, and Gujlish).`,
     'Be concise, precise, and strictly truthful:',
     '- Report only verified outcomes and real failures from the Observations below.',
@@ -1717,7 +1717,7 @@ export async function runAgenticObjective(params: {
       run.state = 'FAILED';
       run.error = governed.outcome.summary;
       run.finalSummary =
-        'Local Windows Companion is currently disconnected. Start the Windows Companion on your Windows 11 PC (windows-companion\\start.ps1) and run PROJECT X locally with WINDOWS_COMPANION_SECRET configured; no local OS operation was simulated.';
+        'Local Windows Companion is currently disconnected. Start the Windows Companion on your Windows 11 PC (windows-companion\\start.ps1) and run OPHION locally with WINDOWS_COMPANION_SECRET configured; no local OS operation was simulated.';
       run.completedAt = new Date().toISOString();
       await persistRunProgress(run, params.callbacks);
       params.callbacks?.onDelta?.(run.finalSummary);

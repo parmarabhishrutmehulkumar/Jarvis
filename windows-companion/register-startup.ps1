@@ -47,7 +47,7 @@ Register-ScheduledTask `
     -Trigger $trigger `
     -Settings $settings `
     -Principal $principal `
-    -Description "Starts PROJECT X Windows Companion, local Hey Jarvis wake-word monitor, and System Tray automatically at Windows user login." `
+    -Description "Starts OPHION Windows Companion, local Hey Jarvis wake-word monitor, and System Tray automatically at Windows user login." `
     -Force | Out-Null
 
 Write-Host "Registered Windows logon auto-start task '$TaskName' for user '$currentUser' (LeastPrivilege, no UAC elevation)." -ForegroundColor Green

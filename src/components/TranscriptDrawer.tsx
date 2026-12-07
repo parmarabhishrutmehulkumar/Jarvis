@@ -94,7 +94,7 @@ export function TranscriptDrawer() {
             entry.role === 'user'
               ? 'You'
               : entry.role === 'assistant'
-                ? 'PROJECT X'
+                ? 'OPHION'
                 : 'System';
           const isActivelyStreaming = streamingEntryId === entry.id;
 

@@ -94,7 +94,7 @@ export function ParticleOrbCanvas({ transparent = false }: { transparent?: boole
       <div
         ref={mountRef}
         className="w-full h-full cursor-grab active:cursor-grabbing"
-        aria-label="PROJECT X 3D particle orb visualizer"
+        aria-label="OPHION 3D particle orb visualizer"
       />
 
       {webglFailed && (

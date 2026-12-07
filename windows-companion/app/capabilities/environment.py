@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from ..audit_db import AuditDatabase
 from ..config import CompanionConfig
 from ..security import SecurityError, SecurityKernel
-from .windows_ui import _get_process_info, _get_window_title_ctypes
+from .windows_ui import _ENUM_CALLBACK, _get_process_info, _get_window_title_ctypes, ctypes_win32
 
 try:
     import uiautomation as auto  # type: ignore
@@ -53,15 +53,7 @@ INTERACTIVE_CONTROL_TYPES = {
 
 
 def _get_window_rect_and_state(user32: Any, hwnd: int) -> Tuple[Optional[Dict[str, int]], str]:
-    class RECT(ctypes.Structure):
-        _fields_ = [
-            ("left", ctypes.c_long),
-            ("top", ctypes.c_long),
-            ("right", ctypes.c_long),
-            ("bottom", ctypes.c_long),
-        ]
-
-    rect = RECT()
+    rect = ctypes.wintypes.RECT()
     bounds = None
     if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
         bounds = {
@@ -205,12 +197,10 @@ def _enumerate_windows_enriched_sync(limit: int = 25) -> Dict[str, Any]:
             501,
         )
 
-    user32 = ctypes.windll.user32
+    user32 = ctypes_win32()
     fg_hwnd = user32.GetForegroundWindow()
     windows: List[Dict[str, Any]] = []
     active_window: Optional[Dict[str, Any]] = None
-
-    enum_proc_type = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
 
     def _callback(hwnd: int, _lparam: int) -> bool:
         if not user32.IsWindowVisible(hwnd):
@@ -222,7 +212,7 @@ def _enumerate_windows_enriched_sync(limit: int = 25) -> Dict[str, Any]:
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_c))
         proc_info = _get_process_info(int(pid_c.value), include_path=False)
         bounds, win_state = _get_window_rect_and_state(user32, hwnd)
-        is_fg = int(hwnd) == int(fg_hwnd)
+        is_fg = hwnd == fg_hwnd
         item = {
             "hwnd": int(hwnd),
             "title": SecurityKernel.redact_sensitive_text(title)[:180],
@@ -237,7 +227,7 @@ def _enumerate_windows_enriched_sync(limit: int = 25) -> Dict[str, Any]:
             active_window = item
         return True
 
-    cb = enum_proc_type(_callback)
+    cb = _ENUM_CALLBACK(_callback)
     user32.EnumWindows(cb, 0)
     return {
         "activeWindow": active_window,

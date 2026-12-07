@@ -60,7 +60,7 @@ export class LocalJsonDurableStorageAdapter
     updated: number;
   }> {
     if (!bundle || bundle.schemaVersion !== '1.0' || !Array.isArray(bundle.memories)) {
-      throw new Error('Invalid Project X memory export bundle.');
+      throw new Error('Invalid OPHION memory export bundle.');
     }
 
     let imported = 0;

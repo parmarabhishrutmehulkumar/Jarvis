@@ -276,7 +276,7 @@ export async function generateSkillProposal(params: {
     .join('\n');
 
   const systemPrompt = [
-    'You are the PROJECT X Dynamic Skill Architect.',
+    'You are the OPHION Dynamic Skill Architect.',
     'Given an unsupported user objective and the Capability Registry, design EITHER:',
     '  A) "declarative_workflow" (STRONGLY PREFERRED whenever existing registered tools can be composed)',
     '  B) "executable_code" (ONLY when no combination of existing tools can achieve the objective, e.g., pure data parsing/formatting).',

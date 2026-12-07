@@ -1,6 +1,6 @@
-# PROJECT X
+# OPHION
 
-Futuristic JARVIS-inspired personal AI assistant built with **React 19**, **TypeScript**, **Three.js**, **Node.js / Express / WebSockets**, and an independently runnable **Python 3.11+ Secure Windows Companion**.
+Futuristic personal AI assistant built with **React 19**, **TypeScript**, **Three.js**, **Node.js / Express / WebSockets**, and an independently runnable **Python 3.11+ Secure Windows Companion**.
 
 ---
 
@@ -30,9 +30,9 @@ npm.cmd run build
 .\windows-companion\start-all.ps1
 ```
 
-Setup creates an isolated `.venv`, installs locked dependencies and wake-word assets, generates a shared companion secret, and prompts for provider keys without echoing them. Gemini is required for live voice. Groq is optional for text routing and fallback. The native tray starts with the orb hidden. Say **Hey Jarvis** or select **Activate Jarvis** in the tray. Drag the orb to reposition it. Say **Go to sleep** or select **Return to standby** to hide it.
+Setup creates an isolated `.venv`, installs locked dependencies and wake-word assets, generates a shared companion secret, and prompts for provider keys without echoing them. Gemini is required for live voice. Groq is optional for text routing and fallback. The native tray starts with the orb hidden. Say **Hey Jarvis** or select **Activate OPHION** in the tray. Drag the orb to reposition it. Say **Go to sleep** or select **Return to standby** to hide it.
 
-The native app keeps conversation and settings data under `%APPDATA%\Project X\data`. It copies existing repository data on first launch.
+The native app keeps conversation and settings data under `%APPDATA%\OPHION\data`. It copies existing repository data on first launch.
 
 Drag the orb’s lower-right corner to resize it from 150 to 500 pixels. It starts at 320 pixels and saves its size and position. Approval requests appear in a separate desktop dialog beside the orb. Review the action and its parameters before choosing **Approve** or **Reject**. Dismissing the dialog or waiting two minutes denies the request.
 
@@ -46,7 +46,7 @@ The top bar reports the companion and wake-word status. **Settings → Always-Av
 
 ### Live audio diagnostics
 
-Quit Project X before setting `$env:OPHION_AUDIO_DIAGNOSTICS = '1'` and launching it again. The tray’s **Open logs** action opens `server.log` and `audio-renderer.log`. For the standalone dashboard, look for `[ophion-audio]` in the browser’s developer console and in the server output. The trace records timestamps, PCM frame sizes and rates, capture levels, playback queue depth, underruns, Gemini activity and interruption events, and microphone handoffs. It excludes audio payloads, transcripts, and credentials.
+Quit OPHION before setting `$env:OPHION_AUDIO_DIAGNOSTICS = '1'` and launching it again. The tray’s **Open logs** action opens `server.log` and `audio-renderer.log`. For the standalone dashboard, look for `[ophion-audio]` in the browser’s developer console and in the server output. The trace records timestamps, PCM frame sizes and rates, capture levels, playback queue depth, underruns, Gemini activity and interruption events, and microphone handoffs. It excludes audio payloads, transcripts, and credentials.
 
 ---
 

@@ -52,7 +52,7 @@ export function NativeOrb({ bridge }: { bridge: NativeOrbBridge }) {
     state === AssistantState.STANDBY ? 'Listening' : state.toLowerCase();
 
   return (
-    <main className={`native-orb${departing ? ' native-orb-departing' : ''}`} data-phase={label.toLowerCase()} aria-label="Project X voice assistant">
+    <main className={`native-orb${departing ? ' native-orb-departing' : ''}`} data-phase={label.toLowerCase()} aria-label="OPHION voice assistant">
       <div className="native-orb-canvas"><ParticleOrbCanvas transparent /></div>
       <div className="native-orb-status" role="status">
         {label}

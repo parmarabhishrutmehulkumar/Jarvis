@@ -1,6 +1,6 @@
 {
-  "name": "PROJECT X",
-  "description": "A futuristic JARVIS-inspired personal AI assistant with a state-driven 3D silver particle orb visualizer, voice interface, and modular workspace.",
+  "name": "OPHION",
+  "description": "A futuristic personal AI assistant with a state-driven 3D silver particle orb visualizer, voice interface, and modular workspace.",
   "requestFramePermissions": ["microphone"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

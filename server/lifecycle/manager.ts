@@ -108,9 +108,9 @@ export const DEFAULT_LIFECYCLE_CONFIG: LifecycleConfig = {
 };
 
 const SLEEP_COMMAND_PATTERNS: RegExp[] = [
-  /^(?:hey\s+|ok(?:ay)?\s+|please\s+)?(?:jarvis|project\s*x)[,\s]+(?:go to sleep|sleep now|go standby|enter standby|stand\s*by|stop listening|you can sleep(?: now)?|good\s*night|mute yourself|so\s*jao|so\s*ja|sui\s*jao?|sui\s*ja)[.!?]*$/i,
-  /^(?:go to sleep|sleep now|enter standby|go into standby|standby mode|stop listening now|so\s*jao\s*(?:jarvis)?|sui\s*ja\s*(?:jarvis)?)[,.\s!]*(?:jarvis|project\s*x)?[.!?]*$/i,
-  /^(?:jarvis|project\s*x)[,\s]+(?:please\s+)?(?:sleep|standby)[.!?]*$/i,
+  /^(?:hey\s+|ok(?:ay)?\s+|please\s+)?(?:ophion|jarvis|project\s*x)[,\s]+(?:go to sleep|sleep now|go standby|enter standby|stand\s*by|stop listening|you can sleep(?: now)?|good\s*night|mute yourself|so\s*jao|so\s*ja|sui\s*jao?|sui\s*ja)[.!?]*$/i,
+  /^(?:go to sleep|sleep now|enter standby|go into standby|standby mode|stop listening now|so\s*jao\s*(?:ophion|jarvis)?|sui\s*ja\s*(?:ophion|jarvis)?)[,.\s!]*(?:ophion|jarvis|project\s*x)?[.!?]*$/i,
+  /^(?:ophion|jarvis|project\s*x)[,\s]+(?:please\s+)?(?:sleep|standby)[.!?]*$/i,
 ];
 
 /**

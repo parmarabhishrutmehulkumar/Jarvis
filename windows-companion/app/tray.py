@@ -16,7 +16,7 @@ def _create_monochrome_orb_icon() -> Any:
     size = 64
     img = Image.new("RGBA", (size, size), (0, 0, 0, 255))
     draw = ImageDraw.Draw(img)
-    # Minimal silver monochrome rings reflecting PROJECT X orb aesthetic
+    # Minimal silver monochrome rings reflecting OPHION orb aesthetic
     draw.ellipse((6, 6, size - 6, size - 6), outline=(225, 225, 232, 255), width=3)
     draw.ellipse((18, 18, size - 18, size - 18), outline=(170, 170, 182, 255), width=2)
     draw.ellipse((28, 28, size - 28, size - 28), fill=(255, 255, 255, 255))
@@ -122,7 +122,7 @@ class CompanionSystemTray:
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem("Open Settings", on_open_settings),
                 pystray.MenuItem("Restart Companion", on_restart_click),
-                pystray.MenuItem("Exit PROJECT X Companion", on_exit_click),
+                pystray.MenuItem("Exit OPHION Companion", on_exit_click),
             )
 
             self._icon = pystray.Icon(

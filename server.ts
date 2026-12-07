@@ -177,7 +177,7 @@ async function startServer() {
   const lockStatus = await processLock.acquire();
   defaultLifecycleCoordinator.setSingleInstanceLockActive(lockStatus.acquired);
   if (!lockStatus.acquired) {
-    throw new Error(`Another PROJECT X server instance is active (pid=${lockStatus.existingPid}).`);
+    throw new Error(`Another OPHION server instance is active (pid=${lockStatus.existingPid}).`);
   }
 
   const unsubscribeCompanionLifecycle = defaultCompanionClient.subscribe((ev) => {
@@ -2564,7 +2564,7 @@ async function startServer() {
   }
 
   server.listen(PORT, host, () => {
-    console.log(`PROJECT X server listening on http://${host}:${PORT}`);
+    console.log(`OPHION server listening on http://${host}:${PORT}`);
     defaultCompanionClient.startMonitor(desktopToken ? 5000 : undefined);
   });
 
@@ -2596,6 +2596,6 @@ async function startServer() {
 }
 
 startServer().catch((err) => {
-  console.error('Failed to start PROJECT X server:', err);
+  console.error('Failed to start OPHION server:', err);
   process.exit(1);
 });

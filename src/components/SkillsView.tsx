@@ -166,7 +166,7 @@ export function SkillsView() {
               {winConnected
                 ? `Authenticated loopback bridge active at ${companionStatus?.baseUrl}. Authorized folders: ${Object.keys(companionStatus?.authorizedFolders ?? {}).join(', ') || 'Desktop, Documents, Downloads'}.`
                 : companionStatus?.lastError ||
-                  'Run windows-companion on your Windows 11 laptop and set WINDOWS_COMPANION_SECRET in your local PROJECT X .env.'}
+                  'Run windows-companion on your Windows 11 laptop and set WINDOWS_COMPANION_SECRET in your local OPHION .env.'}
             </p>
           </div>
 

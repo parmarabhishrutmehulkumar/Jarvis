@@ -113,6 +113,12 @@ APP_NAME_ALIASES: Dict[str, str] = {
     "notepad": "Notepad",
 }
 
+# Windows ships these desktop launch shims alongside their packaged versions.
+_BUILTIN_PACKAGES = {
+    'calculator': 'Microsoft.WindowsCalculator_8wekyb3d8bbwe!App',
+    'notepad': 'Microsoft.WindowsNotepad_8wekyb3d8bbwe!App',
+}
+
 # Entry priority when the same application surfaces from multiple sources.
 _SOURCE_PRIORITY = {
     "configured_allowlist": 0,
@@ -418,7 +424,13 @@ def discover_installed_apps_sync(config: CompanionConfig) -> List[Dict[str, str]
         ):
             current.append(entry)
 
+    packaged_apps = _scan_packaged_apps()
     for key, spec in BUILTIN_SAFE_APPS.items():
+        package = next((entry for entry in packaged_apps if entry['aumid'].casefold()
+                        == _BUILTIN_PACKAGES.get(key, '').casefold()), None)
+        if package:
+            _offer({**package, 'name': spec['name']})
+            continue
         resolved = _resolve_known_exe(spec["exe"])
         if resolved:
             _offer({"name": spec["name"], "path": resolved, "source": spec["source"]})
@@ -434,7 +446,7 @@ def discover_installed_apps_sync(config: CompanionConfig) -> List[Dict[str, str]
         _offer(entry)
     for entry in _scan_execution_aliases():
         _offer(entry)
-    for entry in _scan_packaged_apps():
+    for entry in packaged_apps:
         _offer(entry)
     for entry in _scan_running_apps():
         _offer(entry)
@@ -799,6 +811,7 @@ async def handle_is_app_running(args: Dict[str, Any], _config: CompanionConfig) 
 # ---------------------------------------------------------------------------
 
 from .environment import _enumerate_windows_enriched_sync  # noqa: E402
+from .windows_ui import _log_gui_failure, ctypes_win32  # noqa: E402
 
 BROWSER_PROCESS_NAMES = {"chrome.exe", "msedge.exe", "brave.exe", "firefox.exe", "opera.exe", "vivaldi.exe"}
 
@@ -826,7 +839,12 @@ def _windows_for_app(app_name: str, config: CompanionConfig) -> List[Dict[str, A
         if not pid:
             return False
         if aumid:
-            return _process_aumid(int(pid)).casefold() == aumid.casefold()
+            if _process_aumid(int(pid)).casefold() == aumid.casefold():
+                return True
+            if (window.get('processName') or '').casefold() == 'applicationframehost.exe' and _hosts_packaged_app(window['hwnd'], aumid):
+                window['hostedAppId'] = aumid
+                return True
+            return False
         if not psutil:
             return False
         try:
@@ -837,12 +855,32 @@ def _windows_for_app(app_name: str, config: CompanionConfig) -> List[Dict[str, A
     return [window for window in windows if matches(window)]
 
 
+def _hosts_packaged_app(hwnd: int, aumid: str) -> bool:
+    import pywintypes
+    import win32gui
+    import win32process
+
+    owners: set[int] = set()
+    try:
+        def collect(child, _):
+            owners.add(win32process.GetWindowThreadProcessId(child)[1])
+            return True
+
+        win32gui.EnumChildWindows(hwnd, collect, None)
+    except pywintypes.error:
+        return False
+    return any(_process_aumid(pid).casefold() == aumid.casefold() for pid in owners)
+
+
 def _set_foreground(hwnd: int) -> bool:
     user32 = ctypes_win32()
     if user32.IsIconic(hwnd):
         user32.ShowWindow(hwnd, 9)
-    user32.SetForegroundWindow(hwnd)
-    return _wait_for_window(lambda: user32.GetForegroundWindow() == hwnd)
+    accepted = bool(user32.SetForegroundWindow(hwnd))
+    focused = _wait_for_window(lambda: user32.GetForegroundWindow() == hwnd)
+    if not focused:
+        _log_gui_failure('SetForegroundWindow', user32, hwnd, accepted=accepted)
+    return focused
 
 
 def _wait_for_window(predicate, seconds: float = 1.0) -> bool:
@@ -855,27 +893,20 @@ def _wait_for_window(predicate, seconds: float = 1.0) -> bool:
         time.sleep(0.1)
 
 
-def ctypes_win32():
-    from ctypes import wintypes
-    user32 = ctypes.windll.user32
-    user32.GetForegroundWindow.restype = wintypes.HWND
-    for name in ('IsWindow', 'IsIconic', 'IsZoomed', 'SetForegroundWindow'):
-        getattr(user32, name).argtypes = (wintypes.HWND,)
-    user32.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
-    user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
-    user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
-    return user32
-
-
 def _validate_app_window(window: Dict[str, Any], user32: Any, security: Optional[SecurityKernel],
                          policy: Optional[Dict[str, object]]) -> int:
     from ctypes import wintypes
     hwnd = int(window['hwnd'])
     actual_pid = wintypes.DWORD()
     if not user32.IsWindow(hwnd) or not user32.GetWindowThreadProcessId(hwnd, ctypes.byref(actual_pid)) or actual_pid.value != window.get('pid'):
+        _log_gui_failure('validateWindow', user32, hwnd, expectedPid=window.get('pid'))
         raise SecurityError('WINDOW_TARGET_CHANGED', 'The selected window is no longer owned by the intended application.', 409)
+    if window.get('hostedAppId') and not _hosts_packaged_app(hwnd, window['hostedAppId']):
+        raise SecurityError('WINDOW_TARGET_CHANGED', 'The frame no longer hosts the intended packaged application.', 409)
     if security:
         security.check_app_allowed(str(window.get('processName') or ''), str(window.get('title') or ''), policy=policy)
+        if window.get('hostedAppId'):
+            security.check_app_allowed(window['hostedAppId'], str(window.get('title') or ''), policy=policy)
     return hwnd
 
 

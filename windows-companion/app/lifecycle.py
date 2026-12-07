@@ -85,7 +85,7 @@ class SingleInstanceLock:
             if last_error == 183:  # ERROR_ALREADY_EXISTS
                 kernel32.CloseHandle(handle)
                 raise DuplicateInstanceError(
-                    "Another PROJECT X Windows Companion instance is already running."
+                    "Another OPHION Windows Companion instance is already running."
                 )
             self._mutex_handle = handle
 
@@ -99,7 +99,7 @@ class SingleInstanceLock:
                         _windows_kernel().CloseHandle(self._mutex_handle)
                         self._mutex_handle = None
                     raise DuplicateInstanceError(
-                        f"Another PROJECT X Windows Companion instance (pid={existing_pid}) is already active."
+                        f"Another OPHION Windows Companion instance (pid={existing_pid}) is already active."
                     )
             except DuplicateInstanceError:
                 raise

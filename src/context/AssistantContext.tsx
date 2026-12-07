@@ -212,9 +212,9 @@ interface AssistantContextValue {
 }
 
 const SLEEP_COMMAND_REGEXES: RegExp[] = [
-  /^(?:hey\s+|ok(?:ay)?\s+|please\s+)?(?:jarvis|project\s*x)[,\s]+(?:go to sleep|sleep now|go standby|enter standby|stand\s*by|stop listening|you can sleep(?: now)?|good\s*night|mute yourself|so\s*jao|so\s*ja|sui\s*jao?|sui\s*ja)[.!?]*$/i,
-  /^(?:go to sleep|sleep now|enter standby|go into standby|standby mode|stop listening now|so\s*jao\s*(?:jarvis)?|sui\s*ja\s*(?:jarvis)?)[,.\s!]*(?:jarvis|project\s*x)?[.!?]*$/i,
-  /^(?:jarvis|project\s*x)[,\s]+(?:please\s+)?(?:sleep|standby)[.!?]*$/i,
+  /^(?:hey\s+|ok(?:ay)?\s+|please\s+)?(?:ophion|jarvis|project\s*x)[,\s]+(?:go to sleep|sleep now|go standby|enter standby|stand\s*by|stop listening|you can sleep(?: now)?|good\s*night|mute yourself|so\s*jao|so\s*ja|sui\s*jao?|sui\s*ja)[.!?]*$/i,
+  /^(?:go to sleep|sleep now|enter standby|go into standby|standby mode|stop listening now|so\s*jao\s*(?:ophion|jarvis)?|sui\s*ja\s*(?:ophion|jarvis)?)[,.\s!]*(?:ophion|jarvis|project\s*x)?[.!?]*$/i,
+  /^(?:ophion|jarvis|project\s*x)[,\s]+(?:please\s+)?(?:sleep|standby)[.!?]*$/i,
 ];
 
 function isNaturalSleepCommand(text: string): boolean {
@@ -1832,7 +1832,7 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
         const notice =
           json.item.promptInjectionSignals.length > 0
             ? `Uploaded "${json.item.filename}" (${json.item.sizeBytes} bytes). Prompt-injection patterns detected and isolated as passive data.`
-            : `Uploaded "${json.item.filename}" (${json.item.sizeBytes} bytes) to workspace. Ask PROJECT X to analyze or summarize it.`;
+            : `Uploaded "${json.item.filename}" (${json.item.sizeBytes} bytes) to workspace. Ask OPHION to analyze or summarize it.`;
         setTranscript((prev) => [
           ...prev,
           makeEntry('system', notice, AssistantState.EXECUTING, { source: 'text' }),
@@ -2538,7 +2538,7 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
       return;
     }
     if (!leaseId) {
-      const message = 'The voice channel is unavailable. Check Project X settings and companion status.';
+      const message = 'The voice channel is unavailable. Check OPHION settings and companion status.';
       setLastError(message);
       transitionTo(AssistantState.ERROR, message, true);
       micOpeningRef.current = false;

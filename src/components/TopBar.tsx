@@ -37,7 +37,7 @@ export function TopBar() {
         onClick={() => setActiveSection('core')}
         className="font-display text-sm md:text-base font-medium tracking-[0.22em] text-white whitespace-nowrap shrink-0 hover:text-zinc-200 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/50"
       >
-        PROJECT X
+        OPHION
       </button>
 
       {/* Zone 2: Clean single-line navigation links */}

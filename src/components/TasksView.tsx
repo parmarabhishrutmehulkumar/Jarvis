@@ -437,7 +437,7 @@ export function TasksView() {
           {agentRuns.length === 0 ? (
             <div className="py-12 text-center border border-dashed border-white/10 rounded-xl">
               <p className="text-sm text-zinc-400">
-                No autonomous execution runs yet. Ask PROJECT X to create a multi-step plan, calculate, research, or generate a document.
+                No autonomous execution runs yet. Ask OPHION to create a multi-step plan, calculate, research, or generate a document.
               </p>
             </div>
           ) : (
@@ -738,7 +738,7 @@ export function TasksView() {
             </div>
             {documents.length === 0 ? (
               <p className="text-xs text-zinc-500">
-                No documents generated yet. Ask PROJECT X to create a report, brief, CSV, or markdown document.
+                No documents generated yet. Ask OPHION to create a report, brief, CSV, or markdown document.
               </p>
             ) : (
               <ul className="divide-y divide-white/10 border border-white/10 rounded-xl px-4">

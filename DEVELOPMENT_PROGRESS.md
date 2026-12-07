@@ -196,3 +196,18 @@ The native orb uses device-independent monitor coordinates. With no usable saved
 ## Startup and restart
 
 The existing Electron session was left running. To switch it to this checkpoint, choose **Quit Project X** from the tray, then from the repository root run `npm.cmd run build` and `.\windows-companion\start-all.ps1`. A previously configured installation can use its existing Python 3.11 `.venv` and provider configuration. For a clean install, follow the native setup in the root README. Use `.\windows-companion\register-startup.ps1` only when enabling launch at Windows logon is desired. The dashboard is available from **Open dashboard** in the tray.
+
+## Windows input and UIPI investigation
+
+The live Electron and Companion processes and the four tested top-level windows had Medium-integrity tokens (`S-1-16-8192`), elevation type Limited, elevation false, UIAccess false, and session 1 under the same user. Calculator's hosted application process was Low integrity (`S-1-16-4096`). The test confirmed that each HWND's Win32 owner PID matched the enumerated target. These tokens did not show an upward integrity boundary for input to the tested windows.
+
+| Target | Sample HWND and owner PID | Initial result and verification after the fix |
+| --- | --- | --- |
+| Notepad | `462360` → `7628` | `SetForegroundWindow` initially returned zero while another window retained focus. The named editor supported writable `ValuePattern`. It accepted and read back fixture text, then restored the original buffer. After Windows granted foreground, `SendInput` inserted 2 of 2 Home events. |
+| Calculator | `5704674` → `28928` | The Medium frame belonged to `ApplicationFrameHost.exe`. A child window belonged to Low-integrity PID `24956` with Calculator's AUMID. The old resolver chose `calc.exe` and found no window. The corrected resolver verified the hosted identity, invoked the numeric button, read back 7, and restored the original zero. |
+| File Explorer | `7014754` → `9744` | The initial foreground request returned zero. The temporary folder window exposed real UI Automation patterns. With verified foreground and focused control, `SendInput` inserted 4 of 4 Ctrl+L events. |
+| Brave | `394956` → `10180` | The initial foreground request returned zero. Typed Win32 signatures and explicit ownership checks resolved the window. UI Automation enumerated ten tabs in the existing window without injecting keyboard input. |
+
+The reproduced refusals were foreground activation failures. In a later pass, Windows allowed activation for all four targets. Separate defects were Calculator's packaged app resolution, `uiautomation` convenience methods that hide COM failures or are missing on some control classes, and `SendKeys` calls that did not report how many events Windows inserted. OPHION now keeps these failure modes separate. A verified higher-integrity target has its own error. A zero or partial `SendInput` result stays a keyboard-event rejection even if no Win32 error code is returned.
+
+Changes are confined to Windows capability handling, error reporting, and regression tests. Native logs include HWNDs, owner PIDs, token metadata, COM HRESULTs, and the inserted and requested keyboard event counts on failure. They omit window content and typed text. No UAC, UIPI, desktop security, elevation, wake, or conversational audio settings were changed.

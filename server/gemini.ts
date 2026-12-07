@@ -95,7 +95,7 @@ export function isGeminiConfigured(): boolean {
 }
 
 const SYSTEM_BASE_PROMPT = [
-  'You are PROJECT X, a concise, composed, high-precision personal AI assistant.',
+  'You are OPHION, a concise, composed, high-precision personal AI assistant.',
   'Respond directly and clearly with calm technical elegance. Keep responses focused and practical.',
   'Never claim to have executed external OS, smart-home, or third-party automation actions unless an explicit connected tool returned confirmation.',
 ].join(' ');
@@ -149,11 +149,11 @@ export async function generateLowLatencyResponse(params: {
   });
 
   const historyLines = engineered.history
-    .map((msg) => `${msg.role === 'user' ? 'User' : 'PROJECT X'}: ${msg.content}`)
+    .map((msg) => `${msg.role === 'user' ? 'User' : 'OPHION'}: ${msg.content}`)
     .join('\n');
 
   const fullPrompt = historyLines
-    ? `${historyLines}\nUser: ${engineered.sanitizedPrompt}\nPROJECT X:`
+    ? `${historyLines}\nUser: ${engineered.sanitizedPrompt}\nOPHION:`
     : engineered.sanitizedPrompt;
 
   const startedAt = Date.now();
@@ -456,7 +456,7 @@ export async function handleLiveVoiceSocket(
     engineered.history.length > 0
       ? `\n\n[Recent Conversation Context]\n${engineered.history
           .slice(-6)
-          .map((m) => `${m.role === 'user' ? 'User' : 'PROJECT X'}: ${m.content}`)
+          .map((m) => `${m.role === 'user' ? 'User' : 'OPHION'}: ${m.content}`)
           .join('\n')}`
       : '';
 

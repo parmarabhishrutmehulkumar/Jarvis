@@ -1467,7 +1467,7 @@ export function buildStarterCapabilities(): CapabilityDefinition[] {
     {
       name: 'generate_document',
       description:
-        'Generates a downloadable structured text document (md, txt, json, or csv) stored in PROJECT X and returns its download URL.',
+        'Generates a downloadable structured text document (md, txt, json, or csv) stored in OPHION and returns its download URL.',
       category: 'documents',
       inputSchema: {
         type: 'object',
@@ -1817,7 +1817,7 @@ export function buildStarterCapabilities(): CapabilityDefinition[] {
     {
       name: 'get_application_state',
       description:
-        'Retrieves current PROJECT X application state: task counts, notes count, active memory count, generated documents, uploaded files, recent autonomous runs, and active non-secret configuration.',
+        'Retrieves current OPHION application state: task counts, notes count, active memory count, generated documents, uploaded files, recent autonomous runs, and active non-secret configuration.',
       category: 'system',
       inputSchema: {
         type: 'object',
