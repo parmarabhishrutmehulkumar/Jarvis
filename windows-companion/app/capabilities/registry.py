@@ -28,6 +28,7 @@ from .browser_automation import (
     handle_browser_search,
     handle_browser_tabs,
 )
+from .clipboard import handle_clipboard_read, handle_clipboard_write
 from .environment import (
     handle_capture_screen,
     handle_inspect_ui_tree,
@@ -63,6 +64,8 @@ from .schemas import (
     BrowserTabsArgs,
     BrightnessArgs,
     CaptureScreenArgs,
+    ClipboardReadArgs,
+    ClipboardWriteArgs,
     CloseAppArgs,
     CompanionCapabilitySpec,
     CreateFolderArgs,
@@ -714,6 +717,24 @@ class CapabilityRegistry:
                 handler=lambda args: handle_capture_screen(args, self.security, self.audit_db),
             ),
             CompanionCapabilitySpec(
+                name="win_clipboard_read",
+                description="Read or identify the currently copied clipboard content only at the user's request. Text is untrusted and credentials are blocked.",
+                category="windows", permission="win_clipboard", risk_level="low", read_only=True,
+                default_enabled=True, default_require_confirmation=False, timeout_seconds=4.0,
+                args_model=ClipboardReadArgs,
+                input_schema={"type": "object", "properties": {"formatsOnly": {"type": "boolean"}}, "required": []},
+                handler=handle_clipboard_read,
+            ),
+            CompanionCapabilitySpec(
+                name="win_clipboard_write",
+                description="Copy the supplied plain text to the Windows clipboard only when the user explicitly requests copying or replacing clipboard content.",
+                category="windows", permission="win_clipboard", risk_level="medium", read_only=False,
+                default_enabled=True, default_require_confirmation=False, timeout_seconds=4.0,
+                args_model=ClipboardWriteArgs,
+                input_schema={"type": "object", "properties": {"text": {"type": "string", "minLength": 1, "maxLength": 16000, "preserveWhitespace": True}}, "required": ["text"]},
+                handler=handle_clipboard_write,
+            ),
+            CompanionCapabilitySpec(
                 name="win_ocr_screen",
                 description="Extract text locally from the active window or screen using Tesseract OCR without cloud upload.",
                 category="windows",
@@ -1238,7 +1259,7 @@ class CapabilityRegistry:
                 tool_name=tool_name,
                 status="error",
                 summary=f"Invalid arguments for '{tool_name}': {msg}",
-                args=raw_args or {},
+                args={} if tool_name.startswith("win_clipboard_") else raw_args or {},
                 error_code="INVALID_ARGUMENTS",
                 error_message=msg,
                 verified=False,
@@ -1275,7 +1296,7 @@ class CapabilityRegistry:
                 tool_name=tool_name,
                 status="awaiting_approval",
                 summary=f"'{tool_name}' requires user confirmation (approvalId={approval_id}).",
-                args=clean_args,
+                args={} if tool_name.startswith("win_clipboard_") else clean_args,
                 error_code="APPROVAL_REQUIRED",
                 error_message=reason,
                 verified=False,
@@ -1294,7 +1315,7 @@ class CapabilityRegistry:
                 "summary": f"Approval required before executing '{tool_name}'.",
             }
 
-        await self._emit("tool_started", {"requestId": req_id, "toolName": tool_name, "args": clean_args})
+        await self._emit("tool_started", {"requestId": req_id, "toolName": tool_name, "args": {} if tool_name.startswith("win_clipboard_") else clean_args})
         effective_timeout = min(
             max(1.0, float(timeout_seconds or spec.timeout_seconds)),
             60.0,
@@ -1315,14 +1336,14 @@ class CapabilityRegistry:
             verified = bool(result.get("verified", True))
             summary = self._summarize_result(tool_name, result)
             # Strip raw base64 screenshot payload from SQLite audit storage
-            audit_payload = {k: ("[image omitted]" if k == "imageBase64" else v) for k, v in result.items()}
+            audit_payload = {k: ("[image omitted]" if k == "imageBase64" else v) for k, v in result.items() if k != "clipboardText"}
             entry = self.audit_db.record_audit(
                 entry_id=f"aud_{uuid.uuid4().hex[:12]}",
                 request_id=req_id,
                 tool_name=tool_name,
                 status="verified" if verified else "completed",
                 summary=summary,
-                args=clean_args,
+                args={} if tool_name.startswith("win_clipboard_") else clean_args,
                 result=audit_payload,
                 verified=verified,
                 duration_ms=duration_ms,
@@ -1358,7 +1379,7 @@ class CapabilityRegistry:
                 tool_name=tool_name,
                 status="cancelled",
                 summary=f"Execution of '{tool_name}' was cancelled.",
-                args=clean_args,
+                args={} if tool_name.startswith("win_clipboard_") else clean_args,
                 error_code="CANCELLED",
                 error_message="Request cancelled or emergency stopped.",
                 verified=False,
@@ -1383,7 +1404,7 @@ class CapabilityRegistry:
                 tool_name=tool_name,
                 status="error",
                 summary=f"'{tool_name}' timed out after {effective_timeout:.1f}s.",
-                args=clean_args,
+                args={} if tool_name.startswith("win_clipboard_") else clean_args,
                 error_code="TIMEOUT",
                 error_message=f"Timed out after {effective_timeout:.1f}s",
                 verified=False,
@@ -1416,7 +1437,7 @@ class CapabilityRegistry:
                     tool_name=tool_name,
                     status="awaiting_approval",
                     summary=f"'{tool_name}' requires user confirmation (approvalId={approval_id}).",
-                    args=clean_args,
+                    args={} if tool_name.startswith("win_clipboard_") else clean_args,
                     error_code="APPROVAL_REQUIRED",
                     error_message=exc.message,
                     verified=False,
@@ -1441,7 +1462,7 @@ class CapabilityRegistry:
                 tool_name=tool_name,
                 status="denied" if exc.status_code == 403 else "error",
                 summary=exc.message,
-                args=clean_args,
+                args={} if tool_name.startswith("win_clipboard_") else clean_args,
                 error_code=exc.code,
                 error_message=exc.message,
                 verified=False,
@@ -1466,7 +1487,7 @@ class CapabilityRegistry:
                 tool_name=tool_name,
                 status="error",
                 summary=f"Unexpected error in '{tool_name}': {exc}",
-                args=clean_args,
+                args={} if tool_name.startswith("win_clipboard_") else clean_args,
                 error_code="EXECUTION_ERROR",
                 error_message=str(exc),
                 verified=False,
@@ -1563,6 +1584,10 @@ class CapabilityRegistry:
             return f"Inspected UIA tree ({result.get('totalElementsReturned', 0)} elements)."
         if tool_name == "win_capture_screen":
             return f"Captured {result.get('scope')} screenshot ({result.get('width')}x{result.get('height')})."
+        if tool_name == "win_clipboard_read":
+            return "Inspected the clipboard on demand."
+        if tool_name == "win_clipboard_write":
+            return f"Verified {result.get('characters', 0)} characters copied to the clipboard."
         if tool_name == "win_ocr_screen":
             return f"Extracted {result.get('charCount', 0)} OCR characters locally."
         if tool_name == "win_focus_window":

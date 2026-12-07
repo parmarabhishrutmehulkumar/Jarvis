@@ -88,6 +88,14 @@ class OcrScreenArgs(StrictModel):
     scope: Literal["active_window", "full_screen"] = Field(default="active_window")
 
 
+class ClipboardReadArgs(StrictModel):
+    formatsOnly: bool = False
+
+
+class ClipboardWriteArgs(StrictModel):
+    text: str = Field(min_length=1, max_length=16000)
+
+
 class FocusWindowArgs(StrictModel):
     hwnd: Optional[int] = Field(default=None, gt=0)
     target: Optional[str] = Field(default=None, min_length=1, max_length=140)

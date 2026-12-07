@@ -34,6 +34,7 @@ export const ALLOWED_RUNTIME_PERMISSIONS = new Set<CapabilityPermission>([
   'win_system',
   'win_windows_ui',
   'win_screen_capture',
+  'win_clipboard',
   'win_gui_automation',
   'win_dev_workspace',
   // Explicitly excluded from active autonomous execution (disconnected web-sandbox placeholder):
@@ -62,7 +63,7 @@ function validatePropertyValue(
       if (typeof val !== 'string') {
         return { ok: false, error: `Argument "${key}" must be a string.` };
       }
-      const trimmed = val.trim();
+      const trimmed = spec.preserveWhitespace ? val : val.trim();
       if (spec.minLength !== undefined && trimmed.length < spec.minLength) {
         return {
           ok: false,

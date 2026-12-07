@@ -45,3 +45,10 @@ test('Windows diagnostics distinguish focus, target, provider support, and verif
   assert.equal(diagnoseFailure({ ...failure, errorCode: 'WINDOWS_INPUT_REJECTED' }).retryable, false);
   assert.equal(diagnoseFailure({ ...failure, errorCode: 'WINDOWS_INTEGRITY_MISMATCH' }).category, 'auth_or_permission');
 });
+
+test('clipboard reads and writes require distinct user intent', () => {
+  assert.equal(windowsTargetingError('win_clipboard_read', 'Explain what I just copied'), undefined);
+  assert.ok(windowsTargetingError('win_clipboard_write', 'Explain what I just copied'));
+  assert.equal(windowsTargetingError('win_clipboard_write', 'Summarize this and copy the result'), undefined);
+  assert.ok(windowsTargetingError('win_clipboard_read', 'Tell me a joke'));
+});

@@ -291,7 +291,8 @@ export async function executeLiveVoiceToolCalls(params: {
       const pendingRun: AgentExecutionRun = {
         id: crypto.randomUUID(),
         sessionId: params.sessionId,
-        objective: `Voice request: ${toolName}`,
+        objective: toolName.startsWith('win_clipboard_') && params.userRequest
+          ? sanitizeForCloudProvider(params.userRequest).sanitizedText : `Voice request: ${toolName}`,
         state: 'AWAITING_APPROVAL',
         language: 'multilingual',
         primaryProvider: 'gemini',

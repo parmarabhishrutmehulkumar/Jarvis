@@ -16,7 +16,8 @@ import type {
   CompanionStatusSnapshot,
   CompanionUndoEntry,
 } from '../agent/types.ts';
-import { sanitizeForCloudProvider } from '../context/privacy.ts';
+import { isExplicitlyPrivateText, sanitizeForCloudProvider } from '../context/privacy.ts';
+import { sanitizeUntrustedExternalText } from '../agent/permissions.ts';
 import { diagnoseFailure } from '../recovery/classifier.ts';
 import { defaultServiceHealthMonitor } from '../recovery/health.ts';
 import { setCompanionConnectionFlag } from './state.ts';
@@ -38,6 +39,7 @@ const VALID_WIN_PERMISSIONS = new Set<CapabilityPermission>([
   'win_system',
   'win_windows_ui',
   'win_screen_capture',
+  'win_clipboard',
   'win_gui_automation',
   'win_dev_workspace',
 ]);
@@ -85,6 +87,7 @@ function mapSchemaProperties(
         : {}),
       ...(typeof spec.minLength === 'number' ? { minLength: spec.minLength } : {}),
       ...(typeof spec.maxLength === 'number' ? { maxLength: spec.maxLength } : {}),
+      ...(spec.preserveWhitespace === true ? { preserveWhitespace: true } : {}),
       ...(typeof spec.minimum === 'number' ? { minimum: spec.minimum } : {}),
       ...(typeof spec.maximum === 'number' ? { maximum: spec.maximum } : {}),
     };
@@ -439,11 +442,21 @@ export class WindowsCompanionClient {
             (['win_focus_window', 'win_user_browser_tabs'].includes(cap.name) && args.action === 'close');
         },
         handler: async (args, ctx) => {
-          return this.executeTool(cap.name, args, {
+          const result = await this.executeTool(cap.name, args, {
             signal: ctx.signal,
             approvalGranted: Boolean(ctx.approvalGranted),
             timeoutMs: cap.timeoutMs,
           });
+          if (cap.name !== 'win_clipboard_read' || !result.ok) return result;
+          const { clipboardText, ...metadata } = result.data as Record<string, unknown>;
+          if (typeof clipboardText !== 'string') return result;
+          const clean = sanitizeForCloudProvider(clipboardText, [this.getSharedSecret()]);
+          if (isExplicitlyPrivateText(clipboardText) || clean.redactedCategories.some((category) =>
+            ['server_secret', 'private_key', 'connection_uri', 'api_key', 'bearer_token', 'credential'].includes(category))) {
+            return { ok: false, errorCode: 'CLIPBOARD_SENSITIVE', data: {}, summary: 'Clipboard text contains detected private information or credentials.' };
+          }
+          const evidence = sanitizeUntrustedExternalText(clean.sanitizedText, 'clipboard', 16000);
+          return { ...result, untrustedContent: true, data: { ...metadata, copiedContent: evidence.wrappedText } };
         },
         verifyResult: async (_args, outcome) => {
           if (!outcome.ok) {

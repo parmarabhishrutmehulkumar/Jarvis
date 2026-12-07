@@ -43,6 +43,7 @@ export type CapabilityPermission =
   | 'win_system'
   | 'win_windows_ui'
   | 'win_screen_capture'
+  | 'win_clipboard'
   | 'win_gui_automation'
   | 'win_dev_workspace';
 
@@ -54,6 +55,7 @@ export interface CapabilitySchemaProperty {
   enum?: string[];
   minLength?: number;
   maxLength?: number;
+  preserveWhitespace?: boolean;
   minimum?: number;
   maximum?: number;
   itemType?: 'string' | 'number';

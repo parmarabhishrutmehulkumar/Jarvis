@@ -23,20 +23,21 @@ test('the approved Live call receives its image as a part without persisting the
     ok: true as const, summary: 'Captured fixture', data: { capturedAt: 'fixture' },
     image: { mimeType: 'image/png', data: fixture }, context: '{}',
   }));
-  const published = Promise.withResolvers<AgentExecutionRun>();
-  const result = Promise.withResolvers<{ functionResponses: { id?: string; parts?: unknown[] }[] }>();
+  let publish!: (run: AgentExecutionRun) => void;
+  const published = new Promise<AgentExecutionRun>((resolve) => { publish = resolve; });
+  const replies: { id?: string; parts?: unknown[] }[] = [];
   const execution = executeLiveVoiceToolCalls({
     functionCalls: [{ id: 'image-call', name: 'analyze_screen_multimodal', args: { question: 'What color is the fixture?' } }],
     sessionId: 'live-screen-fixture',
     approvalSignal: () => new AbortController().signal,
-    notifyClient: (message) => { if (message.type === 'approvalRequired') published.resolve(message.run as AgentExecutionRun); },
-    sendToolResponse: result.resolve,
+    notifyClient: (message) => { if (message.type === 'approvalRequired') publish(message.run as AgentExecutionRun); },
+    sendToolResponse: (result) => { replies.push(...result.functionResponses); },
   });
-  const pending = await published.promise;
+  const pending = await published;
   assert.equal(capture.mock.callCount(), 0);
   await approveAgentRun(pending.id, undefined, approvalKey(pending.pendingApproval));
   await execution;
-  const reply = (await result.promise).functionResponses[0];
+  const reply = replies[0];
   assert.equal(reply.id, 'image-call');
   assert.match(JSON.stringify(reply.parts), new RegExp(fixture));
   assert.equal(JSON.stringify(await getAgentRun(pending.id)).includes(fixture), false);

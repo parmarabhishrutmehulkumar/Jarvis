@@ -221,3 +221,11 @@ The clean starting commit is tagged `ophion-before-showcase` (`ba32ee0`). Screen
 - Updated `server/{gemini,liveVisual}.ts`, `server/companion/client.ts`, agent types and starter tools, companion screenshot/registry schemas, and the React capture indicator. No new public capability was needed.
 - Focused Node approval integration passed. The configured Gemini Live provider received a synthetic green image as a function response and correctly described its color on follow-up. An empty tool-completion event requires a single continuation prompt to get the initial visual answer. The fixture did not send real desktop contents. The Windows UI fixture did not receive foreground focus on its first attempt. A complete physical orb, microphone, and visual approval demo remains to be verified.
 - Demo: with the intended window foreground, say **Explain what is visible in this window** and approve the one-time capture under the existing Screen Capture and Cloud Visual Disclosure policy. Follow with **What did the previous screenshot show?**.
+
+## Showcase checkpoint 2 - Clipboard intelligence
+
+The companion advertises 44 capabilities. `win_clipboard_read` inspects formats or reads plain Unicode text on demand. `win_clipboard_write` replaces the clipboard only for an explicit copy request and verifies readback. Both use `win_clipboard` through the existing discovery, permission, text, and Live routes. Clipboard text bypasses Companion audit rows and tool events. Detected private or credential-bearing text is blocked, and ordinary read results are labeled untrusted before cloud delivery.
+
+- Changed the Companion clipboard module, capability registry and schemas, the Node Companion bridge and permission types, the text/Live intent guard, and their regression tests.
+- 30 Python tests and the focused Node Windows intent tests passed. Actual Windows format inspection and creation of a message-only clipboard owner passed. The desktop clipboard already held data, so it was left intact. Physical clipboard write and spoken translation still require a disposable clipboard fixture.
+- Demo: **Explain what I just copied**. Then say **Translate that into Gujarati and copy the result**. Use sample text only.
