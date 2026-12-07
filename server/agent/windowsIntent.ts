@@ -18,6 +18,7 @@ export const WINDOWS_TARGETING_GUIDANCE = [
 
 export function requestsWindowsControl(prompt: string, connected = false): boolean {
   return systemControls.test(prompt) || clipboardRead.test(prompt) || clipboardWrite.test(prompt) || (browserTabs.test(prompt) && windowNavigation.test(prompt)) ||
+    /\b(?:switch back|previous (?:application|app|window)|open that file)\b/i.test(prompt) ||
     (genericAppOperation.test(prompt) && (connected || /\b(?:app|application|whatsapp|brave|onlyoffice)\b/i.test(prompt)));
 }
 

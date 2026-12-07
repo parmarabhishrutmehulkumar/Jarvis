@@ -237,3 +237,11 @@ The companion advertises 44 capabilities. `win_clipboard_read` inspects formats 
 Changed the existing starter tool, added the grounding evidence helper, wired tool-result source metadata through the text and Live routes, and rendered source links in the transcript. The focused regression passed. The real configured provider returned HTTP 429 for the public NASA fixture, so real source retrieval remains unverified in this session. Google Search's returned web-chunk schema does not provide a publication date; these results do not invent one.
 
 Demo once quota is available: **Search the web for the latest official NASA Artemis II updates and give me the sources.** Open the transcript to inspect the links.
+
+## Showcase checkpoint 4 - Grounded follow-ups
+
+Verified file paths, application/window identities, visual observations, and excerpts from requested clipboard reads now enter the existing per-session observation store with timestamps and provenance. The context pack ranks them against the current request, expires stale entries, filters private observations, and refreshes desktop state when a desktop reference is stale. The planner and Live session are instructed to ask about ambiguous references and revalidate Windows targets. Raw clipboard results stay transient within a text run and are excluded from durable step output.
+
+Changed the context adapters, retrieval, capability verification hook, text planner and gateway, and the companion's window results. The context, privacy, and Live approval regressions passed (8 focused tests). A fully spoken follow-up workflow remains a physical test.
+
+Demo: **Open the sample report**, followed by **Open that file again**. After a verified desktop switch, try **Switch back to the previous application**.

@@ -932,7 +932,7 @@ export async function executeGatewayStream(params: {
   const startedAt = Date.now();
   const workingMemory = await getSessionSnapshot(params.sessionId);
   const observer = new RuntimeEnvironmentObserver(workingMemory.sessionId);
-  const observations = await observer.capture({ channel: 'text' });
+  const observations = await observer.capture({ channel: 'text', query: params.prompt });
 
   const explicitCmd = parseExplicitMemoryCommand(params.prompt);
   let explicitCommandOutcome: {

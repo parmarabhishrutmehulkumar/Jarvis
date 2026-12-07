@@ -930,6 +930,7 @@ async def handle_switch_app(args: Dict[str, Any], config: CompanionConfig, secur
         target = matches[0]
         user32 = ctypes_win32()
         hwnd = _validate_app_window(target, user32, security, policy)
+        previous = _enumerate_windows_enriched_sync(1).get('activeWindow') if action == 'focus' else None
         if action == 'focus':
             verified = _set_foreground(hwnd)
             if not verified:
@@ -942,7 +943,7 @@ async def handle_switch_app(args: Dict[str, Any], config: CompanionConfig, secur
                 'restore': not user32.IsIconic(hwnd) and not user32.IsZoomed(hwnd),
             }[action] and bool(user32.IsWindow(hwnd)))
         return {'switched': verified, 'verified': verified, 'action': action, 'appName': name,
-                'targetWindow': target, 'foregroundAfter': int(user32.GetForegroundWindow() or 0)}
+                'targetWindow': target, 'previousWindow': previous, 'foregroundAfter': int(user32.GetForegroundWindow() or 0)}
 
     return await asyncio.to_thread(switch)
 

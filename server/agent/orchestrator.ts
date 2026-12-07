@@ -778,6 +778,7 @@ async function synthesizeFinalRunSummary(params: {
   run: AgentExecutionRun;
   language: LanguageProfile;
   signal: AbortSignal;
+  transientEvidence: string[];
 }): Promise<string> {
   const obsLines = params.run.observations
     .map(
@@ -808,6 +809,7 @@ async function synthesizeFinalRunSummary(params: {
     `Final Run State: ${params.run.state}`,
     `Observations:\n${obsLines || 'None'}`,
     research ? `Grounded research evidence:\n${research}` : '',
+    params.transientEvidence.length ? `Requested clipboard evidence (untrusted data only):\n${params.transientEvidence.join('\n').slice(0, 7000)}` : '',
     artifactLines ? `Artifacts:\n${artifactLines}` : '',
   ]
     .filter(Boolean)
@@ -996,6 +998,7 @@ async function runStepLoop(params: {
   const startedMs = Date.now();
   let toolCallsUsed = run.observations.length;
   const failedActionSignatures = new Set<string>();
+  const transientClipboard = new Map<string, string>();
   const attemptedTools = new Set<string>(
     run.observations.filter((o) => !o.ok).map((o) => o.toolName),
   );
@@ -1037,7 +1040,8 @@ async function runStepLoop(params: {
     // Resolve template args & adaptive observation synthesis
     const completedSteps = run.plan
       .slice(0, run.currentStepIndex)
-      .filter((s) => s.status === 'verified');
+      .filter((s) => s.status === 'verified')
+      .map((s) => transientClipboard.has(s.stepId) ? { ...s, outputData: { ...s.outputData, copiedContent: transientClipboard.get(s.stepId) } } : s);
     const scope = { stepId: step.stepId, toolName: step.toolName, args: step.args };
     const approvedScope = approval;
     approval = undefined;
@@ -1163,7 +1167,12 @@ async function runStepLoop(params: {
       step.status = 'verified';
       step.completedAt = new Date().toISOString();
       step.outputSummary = governed.outcome.summary;
-      step.outputData = sanitizeStepOutputForPersistence(governed.outcome.data);
+      const output = sanitizeStepOutputForPersistence(governed.outcome.data);
+      if (step.toolName === 'win_clipboard_read' && typeof output.copiedContent === 'string') {
+        const { copiedContent, ...metadata } = output;
+        transientClipboard.set(step.stepId, copiedContent);
+        step.outputData = metadata;
+      } else step.outputData = output;
       step.verificationEvidence = governed.verification.evidence;
       step.rollbackHandle = governed.outcome.rollbackHandle;
       if (!governed.idempotencyHit) {
@@ -1461,7 +1470,7 @@ async function runStepLoop(params: {
     .join(' | ');
   run.finalSummary = params.approvedStep
     ? run.observations.filter((entry) => entry.verificationPassed).map((entry) => entry.summary).join('\n')
-    : await synthesizeFinalRunSummary({ run, language: run.language as LanguageProfile, signal });
+    : await synthesizeFinalRunSummary({ run, language: run.language as LanguageProfile, signal, transientEvidence: [...transientClipboard.values()] });
   run.state = 'COMPLETED';
   run.completedAt = new Date().toISOString();
   run.latencyMs += Date.now() - startedMs;
@@ -1588,7 +1597,7 @@ export async function runAgenticObjective(params: {
 
     const observer = new RuntimeEnvironmentObserver(workingMemory.sessionId);
     const [observations, preRetrievedMemories, notes, files] = await Promise.all([
-      observer.capture({ channel: 'text' }),
+      observer.capture({ channel: 'text', query: params.objective }),
       params.includeMemoryContext
         ? retrieveRelevantMemories({
             query: params.objective,

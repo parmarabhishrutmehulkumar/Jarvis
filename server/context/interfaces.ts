@@ -35,6 +35,7 @@ export interface EnvironmentObserver {
     channel?: 'text' | 'live-voice' | 'live-transcribe';
     activeSection?: string;
     voiceMode?: string;
+    query?: string;
     extraObservations?: EnvironmentObservation[];
   }): Promise<EnvironmentObservation[]>;
 }

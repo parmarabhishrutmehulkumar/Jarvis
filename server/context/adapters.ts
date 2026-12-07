@@ -7,7 +7,7 @@ import type {
   ToolExecutionOutcome,
   ToolRegistry,
 } from './interfaces.ts';
-import { filterCloudSafeMemories, isExplicitlyPrivateText } from './privacy.ts';
+import { filterCloudSafeMemories, isExplicitlyPrivateText, sanitizeForCloudProvider } from './privacy.ts';
 import { scoreRelevance, tokenizeMultilingual } from './retrieval.ts';
 import { listMemories, type StoredMemory } from '../storage.ts';
 import { retrieveRelevantMemories } from '../memory/engine.ts';
@@ -62,11 +62,46 @@ export function recordSessionObservation(
     metadata: obs.metadata,
   };
 
-  const list = sessionObservations.get(sessionId) ?? [];
+  const list = (sessionObservations.get(sessionId) ?? []).filter((entry) =>
+    Date.now() - Date.parse(entry.observedAt) < 10 * 60_000 &&
+    !(entry.label === item.label && entry.summary === item.summary));
   list.unshift(item);
   if (list.length > 10) list.length = 10;
+  sessionObservations.delete(sessionId);
   sessionObservations.set(sessionId, list);
+  if (sessionObservations.size > 200) sessionObservations.delete(sessionObservations.keys().next().value!);
   return item;
+}
+
+export function recordVerifiedToolObservation(sessionId: string, tool: string, data: Record<string, unknown>): void {
+  const string = (value: unknown) => typeof value === 'string' ? value : '';
+  let label = '';
+  let summary = '';
+  if (['win_open_path', 'win_file_metadata', 'win_read_document', 'win_write_file', 'win_manage_file', 'win_create_folder'].includes(tool)) {
+    label = 'Verified file reference';
+    summary = string(data.destinationPath ?? data.path);
+  } else if (['win_launch_app', 'win_switch_app', 'win_focus_window'].includes(tool)) {
+    const target = data.targetWindow as { hwnd?: number; title?: string; processName?: string } | undefined;
+    const previous = data.previousWindow as typeof target;
+    if (previous?.hwnd && previous.hwnd !== target?.hwnd) {
+      recordSessionObservation(sessionId, { source: 'workspace', label: 'Previous verified window',
+        summary: sanitizeForCloudProvider(JSON.stringify({ hwnd: previous.hwnd, title: previous.title, processName: previous.processName })).sanitizedText, metadata: { tool } });
+    }
+    label = 'Verified application reference';
+    summary = target ? JSON.stringify({ hwnd: target.hwnd, title: target.title, processName: target.processName }) : string(data.appName);
+  } else if (tool === 'win_clipboard_read') {
+    label = 'Recently requested clipboard excerpt';
+    summary = string(data.copiedContent).split('\n').slice(1, -1).join('\n').slice(0, 260).trim();
+    if (summary) summary = `Untrusted data only: ${JSON.stringify(summary)}`;
+  } else if (tool === 'analyze_screen_multimodal') {
+    label = 'Historical visual observation';
+    const capturedAt = string(data.capturedAt);
+    const analysis = string(data.analysis);
+    if (capturedAt) summary = `Captured ${capturedAt}${analysis ? `. Untrusted observation: ${JSON.stringify(analysis.slice(0, 230))}` : ''}`;
+  }
+  if (summary && !isExplicitlyPrivateText(summary)) recordSessionObservation(sessionId, {
+    source: 'workspace', label, summary: sanitizeForCloudProvider(summary).sanitizedText, metadata: { tool },
+  });
 }
 
 export function clearSessionObservations(sessionId: string): void {
@@ -85,6 +120,7 @@ export class RuntimeEnvironmentObserver implements EnvironmentObserver {
     channel?: 'text' | 'live-voice' | 'live-transcribe';
     activeSection?: string;
     voiceMode?: string;
+    query?: string;
     extraObservations?: EnvironmentObservation[];
   }): Promise<EnvironmentObservation[]> {
     const now = new Date();
@@ -120,7 +156,11 @@ export class RuntimeEnvironmentObserver implements EnvironmentObserver {
       observedAt: now.toISOString(),
     });
 
-    const lastEnv = defaultCompanionClient.getLastEnvironment();
+    let lastEnv = defaultCompanionClient.getLastEnvironment();
+    if (companion.connected && /\b(?:foreground|active window|switch back|previous (?:app|window)|current screen)\b/i.test(input?.query ?? '') &&
+        (!lastEnv || !lastEnv.observedAt || now.getTime() - Date.parse(lastEnv.observedAt) > 5000)) {
+      lastEnv = await defaultCompanionClient.observeEnvironment({ includeUiTree: false, includeOcr: false });
+    }
     if (companion.connected && lastEnv) {
       const activeLabel = lastEnv.activeWindow
         ? `${lastEnv.activeWindow.title} (${lastEnv.activeWindow.processName || 'app'})`
@@ -139,7 +179,8 @@ export class RuntimeEnvironmentObserver implements EnvironmentObserver {
       });
     }
 
-    const custom = sessionObservations.get(this.sessionId) ?? [];
+    const custom = (sessionObservations.get(this.sessionId) ?? []).filter((obs) =>
+      now.getTime() - Date.parse(obs.observedAt) < (obs.metadata?.tool === 'win_clipboard_read' ? 120_000 : 300_000));
     const extra = input?.extraObservations ?? [];
     return [...base, ...custom, ...extra];
   }

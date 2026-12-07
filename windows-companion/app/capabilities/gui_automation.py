@@ -223,6 +223,7 @@ async def handle_focus_window(
             "verified": verified,
             "action": action,
             "targetWindow": match,
+            "previousWindow": win_data.get("activeWindow") if action == "focus" else None,
             "foregroundAfter": fg,
         }
 

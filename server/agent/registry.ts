@@ -441,6 +441,10 @@ export class CapabilityRegistry {
     }
 
     const latencyMs = Date.now() - startedAt;
+    if (outcome.ok && verification.verified && (name.startsWith('win_') || name === 'analyze_screen_multimodal')) {
+      const { recordVerifiedToolObservation } = await import('../context/adapters.ts');
+      recordVerifiedToolObservation(ctx.sessionId, name, outcome.data);
+    }
     if (outcome.ok && verification.verified && ctx.idempotencyKey && cap.mutating) {
       await upsertIdempotencyRecord({
         key: ctx.idempotencyKey,
