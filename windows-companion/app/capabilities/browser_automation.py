@@ -394,6 +394,7 @@ async def handle_browser_download(
         f"Downloads/{suggested_name}",
         default_root_key="downloads",
         allow_executable_target=False,
+        write=True,
     )
     if dest_path.exists():
         raise SecurityError(
@@ -406,6 +407,7 @@ async def handle_browser_download(
     async with page.expect_download(timeout=20000) as download_info:
         await page.evaluate("(u) => { const a = document.createElement('a'); a.href = u; a.download = ''; document.body.appendChild(a); a.click(); }", safe_url)
     download = await download_info.value
+    security.resolve_confined_path(str(dest_path), write=True)
     await download.save_as(str(dest_path))
 
     return {

@@ -433,15 +433,16 @@ export class WindowsCompanionClient {
               ? 'moderate'
               : 'low',
         availability: () =>
-          this.isConnected() && cap.enabled && !this.emergencyStop.active
+          this.isConnected() && this.capabilities.some((current) => current.name === cap.name && current.enabled) && !this.emergencyStop.active
             ? 'available'
             : 'unavailable',
         timeoutMs: Math.max(4000, cap.timeoutMs || 15000),
         mutating: !cap.readOnly,
         cloudExposureSafe: true,
-        requiresApproval: (args) => {
+        requiresApproval: (args, ctx) => {
           const latest = this.capabilities.find((c) => c.name === cap.name);
           return Boolean(latest ? latest.requireConfirmation : cap.requireConfirmation) ||
+            (cap.name === 'win_read_document' && ctx.initiator !== 'direct_user') ||
             (['win_focus_window', 'win_user_browser_tabs'].includes(cap.name) && args.action === 'close');
         },
         handler: async (args, ctx) => {
@@ -453,6 +454,13 @@ export class WindowsCompanionClient {
             approvalGranted: Boolean(ctx.approvalGranted),
             timeoutMs: cap.timeoutMs,
           });
+          if (cap.name === 'win_read_document' && result.ok) {
+            const { content, ...metadata } = result.data as Record<string, unknown>;
+            if (typeof content !== 'string') return result;
+            const clean = sanitizeForCloudProvider(content, [this.getSharedSecret()]);
+            const evidence = sanitizeUntrustedExternalText(clean.sanitizedText, 'windows-document', 20_000);
+            return { ...result, untrustedContent: true, data: { ...metadata, content: evidence.wrappedText } };
+          }
           if (JOURNALED_TOOLS.has(cap.name) && result.ok) {
             const { undoId, requestId, verified } = result.data as Record<string, unknown>;
             if (verified === true && typeof undoId === 'string' && typeof requestId === 'string') {
@@ -897,6 +905,18 @@ export class WindowsCompanionClient {
       policy: res.policy,
     });
     return res.policy;
+  }
+
+  async getFolderAccess() {
+    return this.requestJson('/v1/folder-access', { method: 'GET' });
+  }
+
+  async grantFolderAccess(path: string, access: 'read' | 'read_write') {
+    return this.requestJson('/v1/folder-access', { method: 'POST', body: JSON.stringify({ path, access }) });
+  }
+
+  async revokeFolderAccess(id: string) {
+    return this.requestJson(`/v1/folder-access/${encodeURIComponent(id)}`, { method: 'DELETE' });
   }
 
   async observeEnvironment(opts?: {

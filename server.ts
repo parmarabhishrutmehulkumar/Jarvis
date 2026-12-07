@@ -1271,6 +1271,39 @@ async function startServer() {
     res.json({ connected: true, policy });
   });
 
+  app.get('/api/companion/folder-access', async (_req, res) => {
+    try {
+      res.json(await defaultCompanionClient.getFolderAccess());
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Cannot load Windows folder access.' });
+    }
+  });
+
+  app.post('/api/companion/folder-access', async (req, res) => {
+    const { path, access } = req.body ?? {};
+    if (typeof path !== 'string' || !path.trim() || path.length > 260 || !['read', 'read_write'].includes(access)) {
+      res.status(400).json({ error: 'Enter a folder or drive path and select an access level.' });
+      return;
+    }
+    try {
+      res.json(await defaultCompanionClient.grantFolderAccess(path, access));
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Cannot grant Windows folder access.' });
+    }
+  });
+
+  app.delete('/api/companion/folder-access/:id', async (req, res) => {
+    if (!/^grant_[a-f0-9]{24}$/.test(req.params.id)) {
+      res.status(400).json({ error: 'Invalid folder grant.' });
+      return;
+    }
+    try {
+      res.json(await defaultCompanionClient.revokeFolderAccess(req.params.id));
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Cannot revoke Windows folder access.' });
+    }
+  });
+
   app.patch('/api/companion/policy', async (req, res) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
     const patch: Record<string, unknown> = {};

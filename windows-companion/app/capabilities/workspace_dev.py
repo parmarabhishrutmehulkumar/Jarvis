@@ -240,6 +240,8 @@ async def handle_run_dev_preset(
         args["path"],
         default_root_key="desktop",
         allow_executable_target=True,
+        write=preset not in {"git_status", "list_scripts"},
+        allow_grants=preset == "list_scripts",
     )
     if not resolved_dir.is_dir():
         raise SecurityError("NOT_A_FOLDER", f"Workspace '{resolved_dir}' is not a directory.", 404)

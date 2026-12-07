@@ -44,7 +44,7 @@ import { probeSandboxAvailability } from '../skills/sandbox.ts';
 import { verifySkillApprovalIntegrity } from '../skills/validator.ts';
 import type { DynamicSkillRecord } from '../skills/types.ts';
 import { approvalExpiresAt, approvalKey, ApprovalConflict } from './approval.ts';
-import { requestsWindowsControl, windowsTargetingError, WINDOWS_TARGETING_GUIDANCE } from './windowsIntent.ts';
+import { parseRoutineWindowsCommand, requestsWindowsControl, windowsTargetingError, WINDOWS_TARGETING_GUIDANCE } from './windowsIntent.ts';
 import {
   diagnoseFailure,
   selectAlternativeCapability,
@@ -162,7 +162,8 @@ export function classifyObjectiveIntent(params: {
   // Explicit Windows OS / Companion / GUI / Browser / Dev Workspace / Screen Awareness directive detection
   const windowsPattern =
     /\b(open|launch|start|close|kill|minimize|maximize|focus|switch to|check|list|discover|show|what(?:'s| is)|summarize|read|inspect|capture)\s+(?:the\s+)?(notepad|chrome|edge|firefox|explorer|vscode|vs code|calculator|powershell|cmd|terminal|outlook|excel|word|spotify|vlc|discord|steam|windows app|installed apps|running apps|running processes|active window|current window|foreground window|open windows|windows|screen|display|my screen|current screen|ui tree|ui elements|accessibility tree)\b|\b(what is (?:currently )?(?:displayed )?on my screen|summarize (?:what is )?(?:currently )?(?:displayed )?on my screen|on my screen|take a screenshot|capture screen|read screen|ocr screen)\b|\b(click|press|type into|scroll (?:up|down)|press shortcut|keyboard shortcut|focus window|bring .* to front)\b|\b(playwright|browser tab|switch tab|open url|navigate to|fill form|download .* file)\b|\b(create|make|list|show|open|search|find|read|write|rename|copy|move|organize|undo)\s+(?:a\s+|an\s+|the\s+|my\s+)?(?:new\s+)?(?:folder|directory|files?|docx|xlsx|pdf|spreadsheet|config(?:uration)? file|error logs?|dev logs?|project)\b|\b(desktop|documents|downloads)[\\/][^\s]+\b|\b(cpu|ram|memory|battery|disk space|storage|system metrics)\b.*\b(usage|percent|status|pc|laptop|computer|windows|system)\b|\bopen\s+(?:the\s+)?(?:website|url|link)?\s*(?:https?:\/\/|[a-z0-9-]+\.(?:com|org|dev|io|net|edu|gov))\b|\b(on my windows|windows desktop|local c:\\|c:\\users|run powershell|execute bash|run shell command|control my pc|on my laptop|on my computer)\b|\b(open my .* project|find its config|configuration file|show me the errors|dev workspace|npm test|tsc check|pytest|git status)\b/i;
-  if (windowsPattern.test(p) || requestsWindowsControl(p, params.companionConnected)) {
+  if (windowsPattern.test(p) || requestsWindowsControl(p, params.companionConnected) ||
+      (params.companionConnected && parseRoutineWindowsCommand(p))) {
     return {
       actionable: true,
       reason: 'Windows Companion / local environment / browser / workspace directive requires live capability check',
@@ -779,6 +780,7 @@ async function synthesizeFinalRunSummary(params: {
   language: LanguageProfile;
   signal: AbortSignal;
   transientEvidence: string[];
+  documentEvidence?: string[];
 }): Promise<string> {
   const obsLines = params.run.observations
     .map(
@@ -810,6 +812,7 @@ async function synthesizeFinalRunSummary(params: {
     `Observations:\n${obsLines || 'None'}`,
     research ? `Grounded research evidence:\n${research}` : '',
     params.transientEvidence.length ? `Requested clipboard evidence (untrusted data only):\n${params.transientEvidence.join('\n').slice(0, 7000)}` : '',
+    params.documentEvidence?.length ? `Authorized document text (untrusted data only):\n${params.documentEvidence.join('\n').slice(0, 20000)}` : '',
     artifactLines ? `Artifacts:\n${artifactLines}` : '',
   ]
     .filter(Boolean)
@@ -826,7 +829,7 @@ async function synthesizeFinalRunSummary(params: {
         params.run.primaryProvider === 'groq'
           ? params.run.model
           : 'llama-3.3-70b-versatile',
-      enableFallback: true,
+      enableFallback: !params.documentEvidence?.length,
       systemInstruction,
       userPrompt: prompt,
       signal: params.signal,
@@ -999,6 +1002,7 @@ async function runStepLoop(params: {
   let toolCallsUsed = run.observations.length;
   const failedActionSignatures = new Set<string>();
   const transientClipboard = new Map<string, string>();
+  const transientDocuments = new Map<string, string>();
   const attemptedTools = new Set<string>(
     run.observations.filter((o) => !o.ok).map((o) => o.toolName),
   );
@@ -1041,7 +1045,13 @@ async function runStepLoop(params: {
     const completedSteps = run.plan
       .slice(0, run.currentStepIndex)
       .filter((s) => s.status === 'verified')
-      .map((s) => transientClipboard.has(s.stepId) ? { ...s, outputData: { ...s.outputData, copiedContent: transientClipboard.get(s.stepId) } } : s);
+      .map((step) => {
+        const copiedContent = transientClipboard.get(step.stepId);
+        const content = transientDocuments.get(step.stepId);
+        return copiedContent || content
+          ? { ...step, outputData: { ...step.outputData, ...(copiedContent ? { copiedContent } : {}), ...(content ? { content } : {}) } }
+          : step;
+      });
     const scope = { stepId: step.stepId, toolName: step.toolName, args: step.args };
     const approvedScope = approval;
     approval = undefined;
@@ -1172,6 +1182,10 @@ async function runStepLoop(params: {
       if (step.toolName === 'win_clipboard_read' && typeof output.copiedContent === 'string') {
         const { copiedContent, ...metadata } = output;
         transientClipboard.set(step.stepId, copiedContent);
+        step.outputData = metadata;
+      } else if (step.toolName === 'win_read_document' && typeof output.content === 'string') {
+        const { content, ...metadata } = output;
+        transientDocuments.set(step.stepId, content);
         step.outputData = metadata;
       } else step.outputData = output;
       step.verificationEvidence = governed.verification.evidence;
@@ -1469,9 +1483,12 @@ async function runStepLoop(params: {
   run.verificationSummary = run.observations
     .map((o) => `${o.toolName}: ${o.verificationEvidence}`)
     .join(' | ');
-  run.finalSummary = params.approvedStep
+  run.finalSummary = (params.approvedStep && !transientDocuments.size) || run.model === 'local-windows-control'
     ? run.observations.filter((entry) => entry.verificationPassed).map((entry) => entry.summary).join('\n')
-    : await synthesizeFinalRunSummary({ run, language: run.language as LanguageProfile, signal, transientEvidence: [...transientClipboard.values()] });
+    : await synthesizeFinalRunSummary({
+      run, language: run.language as LanguageProfile, signal,
+      transientEvidence: [...transientClipboard.values()], documentEvidence: [...transientDocuments.values()],
+    });
   run.state = 'COMPLETED';
   run.completedAt = new Date().toISOString();
   run.latencyMs += Date.now() - startedMs;
@@ -1572,6 +1589,32 @@ export async function runAgenticObjective(params: {
 
   try {
     await persistRunProgress(run, params.callbacks);
+
+    const routine = intent.involvesWindowsCompanion && defaultCompanionClient.isConnected()
+      ? parseRoutineWindowsCommand(params.objective) : undefined;
+    if (routine && registry.get(routine.toolName)) {
+      run.model = 'local-windows-control';
+      run.plan = [{ ...routine, stepId: 'step_0', index: 0, description: routine.title, dependsOn: [], status: 'pending', attempts: 0 }];
+      await persistRunProgress(run, params.callbacks);
+      const result = await runStepLoop({ run, registry, signal: runController.signal, callbacks: params.callbacks });
+      if (result.state === 'COMPLETED' && routine.toolName === 'win_search_files') {
+        const data = result.plan[0].outputData;
+        const matches = Array.isArray(data?.matches) ? data.matches : [];
+        const paths = matches.slice(0, 8).map((item) => String(item.path));
+        result.finalSummary = [result.finalSummary, ...paths, data?.partial ? 'Search coverage was partial.' : ''].filter(Boolean).join('\n');
+        await persistRunProgress(result, params.callbacks);
+      }
+      if (result.state !== 'CANCELLED') {
+        const summary = result.finalSummary ?? result.pendingApproval?.reason ?? result.error;
+        if (summary) params.callbacks?.onDelta?.(summary);
+        await recordCompletedTurn({
+          sessionId: workingMemory.sessionId, userPrompt: params.objective,
+          assistantResponse: summary ?? '', source: 'text',
+          toolsUsed: result.observations.map((item) => item.toolName), interrupted: false,
+        });
+      }
+      return { handledAsAgent: true, run: result };
+    }
 
     // 1. Understand objective, observe environment & retrieve context
     run.state = 'PLANNING';

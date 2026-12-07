@@ -371,7 +371,10 @@ export async function executeLiveVoiceToolCalls(params: {
           responses.push({ id: call.id, name: toolName, ...(frame && verified ? { parts: [frame] } : {}), response: {
             status: resolved?.state ?? 'CANCELLED', ok: verified,
             verified,
-            summary: sanitizeForCloudProvider(observation?.summary || resolved?.finalSummary || 'Approval ended without execution.').sanitizedText,
+            summary: sanitizeForCloudProvider(
+              (toolName === 'win_read_document' ? resolved?.finalSummary : observation?.summary) ||
+              resolved?.finalSummary || 'Approval ended without execution.',
+            ).sanitizedText,
             ...(frame && verified ? { image: { $ref: 'screen.png' }, untrustedUiEvidence: visual?.context, capturedAt: visual?.capturedAt } : {}),
           } });
           if (resolved) params.notifyClient({ type: 'approvalResolved', run: resolved });

@@ -550,7 +550,7 @@ def _fuzzy_resolve(app_name: str, discovered: List[Dict[str, str]]) -> Dict[str,
     return {"entry": top_entry}
 
 
-def _resolve_launch_target(app_name: str, config: CompanionConfig) -> Dict[str, str]:
+def _resolve_launch_target(app_name: str, config: CompanionConfig, *, exact: bool = False) -> Dict[str, str]:
     cleaned = app_name.strip()
     lower = cleaned.lower()
     if any(char in cleaned for char in '\\/:') or not cleaned:
@@ -571,7 +571,15 @@ def _resolve_launch_target(app_name: str, config: CompanionConfig) -> Dict[str, 
 
     # 2. Discovered installed apps (registry + App Paths + Start Menu + Store + aliases + running)
     discovered = [item for item in discover_installed_apps_sync(config) if item['source'] != 'running_process']
+    if exact:
+        name = _normalize_name(cleaned)
+        known_names = {name, _normalize_name(APP_NAME_ALIASES.get(name, name))}
+        exact_names = [item for item in discovered if _normalize_name(item["name"]) in known_names]
+        discovered = exact_names or [item for item in discovered if item.get("path", "").lower().endswith(".exe")
+                                    and _normalize_name(Path(item["path"]).stem) == name.removesuffix(".exe")]
     resolution = _fuzzy_resolve(cleaned, discovered)
+    if exact and len(discovered) == 1:
+        resolution = {"entry": discovered[0]}
     entry = resolution.get("entry")
     if entry and (entry.get("path") or entry.get("aumid")):
         return entry  # type: ignore[return-value]
@@ -660,12 +668,17 @@ async def handle_launch_app(args: Dict[str, Any], config: CompanionConfig, secur
             501,
         )
 
-    if args.get('refreshCache'):
-        invalidate_app_discovery_cache()
-
-    target = await asyncio.to_thread(_resolve_launch_target, args["appName"], config)
-
     def _attempt() -> Dict[str, Any]:
+        if args.get("refreshCache"):
+            invalidate_app_discovery_cache()
+        exact = bool(args.get("exact"))
+        try:
+            target = _resolve_launch_target(args["appName"], config, exact=exact)
+        except SecurityError as error:
+            if error.code != "APP_NOT_APPROVED_OR_FOUND" or args.get("refreshCache"):
+                raise
+            invalidate_app_discovery_cache()
+            target = _resolve_launch_target(args["appName"], config, exact=exact)
         target_path = target.get("path", "")
         if security:
             security.check_app_allowed(target['name'], target_path, policy=policy)
@@ -718,15 +731,7 @@ async def handle_launch_app(args: Dict[str, Any], config: CompanionConfig, secur
             "processName": verified_process_name,
         }
 
-    try:
-        return await asyncio.to_thread(_attempt)
-    except SecurityError as exc:
-        if exc.code == "APP_NOT_APPROVED_OR_FOUND":
-            # A newly installed app may not be in the cache yet.
-            if not args.get('refreshCache'):
-                invalidate_app_discovery_cache()
-                return await asyncio.to_thread(_attempt)
-        raise
+    return await asyncio.to_thread(_attempt)
 
 
 async def handle_list_running_apps(args: Dict[str, Any], _config: CompanionConfig) -> Dict[str, Any]:

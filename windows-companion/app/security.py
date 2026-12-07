@@ -47,6 +47,12 @@ BLOCKED_EXEC_EXTENSIONS = {
     ".pif",
     ".hta",
     ".reg",
+    ".lnk",
+    ".url",
+    ".application",
+    ".appref-ms",
+    ".chm",
+    ".msc",
 }
 
 FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
@@ -101,6 +107,8 @@ class SecurityKernel:
         self._state_lock = threading.Lock()
         self._emergency_stop_active = False
         self.disabled = False
+        self.folder_grants: Dict[str, Dict[str, str]] = {}
+        self._policy_db = Path(config.db_path).resolve() if config.db_path != ":memory:" else None
         self._emergency_stop_reason: Optional[str] = None
         self._emergency_stop_at: Optional[int] = None
         self._active_tasks: Dict[str, asyncio.Task] = {}
@@ -237,6 +245,53 @@ class SecurityKernel:
         return False
 
     @staticmethod
+    def _validate_path_components(path: Path, *, missing_allowed: bool = False) -> None:
+        for component in (*reversed(path.parents), path):
+            try:
+                info = os.lstat(component)
+            except FileNotFoundError:
+                if missing_allowed:
+                    return
+                raise
+            except PermissionError as exc:
+                raise SecurityError("WINDOWS_ACCESS_DENIED", f"Windows denied access to '{component}'.") from exc
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT:
+                raise SecurityError("REPARSE_BLOCKED", f"Windows link or reparse point blocked at '{component}'.")
+
+    def prepare_folder_grant(self, raw_path: str, access: str) -> Tuple[str, Dict[str, str]]:
+        path = Path(raw_path.strip())
+        self._validate_path_tokens(raw_path)
+        if not path.is_absolute():
+            raise SecurityError("INVALID_PATH", "Enter an absolute local Windows folder or drive path.", 400)
+        try:
+            self._validate_path_components(path)
+            path = path.resolve(strict=True)
+            if not path.is_dir():
+                raise SecurityError("NOT_A_FOLDER", "Select a folder or drive root.", 400)
+            with os.scandir(path):
+                pass
+        except FileNotFoundError as exc:
+            raise SecurityError("FOLDER_NOT_FOUND", "The selected folder does not exist.", 404) from exc
+        except PermissionError as exc:
+            raise SecurityError("WINDOWS_ACCESS_DENIED", "Windows denied access to the selected folder.") from exc
+        key = "grant_" + hashlib.sha256(os.path.normcase(str(path)).encode("utf-8")).hexdigest()[:24]
+        return key, {"path": str(path), "access": access, "volume": str(path.stat().st_dev)}
+
+    def authorized_roots(self, *, allow_grants: bool = True) -> Dict[str, Path]:
+        roots = {key: Path(os.path.abspath(Path(folder).expanduser()))
+                 for key, folder in self.config.authorized_folders.items()}
+        if allow_grants:
+            roots.update({key: Path(grant["path"]) for key, grant in self.folder_grants.items()})
+        return roots
+
+    def validate_filesystem_target(self, path: Path) -> None:
+        name = path.name.lower()
+        if (name == ".env" or name.startswith(".env.") and name != ".env.example"
+                or self._policy_db and path.parent == self._policy_db.parent
+                and (path == self._policy_db or name.startswith(self._policy_db.name.lower() + "-"))):
+            raise SecurityError("SENSITIVE_FILE_BLOCKED", "This file is protected by OPHION policy.")
+
+    @staticmethod
     def _validate_path_tokens(raw_path: str) -> None:
         if not raw_path or not raw_path.strip():
             raise SecurityError("INVALID_PATH", "Path cannot be empty.", 400)
@@ -267,15 +322,16 @@ class SecurityKernel:
         raw_path: str,
         default_root_key: str = "desktop",
         allow_executable_target: bool = False,
+        write: bool = False,
+        allow_grants: bool = True,
     ) -> Tuple[Path, str]:
         """Resolve a user/model-supplied folder or file path strictly inside authorized_folders."""
         self._validate_path_tokens(raw_path)
         trimmed = raw_path.strip()
 
-        authorized: Dict[str, Path] = {}
-        for key, root_str in self.config.authorized_folders.items():
-            root_path = Path(root_str).expanduser()
-            authorized[key] = Path(os.path.abspath(root_path))
+        authorized = self.authorized_roots(allow_grants=allow_grants)
+        if not authorized:
+            raise SecurityError("PATH_OUTSIDE_SANDBOX", "No local folder is authorized.")
 
         candidate: Optional[Path] = None
         matched_key: Optional[str] = None
@@ -299,37 +355,25 @@ class SecurityKernel:
 
         # Ensure candidate resolves cleanly inside one of the authorized roots
         candidate_path = Path(os.path.abspath(candidate))
+        self._validate_path_components(candidate_path, missing_allowed=True)
         candidate_real = Path(os.path.realpath(candidate_path))
-        chosen_root: Optional[Path] = None
-        for key, root_real in authorized.items():
-            try:
-                if candidate_path.is_relative_to(root_real) and candidate_real.is_relative_to(root_real):
-                    chosen_root = root_real
-                    matched_key = key
-                    break
-            except ValueError:
-                continue
-
-        if chosen_root is None or matched_key is None:
+        containing = [(key, root) for key, root in authorized.items()
+                      if candidate_real.is_relative_to(root)]
+        if not containing:
             raise SecurityError(
                 "PATH_OUTSIDE_SANDBOX",
                 f"Path '{raw_path}' is outside authorized folders ({', '.join(authorized.keys())}).",
                 403,
             )
 
-        # Walk every existing segment from chosen_root down to candidate to reject symlinks & NTFS junctions
-        rel_parts = candidate_path.relative_to(chosen_root).parts
-        walker = chosen_root
-        if walker.exists() and self._is_reparse_point_or_symlink(walker):
-            raise SecurityError("REPARSE_BLOCKED", f"Authorized root '{walker}' is a symlink or junction.", 403)
-        for part in rel_parts:
-            walker = walker / part
-            if walker.exists() and self._is_reparse_point_or_symlink(walker):
-                raise SecurityError(
-                    "REPARSE_BLOCKED",
-                    f"Symlinks and NTFS junctions are blocked inside authorized folders: '{walker}'.",
-                    403,
-                )
+        # The most specific scope wins. An explicit grant overrides a default at the same path.
+        matched_key, selected_root = max(containing, key=lambda item: (len(item[1].parts), item[0] in self.folder_grants))
+        grant = self.folder_grants.get(matched_key, {})
+        if grant.get("volume") and str(selected_root.stat().st_dev) != grant["volume"]:
+            raise SecurityError("WINDOWS_VOLUME_CHANGED", "The selected path is on a different volume. Review and grant access again.")
+        if write and grant.get("access") == "read":
+            raise SecurityError("PATH_WRITE_NOT_AUTHORIZED", "The selected scope grants read access only.")
+        self.validate_filesystem_target(candidate_real)
 
         if not allow_executable_target and candidate_real.suffix.lower() in BLOCKED_EXEC_EXTENSIONS:
             raise SecurityError(

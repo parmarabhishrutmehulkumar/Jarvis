@@ -206,7 +206,9 @@ export function isActionConsequential(
   if (capability.requiresApproval && capability.requiresApproval(args, ctx)) {
     return {
       consequential: true,
-      reason: `Tool "${capability.name}" requires explicit user confirmation before mutating or deleting persistent records.`,
+      reason: capability.name === 'win_read_document'
+        ? 'Allow OPHION to send extracted document text to the active AI provider for this request.'
+        : `Tool "${capability.name}" requires explicit user confirmation.`,
     };
   }
 

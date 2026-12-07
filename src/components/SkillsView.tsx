@@ -9,6 +9,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { useAssistant } from '../context/AssistantContext';
+import { WindowsFolderAccess } from './WindowsFolderAccess';
 import {
   DynamicSkillLifecycleState,
   SkillModuleInfo,
@@ -318,6 +319,8 @@ export function SkillsView() {
             )}
           </div>
         )}
+
+        {winConnected && <WindowsFolderAccess />}
 
         {/* Per-tool Windows Companion permission switches */}
         {winConnected && (companionStatus?.capabilities?.length ?? 0) > 0 && (

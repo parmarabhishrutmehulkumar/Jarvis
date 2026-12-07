@@ -18,6 +18,7 @@ class DiscoverAppsArgs(StrictModel):
 
 class LaunchAppArgs(StrictModel):
     refreshCache: bool = False
+    exact: bool = False
     appName: str = Field(min_length=1, max_length=120, description="Approved application name or alias to launch")
 
 
@@ -204,10 +205,10 @@ class BrowserDownloadArgs(StrictModel):
 
 
 class SearchFilesArgs(StrictModel):
-    path: str = Field(default="Desktop", min_length=1, max_length=260)
+    path: Optional[str] = Field(default=None, min_length=1, max_length=260)
     query: Optional[str] = Field(default=None, max_length=120)
     extension: Optional[str] = Field(default=None, max_length=20)
-    maxDepth: int = Field(default=5, ge=1, le=8)
+    maxDepth: Optional[int] = Field(default=None, ge=1, le=8)
     limit: int = Field(default=40, ge=1, le=200)
 
 

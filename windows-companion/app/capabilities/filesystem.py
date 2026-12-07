@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional
 
 from ..audit_db import AuditDatabase
 from ..security import BLOCKED_EXEC_EXTENSIONS, SecurityError, SecurityKernel
+from .search import handle_search_files
 
 try:
     import docx as python_docx  # type: ignore
@@ -116,6 +117,7 @@ async def handle_create_folder(args: Dict[str, Any], security: SecurityKernel, a
         args.get("parentPath", "Desktop"),
         default_root_key="desktop",
         allow_executable_target=True,
+        write=True,
     )
 
     if not parent_path.exists():
@@ -128,9 +130,11 @@ async def handle_create_folder(args: Dict[str, Any], security: SecurityKernel, a
         str(target_dir),
         default_root_key=root_key,
         allow_executable_target=True,
+        write=True,
     )
 
     def _create_and_verify() -> Dict[str, Any]:
+        security.resolve_confined_path(str(confined_target), allow_executable_target=True, write=True)
         already_existed = confined_target.exists()
         if already_existed and not confined_target.is_dir():
             raise SecurityError(
@@ -201,100 +205,6 @@ async def handle_open_path(args: Dict[str, Any], security: SecurityKernel) -> Di
     return await asyncio.to_thread(_open)
 
 
-async def handle_search_files(args: Dict[str, Any], security: SecurityKernel) -> Dict[str, Any]:
-    base_dir, root_key = security.resolve_confined_path(
-        args.get("path", "Desktop"),
-        default_root_key="desktop",
-        allow_executable_target=True,
-    )
-    if not base_dir.exists() or not base_dir.is_dir():
-        raise SecurityError("FOLDER_NOT_FOUND", f"Search root '{base_dir}' does not exist.", 404)
-
-    query = (args.get("query") or "").strip().lower()
-    ext_filter = (args.get("extension") or "").strip().lower()
-    if ext_filter and not ext_filter.startswith("."):
-        ext_filter = f".{ext_filter}"
-    max_results = max(1, min(200, int(args.get("limit", 40))))
-    max_depth = max(1, min(8, int(args.get("maxDepth", 5))))
-
-    def _search() -> Dict[str, Any]:
-        matches: List[Dict[str, Any]] = []
-        skip_dirs = {"node_modules", ".git", ".venv", "__pycache__"}
-        for root, dirs, files in os.walk(base_dir):
-            rel_parts = Path(root).relative_to(base_dir).parts
-            if len(rel_parts) >= max_depth:
-                dirs[:] = []
-            else:
-                dirs[:] = [
-                    d
-                    for d in sorted(dirs)
-                    if d not in skip_dirs and not security._is_reparse_point_or_symlink(Path(root) / d)
-                ]
-
-            for dname in dirs:
-                if query and query in dname.lower() and not ext_filter:
-                    dpath = Path(root) / dname
-                    matches.append(
-                        {
-                            "name": dname,
-                            "kind": "folder",
-                            "path": str(dpath),
-                            "relativePath": str(dpath.relative_to(base_dir)).replace("\\", "/"),
-                        }
-                    )
-                    if len(matches) >= max_results:
-                        return {
-                            "verified": True,
-                            "searchRoot": str(base_dir),
-                            "rootKey": root_key,
-                            "totalMatches": len(matches),
-                            "matches": matches,
-                        }
-
-            for fname in sorted(files):
-                if fname.lower() == ".env":
-                    continue
-                fpath = Path(root) / fname
-                if security._is_reparse_point_or_symlink(fpath):
-                    continue
-                if ext_filter and fpath.suffix.lower() != ext_filter:
-                    continue
-                if query and query not in fname.lower() and query not in str(fpath.relative_to(base_dir)).lower():
-                    continue
-                try:
-                    st = fpath.stat(follow_symlinks=False)
-                    matches.append(
-                        {
-                            "name": fname,
-                            "kind": "file",
-                            "path": str(fpath),
-                            "relativePath": str(fpath.relative_to(base_dir)).replace("\\", "/"),
-                            "sizeBytes": int(st.st_size),
-                            "modifiedAt": int(st.st_mtime * 1000),
-                        }
-                    )
-                except OSError:
-                    continue
-                if len(matches) >= max_results:
-                    return {
-                        "verified": True,
-                        "searchRoot": str(base_dir),
-                        "rootKey": root_key,
-                        "totalMatches": len(matches),
-                        "matches": matches,
-                    }
-
-        return {
-            "verified": True,
-            "searchRoot": str(base_dir),
-            "rootKey": root_key,
-            "totalMatches": len(matches),
-            "matches": matches,
-        }
-
-    return await asyncio.to_thread(_search)
-
-
 async def handle_file_metadata(args: Dict[str, Any], security: SecurityKernel) -> Dict[str, Any]:
     target, root_key = security.resolve_confined_path(
         args["path"],
@@ -344,6 +254,7 @@ async def handle_read_document(args: Dict[str, Any], security: SecurityKernel) -
     max_chars = max(500, min(20000, int(args.get("maxChars", 8000))))
 
     def _read_sync() -> Dict[str, Any]:
+        security.resolve_confined_path(str(target), allow_executable_target=True)
         suffix = target.suffix.lower()
         text = ""
         metadata: Dict[str, Any] = {}
@@ -381,7 +292,8 @@ async def handle_read_document(args: Dict[str, Any], security: SecurityKernel) -
             text = "\n\n".join(pages)
             metadata["pageCount"] = len(reader.pages)
         else:
-            raw_bytes = target.read_bytes()[:300_000]
+            with target.open("rb") as stream:
+                raw_bytes = stream.read(300_000)
             text = raw_bytes.decode("utf-8", errors="replace")
             if suffix == ".csv":
                 rows = list(csv.reader(io.StringIO(text)))
@@ -421,6 +333,7 @@ async def handle_write_file(
         args["path"],
         default_root_key="documents",
         allow_executable_target=False,
+        write=True,
     )
     security.validate_safe_file_write(target)
 
@@ -449,6 +362,7 @@ async def handle_write_file(
             )
 
     def _write_sync() -> Dict[str, Any]:
+        security.resolve_confined_path(str(target), write=True)
         existed = target.exists()
         if existed and (not overwrite or not approval_granted or target.is_dir()):
             raise SecurityError('OVERWRITE_PROTECTED', 'The target changed before the write. Recheck the intended file.', 409)
@@ -528,6 +442,7 @@ async def handle_manage_file(
         args["sourcePath"],
         default_root_key="desktop",
         allow_executable_target=True,
+        write=action != "copy",
     )
     if not src.exists():
         raise SecurityError("PATH_NOT_FOUND", f"Source '{src}' does not exist.", 404)
@@ -542,6 +457,7 @@ async def handle_manage_file(
         dst_raw,
         default_root_key=src_root,
         allow_executable_target=False,
+        write=True,
     )
     if dst.exists():
         raise SecurityError(
@@ -552,14 +468,28 @@ async def handle_manage_file(
     if not dst.parent.exists():
         raise SecurityError("PARENT_FOLDER_NOT_FOUND", f"Destination parent folder '{dst.parent}' does not exist.", 404)
 
-    if src.is_dir() and action == "move" and not approval_granted:
+    if src.is_dir() and not approval_granted:
         raise SecurityError(
             "APPROVAL_REQUIRED",
-            f"Moving directory '{src.name}' requires explicit user confirmation.",
+            f"Applying {action} to directory '{src.name}' requires explicit user confirmation.",
             403,
         )
 
     def _apply_sync() -> Dict[str, Any]:
+        security.resolve_confined_path(str(src), allow_executable_target=True, write=action != "copy")
+        security.resolve_confined_path(str(dst), write=True)
+        if src.is_dir():
+            pending = [src]
+            checked = 0
+            while pending:
+                with os.scandir(pending.pop()) as entries:
+                    for entry in entries:
+                        checked += 1
+                        if checked > 10_000:
+                            raise SecurityError("TREE_LIMIT", "The directory exceeded the operation's validation limit.", 400)
+                        child, _ = security.resolve_confined_path(entry.path, allow_executable_target=True, write=action != "copy")
+                        if entry.is_dir(follow_symlinks=False):
+                            pending.append(child)
         if dst.exists():
             raise SecurityError('OVERWRITE_PROTECTED', 'The destination is already occupied.', 409)
         undo_id = None
@@ -603,8 +533,8 @@ async def handle_undo_file_action(
         if not entry:
             raise SecurityError('NOTHING_TO_UNDO', 'No verified reversible file operation matches this request.', 404)
         action = entry['actionType']
-        source, _ = security.resolve_confined_path(entry['sourcePath'], allow_executable_target=True)
-        target = (security.resolve_confined_path(entry['targetPath'], allow_executable_target=True)[0]
+        source, _ = security.resolve_confined_path(entry['sourcePath'], allow_executable_target=True, write=action != 'copy')
+        target = (security.resolve_confined_path(entry['targetPath'], allow_executable_target=True, write=True)[0]
                   if entry.get('targetPath') else source)
         if _file_stamp(target) != entry['after']:
             raise SecurityError('UNDO_STATE_CHANGED', 'The filesystem target changed after the original operation.', 409)

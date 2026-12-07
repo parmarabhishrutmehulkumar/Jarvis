@@ -7,7 +7,7 @@ import platform
 import sys
 import uuid
 from contextlib import asynccontextmanager
-from typing import Any, Dict, Optional, Set
+from typing import Any, Dict, Literal, Optional, Set
 
 import uvicorn
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -79,6 +79,12 @@ class LifecycleConfigPatchRequest(BaseModel):
     postSpeechCooldownMs: Optional[int] = Field(default=None, ge=250, le=5000)
 
 
+class FolderGrantRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    path: str = Field(min_length=1, max_length=260)
+    access: Literal["read", "read_write"]
+
+
 class LifecycleCommandRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     action: str = Field(min_length=1, max_length=40)
@@ -123,7 +129,9 @@ def create_app(
     cfg = config or load_config(require_secret=True)
     audit_db = AuditDatabase(cfg.db_path)
     security = SecurityKernel(cfg)
-    security.disabled = audit_db.get_policy_map().get("assistantDisabled") is True
+    persisted_policy = audit_db.get_policy_map()
+    security.disabled = persisted_policy.get("assistantDisabled") is True
+    security.folder_grants = persisted_policy.get("folderGrants", {})
     emergency_paused_assistant = False
 
     def set_disabled(disabled: bool) -> None:
@@ -233,7 +241,7 @@ def create_app(
             "windowsHost": sys.platform == "win32",
             "machine": platform.node(),
             "emergencyStop": security.get_emergency_stop_state(),
-            "authorizedFolderKeys": list(cfg.authorized_folders.keys()),
+            "authorizedFolderKeys": list(security.authorized_roots()),
         }
 
     @app.post("/v1/auth/session")
@@ -433,6 +441,37 @@ def create_app(
         effective = security.get_effective_policy(audit_db.get_policy_map())
         await ws_hub.broadcast({"type": "policy_updated", "policy": effective})
         return {"ok": True, "policy": effective}
+
+    def folder_access() -> Dict[str, Any]:
+        return {
+            "ok": True,
+            "configuredRoots": [{"id": key, "path": str(path)} for key, path
+                                in security.authorized_roots(allow_grants=False).items()],
+            "grants": [{"id": key, **grant} for key, grant in security.folder_grants.items()],
+        }
+
+    @app.get("/v1/folder-access")
+    async def get_folder_access(_auth: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
+        return folder_access()
+
+    @app.post("/v1/folder-access")
+    async def grant_folder_access(
+        body: FolderGrantRequest, _auth: Dict[str, Any] = Depends(require_auth),
+    ) -> Dict[str, Any]:
+        key, grant = await asyncio.to_thread(security.prepare_folder_grant, body.path, body.access)
+        updated = {**security.folder_grants, key: grant}
+        audit_db.set_policy_values({"folderGrants": updated})
+        security.folder_grants = updated
+        return folder_access()
+
+    @app.delete("/v1/folder-access/{grant_id}")
+    async def revoke_folder_access(
+        grant_id: str, _auth: Dict[str, Any] = Depends(require_auth),
+    ) -> Dict[str, Any]:
+        updated = {key: grant for key, grant in security.folder_grants.items() if key != grant_id}
+        audit_db.set_policy_values({"folderGrants": updated})
+        security.folder_grants = updated
+        return folder_access()
 
     @app.get("/v1/undo-history")
     async def get_undo_history(limit: int = 30, _auth: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:

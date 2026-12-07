@@ -18,6 +18,32 @@ export const WINDOWS_TARGETING_GUIDANCE = [
   'For an explicit desktop undo request, use win_list_undo_actions to identify the exact requested reversible action, then use win_undo_action with its undoId. Clarify ambiguity. Never promise to undo actions without verified journal entries.',
 ].join('\n');
 
+export function parseRoutineWindowsCommand(prompt: string): { toolName: string; args: Record<string, unknown>; title: string } | undefined {
+  const text = prompt.trim().replace(/^please\s+/iu, '').replace(/[!?]$/u, '').trim();
+  const level = /^(?:set|adjust|change) (?:the )?(?:windows )?(?:master )?volume to\s+(\d{1,3})(?:\s*(?:%|percent))?\.?$/iu.exec(text);
+  if (level && Number(level[1]) <= 100) {
+    return { toolName: 'win_volume', args: { action: 'set', level: Number(level[1]) }, title: 'Set Windows volume' };
+  }
+  const mute = /^(mute|unmute)(?: (?:the )?(?:volume|sound|speakers))?\.?$/iu.exec(text);
+  if (mute) return { toolName: 'win_volume', args: { action: mute[1].toLowerCase() }, title: 'Adjust Windows audio' };
+
+  const files = /^(?:find|search for) (?:the )?(?:local )?file (?:named |called )?["“]?([^"”\r\n]{1,120}?)["”]?(?: (?:on|in) ([A-Za-z]:[\\/][^\r\n]*))?$/iu.exec(text);
+  if (files && !/\b(?:then|and|or|after|before|containing|modified|with)\b|[\\/:]/iu.test(files[1])) {
+    return {
+      toolName: 'win_search_files',
+      args: { query: files[1].trim(), ...(files[2] ? { path: files[2].trim() } : {}) },
+      title: 'Search authorized Windows locations',
+    };
+  }
+
+  const open = /^(?:open|launch|start) (?:the )?(?:app(?:lication)? )?([\p{L}\p{N}]([\p{L}\p{N} .&+_-]{0,68}[\p{L}\p{N}+])?)$/iu.exec(text);
+  if (!open) return undefined;
+  const appName = open[1].trim();
+  if (/^(?:a|an|my|our|that|this|new)\b|\b(?:and|then|with|using|file|folder|website|link|document|tab|in|to)\b/iu.test(appName)
+      || /\.(?!exe$)[a-z0-9]{2,8}$/iu.test(appName)) return undefined;
+  return { toolName: 'win_launch_app', args: { appName, exact: true }, title: `Open ${appName}` };
+}
+
 export function requestsWindowsControl(prompt: string, connected = false): boolean {
   return systemControls.test(prompt) || clipboardRead.test(prompt) || clipboardWrite.test(prompt) || undoRequest.test(prompt) || (browserTabs.test(prompt) && windowNavigation.test(prompt)) ||
     /\b(?:switch back|previous (?:application|app|window)|open that file)\b/i.test(prompt) ||

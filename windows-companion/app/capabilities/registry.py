@@ -204,6 +204,7 @@ class CapabilityRegistry:
                     "properties": {
                         "appName": {"type": "string", "description": "Approved Windows application name", "minLength": 1, "maxLength": 120},
                         "refreshCache": {"type": "boolean", "description": "Refresh the installed-app inventory"},
+                        "exact": {"type": "boolean", "description": "Require an exact discovered app name or known alias"},
                     },
                     "required": ["appName"],
                 },
@@ -417,7 +418,7 @@ class CapabilityRegistry:
             ),
             CompanionCapabilitySpec(
                 name="win_search_files",
-                description="Recursively search files and folders inside authorized locations by name or extension.",
+                description="Search authorized Windows folders and drives by name or extension. Omit path to search all authorized roots.",
                 category="windows",
                 permission="win_files_read",
                 risk_level="low",
@@ -429,7 +430,7 @@ class CapabilityRegistry:
                 input_schema={
                     "type": "object",
                     "properties": {
-                        "path": {"type": "string", "description": "Authorized root folder", "minLength": 1, "maxLength": 260},
+                        "path": {"type": "string", "description": "Optional authorized drive or folder to narrow the search", "minLength": 1, "maxLength": 260},
                         "query": {"type": "string", "description": "Filename or path filter", "maxLength": 120},
                         "extension": {"type": "string", "description": "File extension filter e.g. .json", "maxLength": 20},
                         "maxDepth": {"type": "number", "description": "Max folder depth (1-8)", "minimum": 1, "maximum": 8},
@@ -1393,6 +1394,8 @@ class CapabilityRegistry:
             summary = self._summarize_result(tool_name, result)
             # Strip raw base64 screenshot payload from SQLite audit storage
             audit_payload = {k: ("[image omitted]" if k == "imageBase64" else v) for k, v in result.items() if k != "clipboardText"}
+            if tool_name == "win_read_document":
+                audit_payload.pop("content", None)
             entry = self.audit_db.record_audit(
                 entry_id=f"aud_{uuid.uuid4().hex[:12]}",
                 request_id=req_id,
@@ -1536,6 +1539,7 @@ class CapabilityRegistry:
                 "durationMs": duration_ms,
             }
         except Exception as exc:  # pragma: no cover
+            error_code = "WINDOWS_ACCESS_DENIED" if isinstance(exc, PermissionError) else "EXECUTION_ERROR"
             duration_ms = int((time.monotonic() - started) * 1000)
             self.audit_db.record_audit(
                 entry_id=f"aud_{uuid.uuid4().hex[:12]}",
@@ -1544,18 +1548,18 @@ class CapabilityRegistry:
                 status="error",
                 summary=f"Unexpected error in '{tool_name}': {exc}",
                 args={} if tool_name.startswith("win_clipboard_") else clean_args,
-                error_code="EXECUTION_ERROR",
+                error_code=error_code,
                 error_message=str(exc),
                 verified=False,
                 duration_ms=duration_ms,
             )
-            await self._emit("tool_error", {"requestId": req_id, "toolName": tool_name, "errorCode": "EXECUTION_ERROR"})
+            await self._emit("tool_error", {"requestId": req_id, "toolName": tool_name, "errorCode": error_code})
             return {
                 "ok": False,
                 "requestId": req_id,
                 "toolName": tool_name,
                 "verified": False,
-                "errorCode": "EXECUTION_ERROR",
+                "errorCode": error_code,
                 "error": str(exc),
                 "summary": f"Execution failed for '{tool_name}': {exc}",
                 "durationMs": duration_ms,
