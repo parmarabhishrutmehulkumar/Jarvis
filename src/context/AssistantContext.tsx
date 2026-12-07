@@ -1175,6 +1175,7 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
         if (payload.status) {
           setCompanionStatus(payload.status);
         }
+
       } catch {
         // ignore malformed SSE packet
       }
@@ -1192,6 +1193,9 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
         };
         if (payload.status) {
           setCompanionStatus(payload.status);
+        }
+        if (payload.toolName === 'win_capture_screen' && ['tool_started', 'tool_verified', 'tool_error'].includes(payload.type ?? '')) {
+          window.dispatchEvent(new CustomEvent('ophion-screen-capture', { detail: payload.type === 'tool_started' }));
         }
         if (payload.type === 'tool_started') {
           transitionTo(

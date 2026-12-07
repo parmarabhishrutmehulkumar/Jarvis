@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useAssistant } from '../context/AssistantContext';
 import { AssistantState } from '../types/assistant';
 import { ParticleOrbCanvas } from './ParticleOrbCanvas';
+import { ScreenCaptureIndicator } from './ScreenCaptureIndicator';
 
 export interface NativeOrbBridge {
   setVisible(visible: boolean): void;
@@ -54,6 +55,7 @@ export function NativeOrb({ bridge }: { bridge: NativeOrbBridge }) {
   return (
     <main className={`native-orb${departing ? ' native-orb-departing' : ''}`} data-phase={label.toLowerCase()} aria-label="OPHION voice assistant">
       <div className="native-orb-canvas"><ParticleOrbCanvas transparent /></div>
+      <ScreenCaptureIndicator className="absolute left-1/2 top-4 -translate-x-1/2" />
       <div className="native-orb-status" role="status">
         {label}
         {state === AssistantState.ERROR && lastError && !departing && <small>{lastError}</small>}

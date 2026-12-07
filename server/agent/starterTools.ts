@@ -1892,7 +1892,7 @@ export function buildStarterCapabilities(): CapabilityDefinition[] {
     {
       name: 'analyze_screen_multimodal',
       description:
-        'Understands the current Windows screen using structured UI Automation first, plus an authorized on-demand screenshot analyzed server-side with Gemini Vision ONLY when allowScreenCapture AND allowCloudVisualDisclosure policies are enabled. Never streams video.',
+        'Capture one authorized image to answer questions about visible Windows content or verify current visual state. Use for an explicit request about the screen, window, displayed error, or on-screen control. For a follow-up about the previous observation, answer from that observation unless fresh verification is requested.',
       category: 'windows_companion',
       inputSchema: {
         type: 'object',
@@ -1905,9 +1905,10 @@ export function buildStarterCapabilities(): CapabilityDefinition[] {
           },
           scope: {
             type: 'string',
-            enum: ['active_window', 'primary_monitor'],
-            description: 'Capture active window (default) or primary monitor.',
+            enum: ['active_window', 'active_monitor', 'primary_monitor'],
+            description: 'Capture active window (default), its monitor, or the primary display.',
           },
+          hwnd: { type: 'number', minimum: 1, description: 'Optional verified foreground HWND for a window capture.' },
         },
         required: ['question'],
       },
@@ -1926,18 +1927,29 @@ export function buildStarterCapabilities(): CapabilityDefinition[] {
       requiresApproval: (_args, ctx) => ctx.initiator !== 'direct_user',
       handler: async (rawArgs, ctx) => {
         const { defaultCompanionClient } = await import('../companion/client.ts');
+        const { pendingLiveVisuals } = await import('../liveVisual.ts');
         const question = String(rawArgs.question ?? 'Summarize what is on my screen.').trim();
         const scope =
-          rawArgs.scope === 'primary_monitor' ? 'primary_monitor' : 'active_window';
-        return defaultCompanionClient.analyzeScreenWithGemini({
-          question,
+          rawArgs.scope === 'primary_monitor' || rawArgs.scope === 'active_monitor' ? rawArgs.scope : 'active_window';
+        const live = ctx.runId ? pendingLiveVisuals.get(ctx.runId) : undefined;
+        const options = {
           scope,
+          hwnd: typeof rawArgs.hwnd === 'number' ? rawArgs.hwnd : undefined,
           approvalGranted: Boolean(ctx.approvalGranted),
           signal: ctx.signal,
-        });
+        } as const;
+        if (!live) return defaultCompanionClient.analyzeScreenWithGemini({ question, ...options });
+        const signal = ctx.signal ? AbortSignal.any([ctx.signal, live.signal]) : live.signal;
+        const frame = await defaultCompanionClient.captureVisualObservation({ ...options, signal });
+        signal.throwIfAborted();
+        if (!frame.ok || !frame.image) return { ok: false, errorCode: frame.errorCode, summary: frame.summary, data: {} };
+        live.part = { inlineData: { ...frame.image, displayName: 'screen.png' } };
+        live.context = frame.context;
+        live.capturedAt = frame.data.capturedAt;
+        return { ok: true, summary: frame.summary, data: { deliveredToLiveCall: true, ...frame.data }, untrustedContent: true };
       },
       verifyResult: async (_args, res) => ({
-        verified: Boolean(res.ok && res.data.analysis),
+        verified: Boolean(res.ok && (res.data.analysis || res.data.deliveredToLiveCall)),
         evidence: res.ok
           ? 'Verified on-demand multimodal screen analysis via Gemini Vision.'
           : `Multimodal screen analysis blocked or failed (${res.errorCode || 'ERROR'}).`,

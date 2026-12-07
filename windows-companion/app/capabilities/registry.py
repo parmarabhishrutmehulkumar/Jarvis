@@ -705,7 +705,8 @@ class CapabilityRegistry:
                 input_schema={
                     "type": "object",
                     "properties": {
-                        "scope": {"type": "string", "description": "Capture scope", "enum": ["active_window", "full_screen"]},
+                        "scope": {"type": "string", "description": "Capture a foreground window or one display", "enum": ["active_window", "active_monitor", "primary_monitor", "full_screen"]},
+                        "hwnd": {"type": "number", "minimum": 1, "description": "Verify this foreground window before capture"},
                         "includeOcr": {"type": "boolean", "description": "Run local OCR alongside capture"},
                     },
                     "required": [],

@@ -8,6 +8,7 @@ import { TasksView } from './components/TasksView';
 import { SkillsView } from './components/SkillsView';
 import { SettingsView } from './components/SettingsView';
 import { NativeOrb } from './components/NativeOrb';
+import { ScreenCaptureIndicator } from './components/ScreenCaptureIndicator';
 
 function WorkspaceShell() {
   const { activeSection } = useAssistant();
@@ -15,6 +16,7 @@ function WorkspaceShell() {
   return (
     <div className="relative w-screen h-screen bg-black text-zinc-100 overflow-hidden">
       <TopBar />
+      <ScreenCaptureIndicator className="fixed right-4 top-20 z-50" />
 
       {/* Persistent 3D Particle Orb Canvas */}
       <main className="w-full h-full">

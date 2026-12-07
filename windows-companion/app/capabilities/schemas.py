@@ -79,7 +79,8 @@ class InspectUiTreeArgs(StrictModel):
 
 
 class CaptureScreenArgs(StrictModel):
-    scope: Literal["active_window", "full_screen"] = Field(default="active_window")
+    scope: Literal["active_window", "active_monitor", "primary_monitor", "full_screen"] = Field(default="active_window")
+    hwnd: Optional[int] = Field(default=None, gt=0)
     includeOcr: bool = Field(default=True)
 
 

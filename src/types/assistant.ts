@@ -332,6 +332,7 @@ export interface CompanionPrivacyPolicy {
 }
 
 export interface CompanionWindowInfo {
+  hwnd?: number;
   handle: number;
   title: string;
   processName?: string;

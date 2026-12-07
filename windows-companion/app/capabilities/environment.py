@@ -7,6 +7,7 @@ import io
 import os
 import sys
 import time
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..audit_db import AuditDatabase
@@ -293,8 +294,8 @@ def _capture_image_bytes_sync(region: Optional[Dict[str, int]] = None) -> Tuple[
                 monitor = {
                     "left": int(region["left"]),
                     "top": int(region["top"]),
-                    "width": min(3840, int(region["width"])),
-                    "height": min(2160, int(region["height"])),
+                    "width": int(region["width"]),
+                    "height": int(region["height"]),
                 }
             else:
                 monitor = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
@@ -310,7 +311,7 @@ def _capture_image_bytes_sync(region: Optional[Dict[str, int]] = None) -> Tuple[
                 int(region["right"]),
                 int(region["bottom"]),
             )
-        img = ImageGrab.grab(bbox=bbox)
+        img = ImageGrab.grab(bbox=bbox, all_screens=bbox is not None)
         backend = "pil_imagegrab"
     else:
         raise SecurityError(
@@ -473,17 +474,40 @@ async def handle_capture_screen(
     scope = str(args.get("scope", "active_window"))
     include_ocr = bool(args.get("includeOcr", True))
 
-    win_data = await asyncio.to_thread(_enumerate_windows_enriched_sync, 15)
-    active = win_data.get("activeWindow")
-    if active:
-        security.check_app_allowed(
-            str(active.get("processName") or ""),
-            str(active.get("title") or ""),
-            policy=policy,
-        )
+    def grab():
+        import win32api
 
-    region = active.get("bounds") if (scope == "active_window" and active) else None
-    png_bytes, width, height, backend = await asyncio.to_thread(_capture_image_bytes_sync, region)
+        dpi_context = ctypes.windll.user32.SetThreadDpiAwarenessContext
+        dpi_context.argtypes = (ctypes.c_void_p,)
+        dpi_context.restype = ctypes.c_void_p
+        previous_dpi = dpi_context(ctypes.c_void_p(-4))  # PER_MONITOR_AWARE_V2
+        try:
+            user32 = ctypes_win32()
+            active = _enumerate_windows_enriched_sync(15).get('activeWindow')
+            if active:
+                security.check_app_allowed(str(active.get('processName') or ''), str(active.get('title') or ''), policy=policy)
+            if args.get('hwnd') is not None and (scope != 'active_window' or not active or args['hwnd'] != active['hwnd']):
+                raise SecurityError('WINDOW_TARGET_CHANGED', 'The requested capture window is no longer in the foreground.', 409)
+            if scope == 'active_window':
+                if not active or not active.get('bounds'):
+                    raise SecurityError('WINDOW_NOT_FOUND', 'A visible foreground window is required.', 404)
+                region = active['bounds']
+            else:
+                monitor = (win32api.MonitorFromWindow(active['hwnd'], 2) if scope == 'active_monitor' and active
+                           else win32api.MonitorFromPoint((0, 0), 1))
+                left, top, right, bottom = win32api.GetMonitorInfo(monitor)['Monitor']
+                region = dict(left=left, top=top, right=right, bottom=bottom, width=right-left, height=bottom-top)
+            if min(region['width'], region['height']) <= 20:
+                raise SecurityError('SCREEN_CAPTURE_EMPTY', 'The capture area is too small.', 409)
+            result = _capture_image_bytes_sync(region)
+            if active and user32.GetForegroundWindow() != active['hwnd']:
+                raise SecurityError('WINDOW_TARGET_CHANGED', 'The foreground changed during capture. The image was discarded.', 409)
+            return (*result, active, datetime.now(timezone.utc).isoformat())
+        finally:
+            if previous_dpi:
+                dpi_context(previous_dpi)
+
+    png_bytes, width, height, backend, active, captured_at = await asyncio.to_thread(grab)
     ocr_res = (
         await asyncio.to_thread(_run_local_ocr_sync, png_bytes)
         if include_ocr
@@ -500,6 +524,7 @@ async def handle_capture_screen(
         "mimeType": "image/png",
         "imageBase64": base64.b64encode(png_bytes).decode("ascii"),
         "activeWindow": active,
+        "capturedAt": captured_at,
         "ocr": ocr_res,
     }
 
