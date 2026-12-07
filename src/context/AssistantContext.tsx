@@ -272,6 +272,18 @@ function makeEntry(
   };
 }
 
+function researchSourceEntry(raw: unknown): TranscriptEntry | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const sources = raw.slice(0, 8).flatMap((item) => {
+    if (!item || typeof item.url !== 'string' || typeof item.title !== 'string') return [];
+    try {
+      const url = new URL(item.url);
+      return url.protocol === 'https:' && !url.username && !url.password ? [{ title: item.title, url: url.href }] : [];
+    } catch { return []; }
+  });
+  return sources.length ? makeEntry('system', 'Research sources', AssistantState.EXECUTING, { sources }) : undefined;
+}
+
 export function AssistantProvider({ children, nativeOrb = false }: { children: React.ReactNode; nativeOrb?: boolean }) {
   const [state, setState] = useState<AssistantState>(AssistantState.STANDBY);
   const [stateReason, setStateReason] = useState<string>(
@@ -2211,6 +2223,8 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
               transitionTo(AssistantState.THINKING, detail, true);
             }
           } else if (eventName === 'tool_result') {
+            const sources = researchSourceEntry(payload.sources);
+            if (sources) setTranscript((prev) => [...prev, sources]);
             if (payload.mutatedStore === 'memory') {
               void refreshMemories();
             } else if (payload.mutatedStore === 'tasks') {
@@ -2766,6 +2780,8 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
             const toolName = (msg as { name?: string }).name || 'tool';
             transitionTo(AssistantState.EXECUTING, `Voice executing ${toolName}`, true);
           } else if (msg.type === 'toolResult') {
+            const sources = researchSourceEntry((msg as { sources?: unknown }).sources);
+            if (sources) setTranscript((prev) => [...prev, sources]);
             const mStore = (msg as { mutatedStore?: string }).mutatedStore;
             if (mStore === 'memory') void refreshMemories();
             if (mStore === 'tasks') void refreshTasks();

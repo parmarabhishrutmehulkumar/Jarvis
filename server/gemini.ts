@@ -379,6 +379,7 @@ export async function executeLiveVoiceToolCalls(params: {
       ok: governed.outcome.ok,
       summary: governed.outcome.summary,
       mutatedStore: governed.outcome.mutatedStore,
+      ...(toolName === 'web_research' && governed.verification.verified ? { sources: governed.outcome.data.sources } : {}),
       verified: governed.verification.verified,
     });
 

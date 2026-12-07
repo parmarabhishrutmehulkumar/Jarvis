@@ -395,6 +395,7 @@ export interface TranscriptEntry {
   toolsUsed?: string[];
   cancelled?: boolean;
   agentRun?: AgentExecutionRunSummary;
+  sources?: { title: string; url: string }[];
 }
 
 export type MemoryCategory =

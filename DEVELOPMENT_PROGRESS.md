@@ -229,3 +229,11 @@ The companion advertises 44 capabilities. `win_clipboard_read` inspects formats 
 - Changed the Companion clipboard module, capability registry and schemas, the Node Companion bridge and permission types, the text/Live intent guard, and their regression tests.
 - 30 Python tests and the focused Node Windows intent tests passed. Actual Windows format inspection and creation of a message-only clipboard owner passed. The desktop clipboard already held data, so it was left intact. Physical clipboard write and spoken translation still require a disposable clipboard fixture.
 - Demo: **Explain what I just copied**. Then say **Translate that into Gujarati and copy the result**. Use sample text only.
+
+## Showcase checkpoint 3 - Grounded web research
+
+`web_research` now retains only claims linked to provider-supplied HTTPS citations, with attributed excerpts and a retrieval timestamp. The tool refuses unsupported synthesis. Both text and Live surfaces forward source links to the transcript. Text run summaries receive verified research evidence. Retrieved content remains untrusted, and the handler reports provider rate limits without inventing a result.
+
+Changed the existing starter tool, added the grounding evidence helper, wired tool-result source metadata through the text and Live routes, and rendered source links in the transcript. The focused regression passed. The real configured provider returned HTTP 429 for the public NASA fixture, so real source retrieval remains unverified in this session. Google Search's returned web-chunk schema does not provide a publication date; these results do not invent one.
+
+Demo once quota is available: **Search the web for the latest official NASA Artemis II updates and give me the sources.** Open the transcript to inspect the links.

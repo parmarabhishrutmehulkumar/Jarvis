@@ -131,6 +131,7 @@ export interface GatewayStreamCallbacks {
     ok: boolean;
     summary: string;
     mutatedStore?: ToolMutationTarget;
+    sources?: unknown;
   }) => void;
   onAgentRun?: (run: AgentExecutionRun) => void;
   onApprovalRequired?: (run: AgentExecutionRun) => void;
@@ -642,6 +643,7 @@ async function runGeminiStreamAttempt(params: {
         ok: result.ok,
         summary: result.summary,
         mutatedStore: result.mutatedStore,
+        ...(call.name === 'web_research' && result.ok ? { sources: result.data.sources } : {}),
       });
     // Sanitize tool result before sending back to cloud provider
     const cleanDataJson = sanitizeForCloudProvider(
@@ -879,6 +881,7 @@ async function runGroqStreamAttempt(params: {
         ok: result.ok,
         summary: result.summary,
         mutatedStore: result.mutatedStore,
+        ...(call.name === 'web_research' && result.ok ? { sources: result.data.sources } : {}),
       });
       messages.push({
         role: 'tool',

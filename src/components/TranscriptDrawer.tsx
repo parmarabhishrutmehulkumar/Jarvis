@@ -187,6 +187,12 @@ export function TranscriptDrawer() {
 
               <p className="text-sm text-zinc-200 leading-relaxed whitespace-pre-wrap break-words">
                 {entry.content}
+                {entry.sources?.map((source) => (
+                  <a key={source.url} href={source.url} target="_blank" rel="noopener noreferrer"
+                    className="block break-words text-sm text-sky-200 underline">
+                    {source.title}
+                  </a>
+                ))}
                 {isActivelyStreaming && (
                   <span className="inline-block w-1.5 h-3.5 ml-1 align-middle bg-white/80 opacity-80" />
                 )}
