@@ -2648,6 +2648,7 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
       wsRef.current = ws;
       let upstreamReady = false;
       let captureSequence = 0;
+      const preReadyAudio: string[] = [];
       scheduleInactivityTimeout();
       liveOutputBufferRef.current = '';
       liveInputBufferRef.current = '';
@@ -2669,6 +2670,9 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
           if (msg.type === 'ready') {
             upstreamReady = true;
             if (msg.diagnostics) diagnostics.enable();
+            for (const audio of preReadyAudio) ws.send(JSON.stringify({ audio }));
+            if (preReadyAudio.length) diagnostics.trace('startup_pcm_flushed', { frames: preReadyAudio.length });
+            preReadyAudio.length = 0;
             diagnostics.trace('mic_acquired', {
               captureSampleRate: inputCtx.sampleRate,
               deviceSampleRate: device?.sampleRate ?? 0,
@@ -2699,6 +2703,8 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
             }
             void player.enqueueBase64Pcm(msg.data, msg.turn, msg.sequence, msg.sampleRate)
               .catch(() => diagnostics.trace('playback_error', { turn: msg.turn ?? 0, sequence: msg.sequence ?? 0 }));
+          } else if (msg.type === 'inputActivity') {
+            scheduleInactivityTimeout();
           } else if (msg.type === 'inputTranscript' && msg.text) {
             scheduleInactivityTimeout();
             liveInputBufferRef.current += msg.text;
@@ -2846,6 +2852,9 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
           diagnostics.trace('mic_frame', { sequence: ++captureSequence, frames: inputData.length,
             rms: Number(rms.toFixed(4)), pendingBytes: ws.bufferedAmount });
           ws.send(JSON.stringify({ audio: base64 }));
+        } else if (!upstreamReady && mode === 'live-voice' && ws.readyState < WebSocket.CLOSING) {
+          if (preReadyAudio.length >= 100) preReadyAudio.shift();
+          preReadyAudio.push(base64);
         }
       };
       if (inputCtx.state === 'suspended') await inputCtx.resume();
