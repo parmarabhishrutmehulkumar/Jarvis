@@ -9,7 +9,7 @@ from ctypes import wintypes
 from typing import Any, Dict, List, Optional
 
 from ..audit_db import AuditDatabase
-from ..security import SecurityError, SecurityKernel
+from ..security import SecurityError, SecurityKernel, require_active_execution
 from .environment import _enumerate_windows_enriched_sync, _is_uia_password_control
 from .windows_ui import _log_gui_failure, _process_token, _window_owner
 
@@ -58,6 +58,7 @@ def _uia_pattern(control: Any, pattern_id: int):
 
 
 def _send_shortcut(target: Dict[str, Any], user32: Any, shortcut: str, expected_control: Any) -> int:
+    require_active_execution()
     hwnd = int(target['hwnd'])
     sender = _process_token(os.getpid())
     receiver = _process_token(_window_owner(user32, hwnd)[1])
@@ -94,6 +95,40 @@ def _send_shortcut(target: Dict[str, Any], user32: Any, shortcut: str, expected_
         _log_gui_failure('SendInput', user32, hwnd, inserted=sent, requested=len(batch), winerror=error)
         raise SecurityError('WINDOWS_INPUT_REJECTED', f'Windows inserted {sent} of {len(batch)} keyboard events (Win32 error {error}).', 409)
     return sent
+
+
+def _click_verified_point(
+    target: Dict[str, Any], user32: Any, control: Any, x: int, y: int,
+) -> bool:
+    import win32api
+    import win32gui
+
+    hwnd = int(target["hwnd"])
+    point = (x, y)
+    if win32gui.GetAncestor(win32gui.WindowFromPoint(point), 2) != hwnd:
+        raise SecurityError("WINDOW_TARGET_CHANGED", "The click point is covered by another window.", 409)
+    before_focus = bool(control.HasKeyboardFocus)
+    require_active_execution()
+    win32api.SetCursorPos(point)
+    _confirm_foreground(target, user32)
+    actual = auto.ControlFromPoint(x, y)
+    if (win32api.GetCursorPos() != point or not actual or not auto.ControlsAreSame(control, actual)
+            or win32gui.GetAncestor(win32gui.WindowFromPoint(point), 2) != hwnd):
+        raise SecurityError("UI_CONTROL_CHANGED", "The target under the pointer changed before the click.", 409)
+    require_active_execution()
+    batch = (auto.INPUT * 2)(auto.MouseInput(0, 0, dwFlags=2), auto.MouseInput(0, 0, dwFlags=4))
+    send = user32.SendInput
+    send.argtypes = (wintypes.UINT, ctypes.POINTER(auto.INPUT), ctypes.c_int)
+    send.restype = wintypes.UINT
+    sent = send(2, batch, ctypes.sizeof(auto.INPUT))
+    if sent != 2:
+        if sent == 1:
+            release = (auto.INPUT * 1)(auto.MouseInput(0, 0, dwFlags=4))
+            send(1, release, ctypes.sizeof(auto.INPUT))
+        raise SecurityError("WINDOWS_INPUT_REJECTED", "Windows did not accept the complete mouse click.", 409)
+    focused = auto.GetFocusedControl()
+    return bool(not before_focus and focused and auto.ControlsAreSame(control, focused)
+                and user32.GetForegroundWindow() == hwnd)
 
 
 def _find_matching_window(target: str, open_windows: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -190,6 +225,7 @@ async def handle_focus_window(
         from .apps import ctypes_win32, _set_foreground, _validate_app_window, _wait_for_window
         user32 = ctypes_win32()
         _validate_app_window(match, user32, security, policy)
+        require_active_execution()
         WM_CLOSE = 0x0010
         state_result = {}
 
@@ -291,11 +327,16 @@ async def handle_ui_click(args: Dict[str, Any], security: SecurityKernel, audit_
                 coordinate = True
             _validate_control(control, target, security, hwnd)
             pattern = _uia_pattern(control, auto.PatternId.InvokePattern)
+            if pattern is None and coordinate:
+                verified = _click_verified_point(target, user32, control, int(args["x"]), int(args["y"]))
+                return {"clicked": True, "verified": verified, "method": "windows_mouse",
+                        "elementName": control.Name, "targetWindow": target}
             if pattern is None:
                 raise SecurityError('UI_CLICK_UNSUPPORTED', 'This control does not support target-bound UI Automation invocation.', 501)
             _revalidate_target(target, user32)
             if coordinate:
                 _confirm_foreground(target, user32)
+            require_active_execution()
             pattern.Invoke()
             return {'clicked': True, 'verified': True, 'method': 'windows_uia_invoke', 'elementName': control.Name, 'targetWindow': target}
 
@@ -322,6 +363,7 @@ async def handle_ui_type(args: Dict[str, Any], security: SecurityKernel, audit_d
             _revalidate_target(target, user32)
             if args.get('pressEnter'):
                 _confirm_foreground(target, user32)
+            require_active_execution()
             value.SetValue(text)
             verified = value.Value == text
             if verified and args.get('pressEnter'):
@@ -411,6 +453,7 @@ async def handle_ui_scroll(args: Dict[str, Any], security: SecurityKernel, audit
             step = auto.ScrollAmount.SmallIncrement if direction in ('right', 'down') else auto.ScrollAmount.SmallDecrement
             none = auto.ScrollAmount.NoAmount
             for _ in range(amount):
+                require_active_execution()
                 _confirm_foreground(target, user32)
                 pattern.Scroll(step if horizontal else none, none if horizontal else step)
             after = getattr(pattern, axis)

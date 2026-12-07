@@ -1207,7 +1207,7 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
         if (payload.status) {
           setCompanionStatus(payload.status);
         }
-        if (payload.toolName === 'win_capture_screen' && ['tool_started', 'tool_verified', 'tool_error'].includes(payload.type ?? '')) {
+        if (payload.toolName === 'win_capture_screen' && ['tool_started', 'tool_verified', 'tool_unverified', 'tool_error'].includes(payload.type ?? '')) {
           window.dispatchEvent(new CustomEvent('ophion-screen-capture', { detail: payload.type === 'tool_started' }));
         }
         if (payload.type === 'tool_started') {
@@ -1231,8 +1231,8 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
         } else if (payload.type === 'policy_updated') {
           const pol = (payload as { policy?: CompanionPrivacyPolicy }).policy;
           if (pol) setCompanionPolicy(pol);
-        } else if (payload.type === 'tool_error') {
-          const msg = payload.error || `Windows Companion error (${payload.toolName ?? 'tool'})`;
+        } else if (payload.type === 'tool_error' || payload.type === 'tool_unverified') {
+          const msg = payload.error || payload.summary || `Windows Companion error (${payload.toolName ?? 'tool'})`;
           setLastError(msg);
           transitionTo(AssistantState.ERROR, msg, true);
           void refreshCompanion();
@@ -2134,6 +2134,8 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
         .filter(
           (entry) =>
             (entry.role === 'user' || entry.role === 'assistant') &&
+            !(entry.agentRun?.model === 'local-windows-control' &&
+              entry.agentRun.plan.some((step) => step.toolName === 'win_read_document')) &&
             entry.content.trim().length > 0,
         )
         .slice(-16)
@@ -2274,7 +2276,7 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
               setTranscript((prev) =>
                 prev.map((item) =>
                   item.id === assistantEntryId
-                    ? { ...item, content: accumulatedText }
+                    ? { ...item, content: accumulatedText, agentRun: latestRunRef }
                     : item,
                 ),
               );

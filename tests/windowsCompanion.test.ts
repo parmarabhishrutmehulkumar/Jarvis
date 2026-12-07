@@ -645,7 +645,7 @@ describe('Phase 6: Windows Companion Bridge & Protocol Verification', () => {
       { sessionId: 'mock-win-test', initiator: 'agent_orchestrator' },
     );
     assert.equal(blocked.outcome.ok, false);
-    assert.equal(blocked.outcome.errorCode, 'CAPABILITY_UNAVAILABLE');
+    assert.equal(blocked.outcome.errorCode, 'EMERGENCY_STOP_ACTIVE');
 
     const resumed = await client.resetEmergencyStop();
     assert.equal(resumed.emergencyStop.active, false);

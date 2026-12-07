@@ -92,6 +92,7 @@ export interface CapabilityVerificationResult {
 }
 
 export interface CapabilityExecutionContext {
+  localProcessingOnly?: boolean;
   sessionId: string;
   runId?: string;
   stepId?: string;
@@ -103,6 +104,7 @@ export interface CapabilityExecutionContext {
 }
 
 export interface CapabilityDefinition {
+  executionDenial?: () => { errorCode: string; reason: string } | undefined;
   name: string;
   description: string;
   category:
@@ -222,6 +224,7 @@ export interface AgentRunArtifact {
 
 export interface AgentExecutionRun {
   liveVisualOnly?: boolean;
+  windowsProgress?: { path: string; mode: 'file' | 'notepad'; targetRetained?: boolean };
   id: string;
   sessionId: string;
   objective: string;
@@ -370,6 +373,7 @@ export interface CompanionEnvironmentSnapshot {
   activeWindow: CompanionWindowInfo | null;
   openWindows: CompanionWindowInfo[];
   interactiveElements: CompanionUiElement[];
+  focusedElement?: CompanionUiElement | null;
   ocrExcerpt?: string | null;
   detectedWorkspaces?: Array<{
     name: string;

@@ -7,6 +7,7 @@ import platform
 import sys
 import uuid
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any, Dict, Literal, Optional, Set
 
 import uvicorn
@@ -25,6 +26,7 @@ from .lifecycle import (
     WakeWordConfig,
 )
 from .security import SecurityError, SecurityKernel
+from .notepad_progress import NotepadProgress
 from .tray import CompanionSystemTray
 
 
@@ -85,6 +87,23 @@ class FolderGrantRequest(BaseModel):
     access: Literal["read", "read_write"]
 
 
+class RunProgressRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    text: str = Field(min_length=1, max_length=6000)
+
+
+class PermissionPresetRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool
+
+
+ROUTINE_PRESETS = {
+    "desktop": ("win_discover_apps", "win_launch_app", "win_switch_app", "win_list_windows", "win_focus_window", "win_volume"),
+    "file_read": ("win_list_folder", "win_search_files", "win_file_metadata", "win_read_document"),
+    "file_create": ("win_create_folder", "win_write_file"),
+}
+
+
 class LifecycleCommandRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     action: str = Field(min_length=1, max_length=40)
@@ -132,6 +151,7 @@ def create_app(
     persisted_policy = audit_db.get_policy_map()
     security.disabled = persisted_policy.get("assistantDisabled") is True
     security.folder_grants = persisted_policy.get("folderGrants", {})
+    notepad = NotepadProgress(Path(cfg.db_path).resolve().parent / "task-progress", security)
     emergency_paused_assistant = False
 
     def set_disabled(disabled: bool) -> None:
@@ -195,7 +215,7 @@ def create_app(
         CORSMiddleware,
         allow_origins=cfg.allowed_origins,
         allow_credentials=False,
-        allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
+        allow_methods=["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type"],
     )
 
@@ -266,7 +286,7 @@ def create_app(
             "protocolVersion": cfg.protocol_version,
             "platform": sys.platform,
             "windowsHost": sys.platform == "win32",
-            "authorizedFolders": cfg.authorized_folders,
+            "authorizedFolders": {key: str(path) for key, path in security.authorized_roots().items()},
         }
 
     @app.get("/v1/capabilities")
@@ -276,7 +296,7 @@ def create_app(
             "protocolVersion": cfg.protocol_version,
             "platform": sys.platform,
             "windowsHost": sys.platform == "win32",
-            "authorizedFolders": cfg.authorized_folders,
+            "authorizedFolders": {key: str(path) for key, path in security.authorized_roots().items()},
             "emergencyStop": security.get_emergency_stop_state(),
             "capabilities": registry.list_capabilities(),
         }
@@ -311,7 +331,10 @@ def create_app(
             code = outcome.get("errorCode")
             if code in ("INVALID_ARGUMENTS", "INVALID_PATH", "INVALID_URL"):
                 status_code = 400
-            elif code in ("TOOL_DISABLED", "ASSISTANT_DISABLED", "EMERGENCY_STOP_ACTIVE", "PATH_OUTSIDE_SANDBOX", "DOMAIN_NOT_APPROVED"):
+            elif code in (
+                "TOOL_DISABLED", "ASSISTANT_DISABLED", "EMERGENCY_STOP_ACTIVE", "PATH_OUTSIDE_SANDBOX",
+                "PATH_WRITE_NOT_AUTHORIZED", "WINDOWS_ACCESS_DENIED", "REPARSE_BLOCKED", "DOMAIN_NOT_APPROVED",
+            ):
                 status_code = 403
             elif code == "APPROVAL_REQUIRED":
                 status_code = 202
@@ -472,6 +495,28 @@ def create_app(
         audit_db.set_policy_values({"folderGrants": updated})
         security.folder_grants = updated
         return folder_access()
+
+    @app.put("/v1/run-progress/{run_id}")
+    async def publish_run_progress(
+        run_id: uuid.UUID, body: RunProgressRequest, _auth: Dict[str, Any] = Depends(require_auth),
+    ) -> Dict[str, Any]:
+        result = await asyncio.to_thread(notepad.update, str(run_id), body.text)
+        return {"ok": True, **result}
+
+    @app.put("/v1/permission-presets/{preset}")
+    async def update_permission_preset(
+        preset: str, body: PermissionPresetRequest, _auth: Dict[str, Any] = Depends(require_auth),
+    ) -> Dict[str, Any]:
+        names = ROUTINE_PRESETS.get(preset)
+        if not names:
+            raise SecurityError("UNKNOWN_PERMISSION_PRESET", "Unknown routine permission preset.", 404)
+        known = {tool["name"] for tool in registry.list_capabilities()}
+        if not set(names).issubset(known):
+            raise SecurityError("CAPABILITY_UNAVAILABLE", "A capability in this preset is unavailable.", 501)
+        changes = audit_db.set_permission_overrides([(name, body.enabled, False) for name in names])
+        for permission in changes:
+            await ws_hub.broadcast({"type": "permission_updated", **permission})
+        return {"ok": True, "permissions": changes}
 
     @app.get("/v1/undo-history")
     async def get_undo_history(limit: int = 30, _auth: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:

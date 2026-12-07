@@ -15,6 +15,7 @@ import threading
 import time
 import urllib.parse
 from collections import deque
+from contextvars import ContextVar
 from pathlib import Path, PureWindowsPath
 from typing import Deque, Dict, Iterable, List, Optional, Tuple
 
@@ -68,6 +69,15 @@ class SecurityError(Exception):
         self.status_code = status_code
 
 
+execution_stop: ContextVar[threading.Event | None] = ContextVar("execution_stop", default=None)
+
+
+def require_active_execution() -> None:
+    stopped = execution_stop.get()
+    if stopped is not None and stopped.is_set():
+        raise SecurityError("CANCELLED", "Execution was stopped before the next Windows action.", 409)
+
+
 def _b64url_encode(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
@@ -109,9 +119,13 @@ class SecurityKernel:
         self.disabled = False
         self.folder_grants: Dict[str, Dict[str, str]] = {}
         self._policy_db = Path(config.db_path).resolve() if config.db_path != ":memory:" else None
+        project_root = Path(__file__).resolve().parents[2]
+        data_dir = Path(os.environ.get("PROJECT_X_DATA_DIR") or project_root / "data").resolve()
+        self._protected_state = {data_dir / "project-x-store.json", data_dir / "context-sessions.json"}
+        self._credential_roots = tuple(Path.home() / name for name in (".ssh", ".aws", ".gnupg"))
         self._emergency_stop_reason: Optional[str] = None
         self._emergency_stop_at: Optional[int] = None
-        self._active_tasks: Dict[str, asyncio.Task] = {}
+        self._active_tasks: Dict[str, Tuple[asyncio.Task, threading.Event]] = {}
 
     def verify_shared_secret(self, candidate: str) -> bool:
         if not candidate or not self.config.shared_secret:
@@ -190,9 +204,11 @@ class SecurityKernel:
                 "triggeredAt": self._emergency_stop_at,
             }
 
-    def register_task(self, request_id: str, task: asyncio.Task) -> None:
+    def register_task(self, request_id: str, task: asyncio.Task, stop: threading.Event) -> None:
         with self._state_lock:
-            self._active_tasks[request_id] = task
+            if request_id in self._active_tasks:
+                raise SecurityError("REQUEST_ALREADY_RUNNING", "This request is already running.", 409)
+            self._active_tasks[request_id] = (task, stop)
 
     def unregister_task(self, request_id: str) -> None:
         with self._state_lock:
@@ -200,8 +216,10 @@ class SecurityKernel:
 
     def cancel_request(self, request_id: str) -> bool:
         with self._state_lock:
-            task = self._active_tasks.get(request_id)
-        if task and not task.done():
+            active = self._active_tasks.get(request_id)
+        if active and not active[0].done():
+            task, stop = active
+            stop.set()
             task.cancel()
             return True
         return False
@@ -217,7 +235,8 @@ class SecurityKernel:
         cancelled = 0
         with self._state_lock:
             tasks = list(self._active_tasks.values())
-        for task in tasks:
+        for task, stop in tasks:
+            stop.set()
             if not task.done():
                 task.cancel()
                 cancelled += 1
@@ -286,7 +305,8 @@ class SecurityKernel:
 
     def validate_filesystem_target(self, path: Path) -> None:
         name = path.name.lower()
-        if (name == ".env" or name.startswith(".env.") and name != ".env.example"
+        if (path in self._protected_state or any(path.is_relative_to(root) for root in self._credential_roots)
+                or name == ".env" or name.startswith(".env.") and name != ".env.example"
                 or self._policy_db and path.parent == self._policy_db.parent
                 and (path == self._policy_db or name.startswith(self._policy_db.name.lower() + "-"))):
             raise SecurityError("SENSITIVE_FILE_BLOCKED", "This file is protected by OPHION policy.")

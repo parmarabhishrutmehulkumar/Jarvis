@@ -239,9 +239,12 @@ class AuditDatabase:
     def set_permission_override(
         self, tool_name: str, enabled: bool, require_confirmation: bool
     ) -> Dict[str, Any]:
+        return self.set_permission_overrides([(tool_name, enabled, require_confirmation)])[0]
+
+    def set_permission_overrides(self, changes: list[tuple[str, bool, bool]]) -> list[Dict[str, Any]]:
         ts = int(time.time() * 1000)
-        with self._lock:
-            self._conn.execute(
+        with self._lock, self._conn:
+            self._conn.executemany(
                 """
                 INSERT INTO permission_overrides (tool_name, enabled, require_confirmation, updated_at)
                 VALUES (?, ?, ?, ?)
@@ -250,15 +253,14 @@ class AuditDatabase:
                     require_confirmation = excluded.require_confirmation,
                     updated_at = excluded.updated_at
                 """,
-                (tool_name, 1 if enabled else 0, 1 if require_confirmation else 0, ts),
+                [(name, int(enabled), int(confirm), ts) for name, enabled, confirm in changes],
             )
-            self._conn.commit()
-        return {
-            "toolName": tool_name,
+        return [{
+            "toolName": name,
             "enabled": enabled,
-            "requireConfirmation": require_confirmation,
+            "requireConfirmation": confirm,
             "updatedAt": ts,
-        }
+        } for name, enabled, confirm in changes]
 
     def save_pending_approval(
         self, *, approval_id: str, request_id: str, tool_name: str, args: Dict[str, Any], reason: str

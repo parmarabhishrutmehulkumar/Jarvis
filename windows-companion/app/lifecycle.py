@@ -477,6 +477,10 @@ class WakeWordEngine:
     def wait_for_audio_release(self) -> bool:
         return self._audio_released.wait(1.5)
 
+    @property
+    def audio_released(self) -> bool:
+        return self._audio_released.is_set()
+
     def _run_loop(self) -> None:
         self._load_backend()
         if self._backend == "unavailable":
@@ -736,6 +740,7 @@ class CompanionLifecycleService:
             "muted": wake_st["muted"],
             "paused": wake_st["paused"],
             "disabled": self.disabled,
+            "wakeAudioReleased": self.wake_engine.audio_released,
             "assistantSpeaking": wake_st["assistantSpeaking"],
             "suppressed": wake_st["suppressed"],
             "micDeviceOk": wake_st["micDeviceOk"],
@@ -798,6 +803,8 @@ class CompanionLifecycleService:
                 self.ownership.claim_companion_wake()
             if self._publish_async:
                 await self._publish_async({"type": "tray_action", "action": action, "timestamp": time.time()})
+            if disabled:
+                await asyncio.to_thread(self.wake_engine.wait_for_audio_release)
         elif action == "speech_state":
             speaking = bool(payload.get("speaking", False))
             cooldown = payload.get("cooldownMs")

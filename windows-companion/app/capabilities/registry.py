@@ -3,13 +3,14 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
+from threading import Event
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from pydantic import ValidationError
 
 from ..audit_db import AuditDatabase, undo_execution
 from ..config import CompanionConfig
-from ..security import SecurityError, SecurityKernel
+from ..security import SecurityError, SecurityKernel, execution_stop
 from .apps import (
     handle_close_app,
     handle_discover_apps,
@@ -1333,8 +1334,15 @@ class CapabilityRegistry:
                 "auditId": entry["id"],
             }
 
-        needs_confirmation = tool_name == 'win_undo_action' or perm['requireConfirmation'] or (
-            tool_name in ('win_user_browser_tabs', 'win_focus_window') and clean_args.get('action') == 'close'
+        action = clean_args.get("action")
+        needs_confirmation = spec.risk_level == "high" or perm["requireConfirmation"] or (
+            tool_name in ("win_user_browser_tabs", "win_browser_tabs", "win_focus_window") and action == "close"
+        ) or (
+            tool_name == "win_manage_file" and action in ("move", "rename")
+        ) or (
+            tool_name == "win_write_file" and clean_args.get("overwrite") is True
+        ) or (
+            tool_name == "win_undo_file_action"
         )
         if needs_confirmation and not approval_granted:
             approval_id = f"wappr_{uuid.uuid4().hex[:10]}"
@@ -1377,10 +1385,12 @@ class CapabilityRegistry:
         )
 
         current_task = asyncio.current_task()
+        stop = Event()
         if current_task is not None:
-            self.security.register_task(req_id, current_task)
+            self.security.register_task(req_id, current_task, stop)
 
         execution = undo_execution.set((req_id, tool_name))
+        stop_context = execution_stop.set(stop)
         try:
             await self._emit("tool_started", {"requestId": req_id, "toolName": tool_name, "args": {} if tool_name.startswith("win_clipboard_") else clean_args})
             coro = (
@@ -1390,12 +1400,18 @@ class CapabilityRegistry:
             )
             result = await asyncio.wait_for(coro, timeout=effective_timeout)
             duration_ms = int((time.monotonic() - started) * 1000)
-            verified = bool(result.get("verified", True))
+            verified = result.get("verified") is True
             summary = self._summarize_result(tool_name, result)
+            if not verified:
+                summary = f"Windows did not verify the result of {tool_name}."
             # Strip raw base64 screenshot payload from SQLite audit storage
             audit_payload = {k: ("[image omitted]" if k == "imageBase64" else v) for k, v in result.items() if k != "clipboardText"}
             if tool_name == "win_read_document":
                 audit_payload.pop("content", None)
+            elif tool_name == "win_capture_screen":
+                audit_payload.pop("ocr", None)
+            elif tool_name == "win_ocr_screen":
+                audit_payload.pop("text", None)
             entry = self.audit_db.record_audit(
                 entry_id=f"aud_{uuid.uuid4().hex[:12]}",
                 request_id=req_id,
@@ -1408,7 +1424,7 @@ class CapabilityRegistry:
                 duration_ms=duration_ms,
             )
             await self._emit(
-                "tool_verified",
+                "tool_verified" if verified else "tool_unverified",
                 {
                     "requestId": req_id,
                     "toolName": tool_name,
@@ -1426,11 +1442,13 @@ class CapabilityRegistry:
                 "toolName": tool_name,
                 "verified": verified,
                 "summary": summary,
+                **({} if verified else {"errorCode": "EXECUTION_UNVERIFIED"}),
                 "data": result,
                 "durationMs": duration_ms,
                 "auditId": entry["id"],
             }
         except asyncio.CancelledError:
+            stop.set()
             duration_ms = int((time.monotonic() - started) * 1000)
             self.audit_db.record_audit(
                 entry_id=f"aud_{uuid.uuid4().hex[:12]}",
@@ -1456,6 +1474,7 @@ class CapabilityRegistry:
                 "durationMs": duration_ms,
             }
         except asyncio.TimeoutError:
+            stop.set()
             duration_ms = int((time.monotonic() - started) * 1000)
             self.audit_db.record_audit(
                 entry_id=f"aud_{uuid.uuid4().hex[:12]}",
@@ -1565,6 +1584,8 @@ class CapabilityRegistry:
                 "durationMs": duration_ms,
             }
         finally:
+            stop.set()
+            execution_stop.reset(stop_context)
             undo_execution.reset(execution)
             self.security.unregister_task(req_id)
 

@@ -1917,7 +1917,7 @@ export function buildStarterCapabilities(): CapabilityDefinition[] {
           : getCompanionConnectionFlag()
             ? 'unavailable'
             : 'companion_required',
-      timeoutMs: 25000,
+      timeoutMs: 40000,
       mutating: false,
       cloudExposureSafe: false,
       requiresApproval: (_args, ctx) => ctx.initiator !== 'direct_user',
@@ -1948,7 +1948,11 @@ export function buildStarterCapabilities(): CapabilityDefinition[] {
       verifyResult: async (_args, res) => ({
         verified: Boolean(res.ok && (res.data.analysis || res.data.deliveredToLiveCall)),
         evidence: res.ok
-          ? 'Verified on-demand multimodal screen analysis via Gemini Vision.'
+          ? res.data.mode === 'local_ocr'
+            ? 'Verified text extraction from the authorized screenshot using local Windows OCR.'
+            : res.data.deliveredToLiveCall
+              ? 'Verified screenshot bytes delivered to the active Gemini Live turn.'
+              : 'Verified on-demand multimodal screen analysis via Gemini Vision.'
           : `Multimodal screen analysis blocked or failed (${res.errorCode || 'ERROR'}).`,
       }),
     },

@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import { GoogleGenAI } from '@google/genai';
 import WebSocket from 'ws';
 import {
   CapabilityRegistry,
@@ -436,14 +436,26 @@ export class WindowsCompanionClient {
           this.isConnected() && this.capabilities.some((current) => current.name === cap.name && current.enabled) && !this.emergencyStop.active
             ? 'available'
             : 'unavailable',
+        executionDenial: () => {
+          if (!this.isConnected()) return undefined;
+          if (this.emergencyStop.active) {
+            return { errorCode: 'EMERGENCY_STOP_ACTIVE', reason: 'Emergency stop is active on Windows Companion.' };
+          }
+          if (this.capabilities.some((current) => current.name === cap.name && !current.enabled)) {
+            return { errorCode: 'TOOL_DISABLED', reason: `OPHION permission for ${cap.name} is disabled.` };
+          }
+          return undefined;
+        },
         timeoutMs: Math.max(4000, cap.timeoutMs || 15000),
         mutating: !cap.readOnly,
         cloudExposureSafe: true,
         requiresApproval: (args, ctx) => {
           const latest = this.capabilities.find((c) => c.name === cap.name);
           return Boolean(latest ? latest.requireConfirmation : cap.requireConfirmation) ||
-            (cap.name === 'win_read_document' && ctx.initiator !== 'direct_user') ||
-            (['win_focus_window', 'win_user_browser_tabs'].includes(cap.name) && args.action === 'close');
+            (cap.name === 'win_read_document' && !ctx.localProcessingOnly && ctx.initiator !== 'direct_user') ||
+            (['win_focus_window', 'win_user_browser_tabs', 'win_browser_tabs'].includes(cap.name) && args.action === 'close') ||
+            (cap.name === 'win_manage_file' && ['move', 'rename'].includes(String(args.action))) ||
+            (cap.name === 'win_write_file' && args.overwrite === true) || cap.name === 'win_undo_file_action';
         },
         handler: async (args, ctx) => {
           if (cap.name === 'win_ocr_screen' && ctx.initiator !== 'direct_user' && !(await this.getPolicy(true))?.allowCloudVisualDisclosure) {
@@ -455,6 +467,7 @@ export class WindowsCompanionClient {
             timeoutMs: cap.timeoutMs,
           });
           if (cap.name === 'win_read_document' && result.ok) {
+            if (ctx.localProcessingOnly) return result;
             const { content, ...metadata } = result.data as Record<string, unknown>;
             if (typeof content !== 'string') return result;
             const clean = sanitizeForCloudProvider(content, [this.getSharedSecret()]);
@@ -708,6 +721,7 @@ export class WindowsCompanionClient {
       defaultServiceHealthMonitor.recordSuccess('windows_companion');
       return {
         ok: true,
+        ...(payload.verified === true ? {} : { errorCode: payload.errorCode ?? 'EXECUTION_UNVERIFIED' }),
         mutatedStore: 'windows' as const,
         data: {
           ...(payload.data ?? {}),
@@ -911,12 +925,31 @@ export class WindowsCompanionClient {
     return this.requestJson('/v1/folder-access', { method: 'GET' });
   }
 
+  async updateRoutinePermissions(preset: string, enabled: boolean) {
+    const result = await this.requestJson(`/v1/permission-presets/${encodeURIComponent(preset)}`, {
+      method: 'PUT', body: JSON.stringify({ enabled }),
+    });
+    await this.refreshCapabilitiesOnly();
+    return result;
+  }
+
   async grantFolderAccess(path: string, access: 'read' | 'read_write') {
     return this.requestJson('/v1/folder-access', { method: 'POST', body: JSON.stringify({ path, access }) });
   }
 
   async revokeFolderAccess(id: string) {
     return this.requestJson(`/v1/folder-access/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  }
+
+  async publishRunProgress(runId: string, text: string): Promise<{ path: string; mode: 'file' | 'notepad'; targetRetained?: boolean } | null> {
+    if (!this.isConnected()) return null;
+    try {
+      return await this.requestJson(`/v1/run-progress/${encodeURIComponent(runId)}`, {
+        method: 'PUT', body: JSON.stringify({ text }), timeoutMs: 3500,
+      });
+    } catch {
+      return null;
+    }
   }
 
   async observeEnvironment(opts?: {
@@ -949,7 +982,7 @@ export class WindowsCompanionClient {
       }
       return null;
     } catch {
-      return this.lastEnvironment;
+      return null;
     }
   }
 
@@ -1011,7 +1044,7 @@ export class WindowsCompanionClient {
     const capture = await this.executeTool('win_capture_screen', {
       scope: params.scope ?? 'active_window',
       ...(params.hwnd === undefined ? {} : { hwnd: params.hwnd }),
-      includeOcr: false,
+      includeOcr: params.requireAnalysisProvider === true,
     }, { signal: params.signal, approvalGranted: params.approvalGranted, timeoutMs: 12000 });
     const captureData: Record<string, unknown> = capture.data;
     const image = captureData.imageBase64;
@@ -1034,8 +1067,10 @@ export class WindowsCompanionClient {
     const context = sanitizeForCloudProvider(JSON.stringify({ activeWindow: active ?? null, interactiveElements: ui })).sanitizedText;
     const data = { capturedAt: captureData.capturedAt, scope: captureData.scope, width: captureData.width,
       height: captureData.height, activeWindow: active ?? null };
+    const ocr = captureData.ocr as { text?: unknown } | undefined;
     return { ok: true as const, summary: 'Authorized on-demand screen observation captured.', data,
-      image: { mimeType: 'image/png', data: image }, context };
+      image: { mimeType: 'image/png', data: image }, context,
+      localText: typeof ocr?.text === 'string' ? sanitizeForCloudProvider(ocr.text).sanitizedText : '' };
   }
 
   async analyzeScreenWithGemini(params: {
@@ -1058,8 +1093,11 @@ export class WindowsCompanionClient {
 
     const cleanQuestion = sanitizeForCloudProvider(params.question).sanitizedText;
 
+    const deadline = AbortSignal.timeout(20_000);
+    const signal = params.signal ? AbortSignal.any([params.signal, deadline]) : deadline;
+    const model = 'gemini-3.1-flash-lite';
     const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
+      model,
       contents: [
         {
           role: 'user',
@@ -1079,14 +1117,22 @@ export class WindowsCompanionClient {
         },
       ],
       config: {
-        abortSignal: params.signal,
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        abortSignal: signal,
+        maxOutputTokens: 768,
       },
+    }).catch((error: unknown) => {
+      if (deadline.aborted && !params.signal?.aborted) return null;
+      throw error;
     });
+    if (!response && capture.localText) {
+      const analysis = `Local screen text. Gemini analysis timed out.\n\n${capture.localText}`;
+      return { ok: true, summary: analysis, data: { analysis, mode: 'local_ocr', ...capture.data }, untrustedContent: true };
+    }
+    if (!response) return { ok: false, errorCode: 'PROVIDER_TIMEOUT', summary: 'Gemini did not finish analyzing the screen within 20 seconds.', data: {} };
 
     const analysis = (response.text ?? '').trim();
     if (!analysis) return { ok: false, errorCode: 'VISUAL_ANALYSIS_EMPTY', summary: 'Gemini returned no visual analysis.', data: {} };
-    return { ok: true, summary: analysis, data: { analysis, ...capture.data }, untrustedContent: true };
+    return { ok: true, summary: analysis, data: { analysis, model, ...capture.data }, untrustedContent: true };
   }
 
   async getLifecycleStatus(): Promise<Record<string, unknown> | null> {

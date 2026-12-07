@@ -17,7 +17,7 @@ from threading import RLock
 from typing import Any, Dict, List, Optional
 
 from ..audit_db import AuditDatabase
-from ..security import BLOCKED_EXEC_EXTENSIONS, SecurityError, SecurityKernel
+from ..security import BLOCKED_EXEC_EXTENSIONS, SecurityError, SecurityKernel, require_active_execution
 from .search import handle_search_files
 
 try:
@@ -46,6 +46,7 @@ _FILE_MUTATION_LOCK = RLock()
 async def _mutate_file(operation):
     def locked():
         with _FILE_MUTATION_LOCK:
+            require_active_execution()
             return operation()
 
     return await asyncio.to_thread(locked)
@@ -187,6 +188,7 @@ async def handle_open_path(args: Dict[str, Any], security: SecurityKernel) -> Di
         )
 
     def _open() -> Dict[str, Any]:
+        require_active_execution()
         pid = None
         if is_dir:
             proc = subprocess.Popen(["explorer.exe", str(resolved_target)], shell=False)
@@ -484,6 +486,7 @@ async def handle_manage_file(
             while pending:
                 with os.scandir(pending.pop()) as entries:
                     for entry in entries:
+                        require_active_execution()
                         checked += 1
                         if checked > 10_000:
                             raise SecurityError("TREE_LIMIT", "The directory exceeded the operation's validation limit.", 400)
@@ -498,6 +501,7 @@ async def handle_manage_file(
             undo_id = f'undo_{uuid.uuid4().hex}'
             audit_db.record_undo_entry(undo_id=undo_id, action_type=action, source_path=str(src),
                                        target_path=str(dst), before_state=before)
+        require_active_execution()
         if action == "copy":
             if src.is_dir():
                 shutil.copytree(src, dst, symlinks=False)

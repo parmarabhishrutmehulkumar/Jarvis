@@ -185,15 +185,21 @@ async function startServer() {
   let activeVoiceSocket: { socket: import('ws').WebSocket; lease: string } | null = null;
   const voiceSockets = new Set<import('ws').WebSocket>();
   const assistantStreams = new Set<AbortController>();
-  const setDisabled = (disabled: boolean, source: string) => {
+  let disabledSaved: Promise<unknown> = Promise.resolve();
+  const setDisabled = (disabled: boolean, source: string, remember = true) => {
     defaultCapabilityRegistry.setExecutionEnabled(!disabled);
     if (disabled) {
       issuedBrowserLease = null;
       for (const socket of voiceSockets) socket.terminate();
       for (const stream of assistantStreams) stream.abort();
     }
+    if (remember) {
+      disabledSaved = updateSettings({ assistantDisabled: disabled });
+      void disabledSaved.catch((error) => console.error('Could not save OPHION disabled state:', error));
+    }
     return defaultLifecycleCoordinator.setPaused(disabled, source);
   };
+  if (initialSettings.assistantDisabled) setDisabled(true, 'startup', false);
   const isDisabled = () => defaultLifecycleCoordinator.getSnapshot().paused;
   const requireEnabled: express.RequestHandler = (_req, res, next) => {
     if (isDisabled()) res.status(403).json({ errorCode: 'ASSISTANT_DISABLED', error: 'OPHION is disabled.' });
@@ -1279,6 +1285,18 @@ async function startServer() {
     }
   });
 
+  app.put('/api/companion/permission-presets/:preset', async (req, res) => {
+    if (!['desktop', 'file_read', 'file_create'].includes(req.params.preset) || typeof req.body?.enabled !== 'boolean') {
+      res.status(400).json({ error: 'Select a valid Windows permission preset.' });
+      return;
+    }
+    try {
+      res.json(await defaultCompanionClient.updateRoutinePermissions(req.params.preset, req.body.enabled));
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Cannot update routine Windows permissions.' });
+    }
+  });
+
   app.post('/api/companion/folder-access', async (req, res) => {
     const { path, access } = req.body ?? {};
     if (typeof path !== 'string' || !path.trim() || path.length > 260 || !['read', 'read_write'].includes(access)) {
@@ -1354,22 +1372,34 @@ async function startServer() {
     res.json({ entries });
   });
 
-  app.post('/api/companion/vision', async (req, res) => {
+  app.post('/api/companion/vision', requireEnabled, async (req, res) => {
     const body = (req.body ?? {}) as {
       question?: unknown;
       scope?: unknown;
       approvalGranted?: unknown;
+      hwnd?: unknown;
     };
     const question =
       typeof body.question === 'string' && body.question.trim()
         ? body.question.trim().slice(0, 500)
         : 'Summarize what is currently displayed on my screen.';
     const scope = body.scope === 'primary_monitor' ? 'primary_monitor' : 'active_window';
+    const hwnd = typeof body.hwnd === 'number' && Number.isSafeInteger(body.hwnd) && body.hwnd > 0
+      ? body.hwnd : undefined;
+    if (body.hwnd !== undefined && (hwnd === undefined || scope !== 'active_window')) {
+      res.status(400).json({ errorCode: 'INVALID_ARGUMENTS', error: 'Use a valid foreground window handle for a window capture.' });
+      return;
+    }
+    const controller = new AbortController();
+    assistantStreams.add(controller);
+    res.once('close', () => controller.abort());
 
     try {
       const outcome = await defaultCompanionClient.analyzeScreenWithGemini({
         question,
         scope,
+        hwnd,
+        signal: controller.signal,
         approvalGranted: body.approvalGranted === true,
       });
       if (!outcome.ok) {
@@ -1379,7 +1409,7 @@ async function startServer() {
             ? 403
             : outcome.errorCode === 'CAPABILITY_UNAVAILABLE'
               ? 503
-              : 400;
+              : outcome.errorCode === 'PROVIDER_TIMEOUT' ? 504 : 400;
         res.status(status).json(outcome);
         return;
       }
@@ -1390,6 +1420,8 @@ async function startServer() {
         errorCode: 'VISION_ANALYSIS_FAILED',
         summary: err instanceof Error ? err.message : 'Screen analysis failed.',
       });
+    } finally {
+      assistantStreams.delete(controller);
     }
   });
 
@@ -1715,14 +1747,22 @@ async function startServer() {
         const snap = setDisabled(true, source);
         const connected = defaultCompanionClient.isConnected();
         const lifecycle = await defaultCompanionClient.sendLifecycleCommand('pause', {});
-        if (connected && lifecycle?.disabled !== true) {
+        if (connected && (lifecycle?.disabled !== true || lifecycle?.wakeAudioReleased === false)) {
           res.status(503).json({ error: 'Voice was stopped. Windows companion shutdown is unconfirmed.' });
+          return;
+        }
+        if (!(await disabledSaved.then(() => true, () => false))) {
+          res.status(503).json({ error: 'OPHION is disabled. Saving this state for restart failed.' });
           return;
         }
         res.json({ ok: true, lifecycle: snap });
         return;
       }
       case 'resume': {
+        if (defaultCompanionClient.getStatus().emergencyStop.active) {
+          res.status(409).json({ error: 'Reset emergency stop before enabling OPHION.' });
+          return;
+        }
         const connected = defaultCompanionClient.isConnected();
         const lifecycle = await defaultCompanionClient.sendLifecycleCommand('resume', {});
         if (connected && lifecycle?.disabled !== false) {
@@ -1730,6 +1770,10 @@ async function startServer() {
           return;
         }
         const snap = setDisabled(false, source);
+        if (!(await disabledSaved.then(() => true, () => false))) {
+          res.status(503).json({ error: 'OPHION is enabled. Saving this state for restart failed.' });
+          return;
+        }
         res.json({ ok: true, lifecycle: snap });
         return;
       }

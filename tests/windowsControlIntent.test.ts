@@ -1,9 +1,18 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { requestsWindowsControl, windowsTargetingError } from '../server/agent/windowsIntent.ts';
+import { parseRoutineWindowsCommand, requestsWindowsControl, windowsTargetingError } from '../server/agent/windowsIntent.ts';
 import { executeLiveVoiceToolCalls } from '../server/gemini.ts';
 import { executeServerTool } from '../server/tools.ts';
 import { diagnoseFailure } from '../server/recovery/classifier.ts';
+
+test('routine Windows routing distinguishes installed app names, file commands and multi-step requests', () => {
+  assert.deepEqual(parseRoutineWindowsCommand('Open WhatsApp')?.args, { appName: 'WhatsApp', exact: true });
+  assert.equal(parseRoutineWindowsCommand('Open report.pdf'), undefined);
+  assert.equal(parseRoutineWindowsCommand('Open Paint and then type hello'), undefined);
+  assert.deepEqual(parseRoutineWindowsCommand('Find file report.pdf on R:\\')?.args, { query: 'report.pdf', path: 'R:\\' });
+  assert.equal(parseRoutineWindowsCommand('Set volume to 23%')?.args.level, 23);
+  assert.equal(parseRoutineWindowsCommand('Summarize the local PDF "C:\\Reports\\Q1.pdf"')?.toolName, 'win_read_document');
+});
 
 test('window and tab navigation cannot fall back to typing or isolated browser tabs', async () => {
   for (const prompt of ['Switch to the other Brave tab', 'Switch to the Type tab']) {

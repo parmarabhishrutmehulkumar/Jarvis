@@ -230,6 +230,8 @@ export function evaluatePermissionPolicy(
   args: Record<string, unknown>,
   ctx: CapabilityExecutionContext,
 ): PermissionDecision {
+  const denial = capability.executionDenial?.();
+  if (denial) return { allowed: false, requiresApproval: false, ...denial };
   const availability =
     typeof capability.availability === 'function'
       ? capability.availability()

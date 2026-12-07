@@ -9,7 +9,7 @@ from ctypes import wintypes
 from threading import RLock
 from typing import Any
 
-from ..security import SecurityError
+from ..security import SecurityError, require_active_execution
 from ..audit_db import AuditDatabase
 
 _SYSTEM_MUTATION_LOCK = RLock()
@@ -63,6 +63,7 @@ async def handle_volume(args: dict[str, Any], _config: Any, audit_db: AuditDatab
                 if audit_db and action != 'get':
                     undo_id = f'undo_{uuid.uuid4().hex}'
                     audit_db.record_undo_entry(undo_id=undo_id, action_type='volume', source_path='Default audio output', before_state=before)
+                require_active_execution()
                 if undo_entry:
                     original = undo_entry['before']
                     endpoint.SetMasterVolumeLevelScalar(original['volumePercent'] / 100, None)
@@ -172,6 +173,7 @@ async def handle_brightness(args: dict[str, Any], _config: Any, audit_db: AuditD
                 if audit_db:
                     undo_id = f'undo_{uuid.uuid4().hex}'
                     audit_db.record_undo_entry(undo_id=undo_id, action_type='brightness', source_path='Display brightness', before_state=before)
+                require_active_execution()
                 result = _set_brightness(wmi, name, undo_entry['before']['brightnessPercent'] if undo_entry else target)
                 if undo_id and result['verified'] and result['brightnessPercent'] != current:
                     audit_db.confirm_undo_entry(undo_id, {'device': name, 'brightnessPercent': result['brightnessPercent']})

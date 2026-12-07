@@ -89,6 +89,7 @@ export interface StoredSettings {
   minimizedTrayStartup: boolean;
   lifecycleNotifications: boolean;
   micMuted: boolean;
+  assistantDisabled: boolean;
   micDevicePreferred: string;
   postSpeechCooldownMs: number;
 }
@@ -150,6 +151,7 @@ const DEFAULT_STORE: StoreSchema = {
     minimizedTrayStartup: true,
     lifecycleNotifications: true,
     micMuted: false,
+    assistantDisabled: false,
     micDevicePreferred: 'default',
     postSpeechCooldownMs: 1200,
   },

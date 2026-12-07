@@ -518,6 +518,11 @@ export function TasksView() {
                           Observation: {run.lastObservationSummary}
                         </div>
                       )}
+                      {run.windowsProgress && (
+                        <div className="text-[11px] font-mono text-zinc-400 mt-1 break-all">
+                          {run.windowsProgress.mode === 'notepad' ? 'Live in Notepad' : 'Progress saved to disk'} · {run.windowsProgress.path}
+                        </div>
+                      )}
                     </div>
 
                     <div className="flex items-center gap-2 shrink-0">

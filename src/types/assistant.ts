@@ -83,6 +83,7 @@ export interface PendingApprovalSummary {
 }
 
 export interface AgentExecutionRunSummary {
+  windowsProgress?: { path: string; mode: 'file' | 'notepad' };
   id: string;
   sessionId: string;
   objective: string;
@@ -356,6 +357,7 @@ export interface CompanionEnvironmentSnapshot {
   activeWindow: CompanionWindowInfo | null;
   openWindows: CompanionWindowInfo[];
   interactiveElements: CompanionUiElement[];
+  focusedElement?: CompanionUiElement | null;
   ocrExcerpt?: string | null;
   detectedWorkspaces?: Array<{
     name: string;

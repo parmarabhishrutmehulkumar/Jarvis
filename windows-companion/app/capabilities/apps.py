@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional
 
 from ..audit_db import AuditDatabase
 from ..config import CompanionConfig
-from ..security import SecurityError, SecurityKernel
+from ..security import SecurityError, SecurityKernel, require_active_execution
 
 try:
     import psutil  # type: ignore
@@ -602,8 +602,8 @@ def _resolve_launch_target(app_name: str, config: CompanionConfig, *, exact: boo
             409,
         )
     raise SecurityError(
-        "APP_NOT_APPROVED_OR_FOUND",
-        f"Application '{cleaned}' was not found among approved or installed Windows applications.",
+        "APP_NOT_FOUND",
+        f"Windows application '{cleaned}' was not found in the installed application inventory.",
         404,
     )
 
@@ -675,7 +675,7 @@ async def handle_launch_app(args: Dict[str, Any], config: CompanionConfig, secur
         try:
             target = _resolve_launch_target(args["appName"], config, exact=exact)
         except SecurityError as error:
-            if error.code != "APP_NOT_APPROVED_OR_FOUND" or args.get("refreshCache"):
+            if error.code != "APP_NOT_FOUND" or args.get("refreshCache"):
                 raise
             invalidate_app_discovery_cache()
             target = _resolve_launch_target(args["appName"], config, exact=exact)
@@ -689,6 +689,7 @@ async def handle_launch_app(args: Dict[str, Any], config: CompanionConfig, secur
         launched_pid: Optional[int] = None
         executable = None
 
+        require_active_execution()
         if aumid:
             if not re.fullmatch(r'[A-Za-z0-9._-]+![A-Za-z0-9._-]+', aumid):
                 raise SecurityError("INVALID_AUMID", "Packaged application identifier failed validation.", 400)
@@ -700,6 +701,7 @@ async def handle_launch_app(args: Dict[str, Any], config: CompanionConfig, secur
                 raise SecurityError('APP_EXECUTABLE_MISSING', 'The resolved executable is no longer available.', 404) from exc
             if security:
                 security.check_app_allowed(executable.name, target['name'], policy=policy)
+            require_active_execution()
             proc = subprocess.Popen([str(executable)], shell=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             launched_pid = proc.pid
 
@@ -708,6 +710,7 @@ async def handle_launch_app(args: Dict[str, Any], config: CompanionConfig, secur
         if psutil is not None:
             deadline = time.monotonic() + 3.5
             while time.monotonic() < deadline:
+                require_active_execution()
                 for p in psutil.process_iter(['pid', 'name', 'exe']):
                     same_app = (_process_aumid(p.pid).casefold() == aumid.casefold() if aumid else
                                 bool(executable and p.info.get('exe') and Path(p.info['exe']) == executable))
@@ -879,11 +882,28 @@ def _hosts_packaged_app(hwnd: int, aumid: str) -> bool:
 
 
 def _set_foreground(hwnd: int) -> bool:
+    require_active_execution()
     user32 = ctypes_win32()
     if user32.IsIconic(hwnd):
         user32.ShowWindow(hwnd, 9)
     accepted = bool(user32.SetForegroundWindow(hwnd))
     focused = _wait_for_window(lambda: user32.GetForegroundWindow() == hwnd)
+    if not focused and user32.IsWindow(hwnd):
+        try:
+            import uiautomation as auto
+            from comtypes import COMError
+        except ImportError:
+            pass
+        else:
+            try:
+                with auto.UIAutomationInitializerInThread():
+                    window = auto.ControlFromHandle(hwnd)
+                    if window and window.NativeWindowHandle == hwnd:
+                        require_active_execution()
+                        window.SetFocus()
+                        focused = _wait_for_window(lambda: user32.GetForegroundWindow() == hwnd, 0.4)
+            except COMError:
+                pass
     if not focused:
         _log_gui_failure('SetForegroundWindow', user32, hwnd, accepted=accepted)
     return focused
@@ -961,6 +981,7 @@ async def handle_close_app(args: Dict[str, Any], config: CompanionConfig, securi
         raise SecurityError('GUI_AUTOMATION_DISABLED', 'GUI automation is disabled by privacy policy.', 403)
 
     def close() -> Dict[str, Any]:
+        require_active_execution()
         matches = _windows_for_app(args['appName'], config)
         if args.get('hwnd') is not None:
             matches = [window for window in matches if window['hwnd'] == args['hwnd']]

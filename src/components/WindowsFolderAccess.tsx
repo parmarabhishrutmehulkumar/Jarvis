@@ -5,6 +5,11 @@ type Scope = { id: string; path: string };
 type FolderAccess = { configuredRoots: Scope[]; grants: (Scope & { access: Access })[] };
 
 const endpoint = '/api/companion/folder-access';
+const presets = [
+  { id: 'desktop', name: 'Applications, windows and volume' },
+  { id: 'file_read', name: 'Local search and reading' },
+  { id: 'file_create', name: 'New files and folders' },
+];
 
 async function updateAccess(method: string, id?: string, body?: { path: string; access: Access }): Promise<FolderAccess> {
   const response = await fetch(id ? `${endpoint}/${encodeURIComponent(id)}` : endpoint, {
@@ -22,6 +27,7 @@ export function WindowsFolderAccess() {
   const [access, setAccess] = useState<Access>('read');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
   useEffect(() => {
     let mounted = true;
     void updateAccess('GET').then(
@@ -39,6 +45,24 @@ export function WindowsFolderAccess() {
       if (!id) setPath('');
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : 'Could not update Windows folder access.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const setPreset = async (preset: typeof presets[number], enabled: boolean) => {
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const response = await fetch(`/api/companion/permission-presets/${preset.id}`, {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled }),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || 'Could not save Windows permissions.');
+      setNotice(`${preset.name} ${enabled ? 'allowed' : 'revoked'}.`);
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : 'Could not save Windows permissions.');
     } finally {
       setBusy(false);
     }
@@ -86,6 +110,23 @@ export function WindowsFolderAccess() {
           ))}
         </ul>
       )}
+      <h3 className="text-xs font-medium text-zinc-300">Routine permission presets</h3>
+      <ul className="divide-y divide-white/10 text-xs">
+        {presets.map((preset) => (
+          <li key={preset.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
+            <span className="flex-1">{preset.name}</span>
+            <button type="button" disabled={busy} aria-label={`Allow ${preset.name}`}
+              onClick={() => void setPreset(preset, true)} className="rounded border border-white/15 px-2 py-1 disabled:opacity-50">
+              Allow
+            </button>
+            <button type="button" disabled={busy} aria-label={`Revoke ${preset.name}`}
+              onClick={() => void setPreset(preset, false)} className="rounded border border-white/15 px-2 py-1 disabled:opacity-50">
+              Revoke
+            </button>
+          </li>
+        ))}
+      </ul>
+      {notice && <p role="status" className="text-xs text-zinc-300">{notice}</p>}
     </section>
   );
 }

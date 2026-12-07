@@ -5,10 +5,11 @@ import base64
 import ctypes
 import io
 import os
+import subprocess
 import sys
-import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
+from pathlib import Path
 
 from ..audit_db import AuditDatabase
 from ..config import CompanionConfig
@@ -121,7 +122,7 @@ def _extract_uia_elements_sync(
                 root = auto.ControlFromHandle(hwnd)
             except Exception:
                 root = None
-        if root is None:
+        if root is None and hwnd is None:
             root = auto.GetForegroundWindowControl()
         if root is None:
             return {"uiaAvailable": True, "elements": [], "windowFound": False}
@@ -216,10 +217,13 @@ def _enumerate_windows_enriched_sync(limit: int = 25) -> Dict[str, Any]:
         is_fg = hwnd == fg_hwnd
         item = {
             "hwnd": int(hwnd),
+            "handle": int(hwnd),
             "title": SecurityKernel.redact_sensitive_text(title)[:180],
             "isForeground": is_fg,
+            "isActive": is_fg,
             "state": win_state,
             "bounds": bounds,
+            "rect": bounds,
             **proc_info,
         }
         windows.append(item)
@@ -331,6 +335,19 @@ def _capture_image_bytes_sync(region: Optional[Dict[str, int]] = None) -> Tuple[
 
 
 def _run_local_ocr_sync(png_bytes: bytes) -> Dict[str, Any]:
+    if sys.platform == "win32":
+        try:
+            powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+            result = subprocess.run(
+                [str(powershell), "-NoProfile", "-NonInteractive", "-File", str(Path(__file__).with_name("windows_ocr.ps1"))],
+                input=base64.b64encode(png_bytes),
+                capture_output=True, timeout=5, shell=False, creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            if not result.returncode:
+                text = SecurityKernel.redact_sensitive_text(result.stdout.decode("utf-8", errors="replace").strip())[:6000]
+                return {"ocrAvailable": True, "text": text, "charCount": len(text), "ocrBackend": "windows_ocr"}
+        except (OSError, subprocess.TimeoutExpired):
+            pass
     if pytesseract is None or Image is None:
         return {
             "ocrAvailable": False,
@@ -403,15 +420,19 @@ async def handle_observe_environment(
             ocr_status = "captured" if ocr_res.get("ocrAvailable") else str(ocr_res.get("reason") or "unavailable")
 
     workspace_ctx = await asyncio.to_thread(_infer_workspace_context, config, active)
+    workspace_ctx["authorizedFolders"] = {key: str(path) for key, path in security.authorized_roots().items()}
 
     return {
         "verified": True,
-        "observedAt": int(time.time() * 1000),
+        "observedAt": datetime.now(timezone.utc).isoformat(),
+        "platform": sys.platform,
+        "windowsHost": sys.platform == "win32",
         "activeWindow": active,
         "totalWindows": win_data.get("totalWindows", 0),
         "openWindows": win_data.get("openWindows", []),
         "uiaAvailable": uia_available,
         "interactiveElements": interactive_elements,
+        "focusedElement": next((element for element in interactive_elements if element.get("hasFocus")), None),
         "ocrStatus": ocr_status,
         "ocrSnippet": ocr_snippet,
         **workspace_ctx,
@@ -429,10 +450,16 @@ async def handle_inspect_ui_tree(
     chosen = win_data.get("activeWindow")
 
     if target_title:
-        for w in win_data.get("openWindows", []):
-            if target_title in (w.get("title") or "").lower() or target_title in (w.get("processName") or "").lower():
-                chosen = w
-                break
+        candidates = [window for window in win_data.get("openWindows", [])
+                      if target_title in (window.get("title") or "").lower()
+                      or target_title in (window.get("processName") or "").lower()]
+        exact = [window for window in candidates if (window.get("title") or "").lower() == target_title]
+        candidates = exact or candidates
+        if not candidates:
+            raise SecurityError("WINDOW_NOT_FOUND", "The requested UI Automation target is missing.", 404)
+        if len(candidates) != 1:
+            raise SecurityError("WINDOW_AMBIGUOUS", "Multiple windows match the requested UI Automation target.", 409)
+        chosen = candidates[0]
 
     if chosen:
         security.check_app_allowed(
@@ -452,7 +479,7 @@ async def handle_inspect_ui_tree(
     )
 
     return {
-        "verified": True,
+        "verified": bool(uia_res.get("uiaAvailable") and uia_res.get("windowFound")),
         "targetWindow": chosen,
         **uia_res,
     }
@@ -534,34 +561,11 @@ async def handle_ocr_screen(
     security: SecurityKernel,
     audit_db: AuditDatabase,
 ) -> Dict[str, Any]:
-    policy = security.get_effective_policy(audit_db.get_policy_map())
-    if not policy.get("allowScreenCapture"):
-        raise SecurityError(
-            "SCREEN_CAPTURE_DISABLED",
-            "Local screen OCR requires 'Allow Screen Capture' to be enabled in Windows Companion privacy policy.",
-            403,
-        )
-
-    scope = str(args.get("scope", "active_window"))
-    win_data = await asyncio.to_thread(_enumerate_windows_enriched_sync, 15)
-    active = win_data.get("activeWindow")
-    if active:
-        security.check_app_allowed(
-            str(active.get("processName") or ""),
-            str(active.get("title") or ""),
-            policy=policy,
-        )
-
-    region = active.get("bounds") if (scope == "active_window" and active) else None
-    png_bytes, width, height, backend = await asyncio.to_thread(_capture_image_bytes_sync, region)
-    ocr_res = await asyncio.to_thread(_run_local_ocr_sync, png_bytes)
+    capture = await handle_capture_screen({**args, "includeOcr": True}, security, audit_db)
+    ocr_res = capture["ocr"]
 
     return {
         "verified": bool(ocr_res.get("ocrAvailable")),
-        "scope": scope,
-        "captureBackend": backend,
-        "width": width,
-        "height": height,
-        "activeWindow": active,
+        **{key: capture[key] for key in ("scope", "captureBackend", "width", "height", "activeWindow")},
         **ocr_res,
     }

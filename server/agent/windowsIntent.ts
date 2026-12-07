@@ -20,6 +20,12 @@ export const WINDOWS_TARGETING_GUIDANCE = [
 
 export function parseRoutineWindowsCommand(prompt: string): { toolName: string; args: Record<string, unknown>; title: string } | undefined {
   const text = prompt.trim().replace(/^please\s+/iu, '').replace(/[!?]$/u, '').trim();
+  const document = /^summarize (?:the )?(?:local )?(?:pdf|document)\s+(?:"([^"\r\n]+)"|([^\r\n]+))$/iu.exec(text);
+  const documentPath = document?.[1] ?? document?.[2];
+  if (documentPath && /^(?:[a-z]:[\\/]|(?:desktop|documents|downloads|grant_[a-f0-9]{24})[\\/])/iu.test(documentPath)
+      && /\.(?:pdf|docx|xlsx|txt|md|csv)$/iu.test(documentPath)) {
+    return { toolName: 'win_read_document', args: { path: documentPath }, title: 'Summarize the local document' };
+  }
   const level = /^(?:set|adjust|change) (?:the )?(?:windows )?(?:master )?volume to\s+(\d{1,3})(?:\s*(?:%|percent))?\.?$/iu.exec(text);
   if (level && Number(level[1]) <= 100) {
     return { toolName: 'win_volume', args: { action: 'set', level: Number(level[1]) }, title: 'Set Windows volume' };
