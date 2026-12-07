@@ -123,6 +123,17 @@ def create_app(
     cfg = config or load_config(require_secret=True)
     audit_db = AuditDatabase(cfg.db_path)
     security = SecurityKernel(cfg)
+    security.disabled = audit_db.get_policy_map().get("assistantDisabled") is True
+    emergency_paused_assistant = False
+
+    def set_disabled(disabled: bool) -> None:
+        if not disabled and security.is_emergency_stop_active():
+            raise SecurityError("EMERGENCY_STOP_ACTIVE", "Reset emergency stop before enabling OPHION.")
+        audit_db.set_policy_values({"assistantDisabled": disabled})
+        security.disabled = disabled
+        if disabled:
+            security.cancel_active_tasks()
+
     ws_hub = WebSocketHub()
     registry = CapabilityRegistry(cfg, security, audit_db, publish_event=ws_hub.broadcast)
     lifecycle = CompanionLifecycleService(
@@ -133,6 +144,8 @@ def create_app(
             model_dir=cfg.wake_word_model_dir,
         ),
         publish_async=ws_hub.broadcast,
+        disabled=security.disabled,
+        on_disabled_changed=set_disabled,
         on_exit_requested=lambda: os._exit(0) if enable_background_lifecycle else None,
         on_restart_requested=lambda: (
             os.execv(sys.executable, [sys.executable, "-m", "app.main"])
@@ -290,7 +303,7 @@ def create_app(
             code = outcome.get("errorCode")
             if code in ("INVALID_ARGUMENTS", "INVALID_PATH", "INVALID_URL"):
                 status_code = 400
-            elif code in ("TOOL_DISABLED", "EMERGENCY_STOP_ACTIVE", "PATH_OUTSIDE_SANDBOX", "DOMAIN_NOT_APPROVED"):
+            elif code in ("TOOL_DISABLED", "ASSISTANT_DISABLED", "EMERGENCY_STOP_ACTIVE", "PATH_OUTSIDE_SANDBOX", "DOMAIN_NOT_APPROVED"):
                 status_code = 403
             elif code == "APPROVAL_REQUIRED":
                 status_code = 202
@@ -306,6 +319,8 @@ def create_app(
         body: ResolveApprovalRequest,
         _auth: Dict[str, Any] = Depends(require_auth),
     ) -> Dict[str, Any]:
+        if body.approved and (security.disabled or security.is_emergency_stop_active()):
+            raise SecurityError("EXECUTION_STOPPED", "Enable OPHION and reset emergency stop before approving execution.")
         existing = audit_db.get_pending_approval(approval_id)
         if not existing:
             raise HTTPException(status_code=404, detail="Pending approval not found")
@@ -350,8 +365,12 @@ def create_app(
         body: Optional[EmergencyStopRequest] = None,
         _auth: Dict[str, Any] = Depends(require_auth),
     ) -> Dict[str, Any]:
+        nonlocal emergency_paused_assistant
         reason = body.reason if body else "User triggered emergency stop"
         cancelled_count = security.trigger_emergency_stop(reason)
+        if not lifecycle.disabled:
+            emergency_paused_assistant = True
+            await lifecycle.handle_command("pause", {})
         state = security.get_emergency_stop_state()
         audit_db.record_audit(
             entry_id=f"aud_{uuid.uuid4().hex[:12]}",
@@ -368,7 +387,11 @@ def create_app(
 
     @app.post("/v1/emergency-stop/reset")
     async def reset_emergency_stop(_auth: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
+        nonlocal emergency_paused_assistant
         security.reset_emergency_stop()
+        if emergency_paused_assistant:
+            emergency_paused_assistant = False
+            await lifecycle.handle_command("resume", {})
         state = security.get_emergency_stop_state()
         await ws_hub.broadcast({"type": "emergency_stop_reset", **state})
         return {"ok": True, "emergencyStop": state}
@@ -444,6 +467,11 @@ def create_app(
         body: LifecycleCommandRequest,
         _auth: Dict[str, Any] = Depends(require_auth),
     ) -> Dict[str, Any]:
+        nonlocal emergency_paused_assistant
+        if body.action == "resume" and security.is_emergency_stop_active():
+            raise SecurityError("EMERGENCY_STOP_ACTIVE", "Reset emergency stop before enabling OPHION.")
+        if body.action == "pause":
+            emergency_paused_assistant = False
         try:
             status = await lifecycle.handle_command(body.action, body.payload)
         except TimeoutError as exc:

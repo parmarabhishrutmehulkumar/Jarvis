@@ -235,6 +235,8 @@ async function start() {
   tray.setToolTip('OPHION');
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: 'Activate OPHION', click: () => trayCommand('activate') },
+    { label: 'Disable OPHION', click: () => trayCommand('pause') },
+    { label: 'Enable OPHION', click: () => trayCommand('resume') },
     { label: 'Return to standby', click: () => trayCommand('standby') },
     { label: 'Mute microphone', click: () => trayCommand('mute') },
     { label: 'Unmute microphone', click: () => trayCommand('unmute') },

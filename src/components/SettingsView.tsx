@@ -982,7 +982,7 @@ export function SettingsView() {
             }
             className="px-3 py-1.5 rounded-lg text-xs font-mono border border-white/12 text-zinc-300 hover:text-white hover:border-white/30 transition-colors cursor-pointer"
           >
-            {lifecycleSnapshot?.paused ? 'Resume Wake-Word' : 'Pause Wake-Word'}
+            {lifecycleSnapshot?.paused ? 'Enable OPHION' : 'Disable OPHION'}
           </button>
         </div>
 

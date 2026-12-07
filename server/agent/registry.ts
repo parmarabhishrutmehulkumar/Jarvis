@@ -94,6 +94,12 @@ export function computeActionIdempotencyKey(
 
 export class CapabilityRegistry {
   private readonly capabilities = new Map<string, CapabilityDefinition>();
+  private executionBoundary = new AbortController();
+
+  setExecutionEnabled(enabled: boolean): void {
+    if (!enabled) this.executionBoundary.abort(new Error('OPHION is disabled.'));
+    else if (this.executionBoundary.signal.aborted) this.executionBoundary = new AbortController();
+  }
 
   register(def: CapabilityDefinition): void {
     this.capabilities.set(def.name, def);
@@ -226,6 +232,14 @@ export class CapabilityRegistry {
     ctx: CapabilityExecutionContext,
   ): Promise<GovernedExecutionResult> {
     const startedAt = Date.now();
+    const boundary = this.executionBoundary.signal;
+    const disabled = (): GovernedExecutionResult => ({
+      outcome: { ok: false, errorCode: 'ASSISTANT_DISABLED', summary: 'OPHION is disabled.', data: {} },
+      verification: { verified: false, evidence: 'Execution blocked by the lifecycle state.' },
+      latencyMs: Date.now() - startedAt,
+      requiresApproval: false,
+    });
+    if (boundary.aborted) return disabled();
     const cap = this.capabilities.get(name);
     if (!cap) {
       return {
@@ -353,6 +367,8 @@ export class CapabilityRegistry {
     }
 
     // 3. Timeout-bounded Execution
+    if (boundary.aborted) return disabled();
+    const executionSignal = ctx.signal ? AbortSignal.any([boundary, ctx.signal]) : boundary;
     const timeoutMs = cap.timeoutMs || AGENT_LIMITS.DEFAULT_TIMEOUT_MS;
     const timeoutController = new AbortController();
     const timer = setTimeout(() => {
@@ -360,10 +376,10 @@ export class CapabilityRegistry {
     }, timeoutMs);
 
     const onParentAbort = () => {
-      timeoutController.abort(ctx.signal?.reason);
+      timeoutController.abort(executionSignal.reason);
     };
-    if (ctx.signal) {
-      if (ctx.signal.aborted) {
+    {
+      if (executionSignal.aborted) {
         clearTimeout(timer);
         return {
           outcome: {
@@ -380,7 +396,7 @@ export class CapabilityRegistry {
           requiresApproval: false,
         };
       }
-      ctx.signal.addEventListener('abort', onParentAbort, { once: true });
+      executionSignal.addEventListener('abort', onParentAbort, { once: true });
     }
 
     let outcome: ToolExecutionOutcome;
@@ -416,7 +432,7 @@ export class CapabilityRegistry {
       };
     } finally {
       clearTimeout(timer);
-      ctx.signal?.removeEventListener('abort', onParentAbort);
+      executionSignal.removeEventListener('abort', onParentAbort);
     }
 
     // 4. Post-Execution Verification Hook

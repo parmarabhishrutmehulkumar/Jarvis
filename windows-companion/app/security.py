@@ -100,6 +100,7 @@ class SecurityKernel:
         self.auth_rate_limiter = SlidingWindowRateLimiter(25, 60)
         self._state_lock = threading.Lock()
         self._emergency_stop_active = False
+        self.disabled = False
         self._emergency_stop_reason: Optional[str] = None
         self._emergency_stop_at: Optional[int] = None
         self._active_tasks: Dict[str, asyncio.Task] = {}
@@ -198,11 +199,15 @@ class SecurityKernel:
         return False
 
     def trigger_emergency_stop(self, reason: str = "User triggered emergency stop") -> int:
-        cancelled = 0
         with self._state_lock:
             self._emergency_stop_active = True
             self._emergency_stop_reason = reason[:200]
             self._emergency_stop_at = int(time.time() * 1000)
+        return self.cancel_active_tasks()
+
+    def cancel_active_tasks(self) -> int:
+        cancelled = 0
+        with self._state_lock:
             tasks = list(self._active_tasks.values())
         for task in tasks:
             if not task.done():

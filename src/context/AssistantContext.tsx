@@ -357,6 +357,7 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
   const micLeaseIdRef = useRef<string | null>(null);
   const inactivityTimerRef = useRef<number | null>(null);
   const stopMicrophoneRef = useRef<((reason?: 'manual' | 'inactivity_timeout' | 'sleep_command' | 'mic_lost') => void) | null>(null);
+  const disabledRef = useRef(false);
   const startMicrophoneRef = useRef<(() => Promise<void>) | null>(null);
 
   useEffect(() => {
@@ -1263,6 +1264,16 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
   // Subscribe to Phase 10 Always-Available lifecycle SSE & hardware/network events
   useEffect(() => {
     const lifecycleEs = new EventSource('/api/lifecycle/events');
+    const applyLifecycle = (snapshot: LifecycleSnapshot) => {
+      disabledRef.current = snapshot.paused;
+      setLifecycleSnapshot(snapshot);
+      if (!snapshot.paused) return;
+      activeAbortRef.current?.abort();
+      cancelBrowserSynthesis();
+      if (micStreamRef.current || micOpeningRef.current || wsRef.current || playerRef.current) {
+        stopMicrophoneRef.current?.('manual');
+      }
+    };
 
     lifecycleEs.addEventListener('snapshot', (ev) => {
       try {
@@ -1270,7 +1281,7 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
           lifecycle?: LifecycleSnapshot;
         };
         if (payload.lifecycle) {
-          setLifecycleSnapshot(payload.lifecycle);
+          applyLifecycle(payload.lifecycle);
           if (payload.lifecycle.recentEvents) {
             setLifecycleEvents(payload.lifecycle.recentEvents);
           }
@@ -1288,12 +1299,13 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
           nativeOverlay?: boolean;
         };
         if (payload.lifecycle) {
-          setLifecycleSnapshot(payload.lifecycle);
+          applyLifecycle(payload.lifecycle);
         }
         const item = payload.event;
         if (!item) return;
         setLifecycleEvents((prev) => [item, ...prev.slice(0, 29)]);
         if (payload.nativeOverlay && !nativeOrb) return;
+        if (disabledRef.current) return;
 
         if (item.type === 'wake_word_detected') {
           if (settingsRef.current.activationChimeEnabled) {
@@ -2503,6 +2515,7 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
   );
 
   const toggleMicrophone = useCallback(async () => {
+    if (disabledRef.current) return;
     if (micOpeningRef.current) return;
     if (micActive || micStreamRef.current) {
       stopMicrophone('manual');

@@ -84,7 +84,7 @@ class CompanionSystemTray:
                 self._run_action("unmute" if muted else "mute")
 
             def on_toggle_pause(_icon: Any, _item: Any) -> None:
-                paused = bool(self.lifecycle.get_status().get("paused", False))
+                paused = self.lifecycle.disabled
                 self._run_action("resume" if paused else "pause")
 
             def on_open_settings(_icon: Any, _item: Any) -> None:
@@ -115,9 +115,9 @@ class CompanionSystemTray:
                     checked=lambda _item: bool(self.lifecycle.get_status().get("muted", False)),
                 ),
                 pystray.MenuItem(
-                    "Pause Wake-Word",
+                    "Disable OPHION",
                     on_toggle_pause,
-                    checked=lambda _item: bool(self.lifecycle.get_status().get("paused", False)),
+                    checked=lambda _item: self.lifecycle.disabled,
                 ),
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem("Open Settings", on_open_settings),

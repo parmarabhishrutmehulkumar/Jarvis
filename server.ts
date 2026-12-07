@@ -180,10 +180,37 @@ async function startServer() {
     throw new Error(`Another OPHION server instance is active (pid=${lockStatus.existingPid}).`);
   }
 
+  let issuedBrowserLease: string | null = null;
+  let microphoneHandoff = false;
+  let activeVoiceSocket: { socket: import('ws').WebSocket; lease: string } | null = null;
+  const voiceSockets = new Set<import('ws').WebSocket>();
+  const assistantStreams = new Set<AbortController>();
+  const setDisabled = (disabled: boolean, source: string) => {
+    defaultCapabilityRegistry.setExecutionEnabled(!disabled);
+    if (disabled) {
+      issuedBrowserLease = null;
+      for (const socket of voiceSockets) socket.terminate();
+      for (const stream of assistantStreams) stream.abort();
+    }
+    return defaultLifecycleCoordinator.setPaused(disabled, source);
+  };
+  const isDisabled = () => defaultLifecycleCoordinator.getSnapshot().paused;
+  const requireEnabled: express.RequestHandler = (_req, res, next) => {
+    if (isDisabled()) res.status(403).json({ errorCode: 'ASSISTANT_DISABLED', error: 'OPHION is disabled.' });
+    else next();
+  };
+  app.use('/api/assistant', requireEnabled);
+  app.post(['/api/agent/runs/:id/approve', '/api/agent/runs/:id/rollback',
+    '/api/agent/runs/:id/resume', '/api/agent/runs/:id/resume-with-skill'], requireEnabled);
+
   const unsubscribeCompanionLifecycle = defaultCompanionClient.subscribe((ev) => {
     if (ev.type === 'companion_connected') {
       void (async () => {
         const lc = await defaultCompanionClient.getLifecycleStatus();
+        if (lc?.disabled === true && !isDisabled()) setDisabled(true, 'companion');
+        if (isDisabled() && lc?.disabled === false) {
+          await defaultCompanionClient.sendLifecycleCommand('pause', {});
+        }
         const currentCfg = defaultLifecycleCoordinator.getSnapshot().config;
         await defaultCompanionClient.updateLifecycleConfig({
           wakeWordEnabled: currentCfg.wakeWordEnabled,
@@ -245,10 +272,12 @@ async function startServer() {
       } else if (action === 'unmute') {
         defaultLifecycleCoordinator.setMuted(false, 'tray');
       } else if (action === 'pause') {
-        defaultLifecycleCoordinator.setPaused(true, 'tray');
+        if (!isDisabled()) setDisabled(true, 'tray');
       } else if (action === 'resume') {
-        defaultLifecycleCoordinator.setPaused(false, 'tray');
+        if (isDisabled()) setDisabled(false, 'tray');
       }
+    } else if (ev.type === 'emergency_stop') {
+      if (!isDisabled()) setDisabled(true, 'companion');
     } else if (ev.type === 'lifecycle_updated' && ev.lifecycle && typeof ev.lifecycle === 'object') {
       const lc = ev.lifecycle as Record<string, unknown>;
       defaultLifecycleCoordinator.syncCompanionState({
@@ -464,7 +493,13 @@ async function startServer() {
     res.flushHeaders?.();
 
     const abortController = new AbortController();
+    if (isDisabled()) {
+      res.end();
+      return;
+    }
+    assistantStreams.add(abortController);
     res.on('close', () => {
+      assistantStreams.delete(abortController);
       if (!res.writableEnded) {
         abortController.abort();
       }
@@ -1106,6 +1141,7 @@ async function startServer() {
   });
 
   app.post('/api/companion/emergency-stop', async (req, res) => {
+    if (!isDisabled()) setDisabled(true, 'companion');
     const body = (req.body ?? {}) as { reason?: unknown };
     const reason =
       typeof body.reason === 'string' && body.reason.trim()
@@ -1573,9 +1609,6 @@ async function startServer() {
     });
   });
 
-  let issuedBrowserLease: string | null = null;
-  let microphoneHandoff = false;
-  let activeVoiceSocket: { socket: import('ws').WebSocket; lease: string } | null = null;
   const traceMic = (event: string, owner: string) => {
     if (process.env.OPHION_AUDIO_DIAGNOSTICS === '1') {
       console.debug('[ophion-audio] ' + JSON.stringify({ timestamp: new Date().toISOString(),
@@ -1599,6 +1632,10 @@ async function startServer() {
 
     switch (action) {
       case 'activate': {
+        if (isDisabled()) {
+          res.status(403).json({ error: 'Enable OPHION before starting voice.' });
+          return;
+        }
         const snap = defaultLifecycleCoordinator.activateManual(source);
         res.json({ ok: true, lifecycle: snap });
         return;
@@ -1642,14 +1679,24 @@ async function startServer() {
         return;
       }
       case 'pause': {
-        const snap = defaultLifecycleCoordinator.setPaused(true, source);
-        await defaultCompanionClient.sendLifecycleCommand('pause', {});
+        const snap = setDisabled(true, source);
+        const connected = defaultCompanionClient.isConnected();
+        const lifecycle = await defaultCompanionClient.sendLifecycleCommand('pause', {});
+        if (connected && lifecycle?.disabled !== true) {
+          res.status(503).json({ error: 'Voice was stopped. Windows companion shutdown is unconfirmed.' });
+          return;
+        }
         res.json({ ok: true, lifecycle: snap });
         return;
       }
       case 'resume': {
-        const snap = defaultLifecycleCoordinator.setPaused(false, source);
-        await defaultCompanionClient.sendLifecycleCommand('resume', {});
+        const connected = defaultCompanionClient.isConnected();
+        const lifecycle = await defaultCompanionClient.sendLifecycleCommand('resume', {});
+        if (connected && lifecycle?.disabled !== false) {
+          res.status(503).json({ error: 'The Windows companion could not enable OPHION.' });
+          return;
+        }
+        const snap = setDisabled(false, source);
         res.json({ ok: true, lifecycle: snap });
         return;
       }
@@ -1659,6 +1706,10 @@ async function startServer() {
           return;
         }
         const initial = defaultLifecycleCoordinator.getSnapshot();
+        if (initial.paused) {
+          res.status(403).json({ error: 'OPHION is disabled.' });
+          return;
+        }
         if (microphoneHandoff || (issuedBrowserLease && issuedBrowserLease === initial.micLeaseId)) {
           traceMic('mic_claim_blocked', initial.micOwner);
           res.status(409).json({ error: 'A voice session already owns the microphone.' });
@@ -1671,7 +1722,7 @@ async function startServer() {
           const released = await defaultCompanionClient.sendLifecycleCommand('release_mic', {
             reason: 'Browser live audio requesting exclusive microphone lease',
           });
-          if (connected && !released) {
+          if (connected && (!released || released.disabled === true)) {
             const standby = defaultLifecycleCoordinator.enterStandby('manual', 'Microphone handoff failed.');
             traceMic('mic_handoff_failed', standby.micOwner);
             res.status(503).json({ error: 'The Windows companion did not release the microphone.' });
@@ -2499,6 +2550,10 @@ async function startServer() {
     }
     const url = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`);
     if (url.pathname === '/ws/live' || url.pathname === '/ws/transcribe') {
+      if (isDisabled()) {
+        socket.destroy();
+        return;
+      }
       const lease = url.searchParams.get('micLeaseId');
       if (lease && (lease !== issuedBrowserLease || lease !== defaultLifecycleCoordinator.getSnapshot().micLeaseId ||
           activeVoiceSocket?.lease === lease)) {
@@ -2506,6 +2561,8 @@ async function startServer() {
         return;
       }
       wss.handleUpgrade(request, socket, head, async (ws) => {
+        voiceSockets.add(ws);
+        ws.once('close', () => voiceSockets.delete(ws));
         if (lease) {
           activeVoiceSocket?.socket.close(1000, 'Microphone lease changed.');
           activeVoiceSocket = { socket: ws, lease };
@@ -2529,6 +2586,7 @@ async function startServer() {
             settings.includeMemoryContext ? listMemories() : Promise.resolve([]),
             listTasks(),
           ]);
+          if (isDisabled() || ws.readyState !== ws.OPEN) return;
           const sessionId = normalizeSessionId(url.searchParams.get('sessionId'));
           void handleLiveVoiceSocket(ws, {
             sessionId,

@@ -628,6 +628,8 @@ class CompanionLifecycleService:
         on_restart_requested: Optional[Callable[[], None]] = None,
         on_exit_requested: Optional[Callable[[], None]] = None,
         score_fn: Optional[Callable[[Any], float]] = None,
+        disabled: bool = False,
+        on_disabled_changed: Optional[Callable[[bool], None]] = None,
     ) -> None:
         self.ownership = AudioOwnershipManager()
         self.wake_config = wake_config or WakeWordConfig()
@@ -637,6 +639,8 @@ class CompanionLifecycleService:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._last_power_resume_at: Optional[float] = None
         self._mic_lost = False
+        self.disabled = disabled
+        self._on_disabled_changed = on_disabled_changed
 
         self.wake_engine = WakeWordEngine(
             self.wake_config,
@@ -646,6 +650,7 @@ class CompanionLifecycleService:
             on_mic_ready=self._handle_mic_ready_sync,
             score_fn=score_fn,
         )
+        self.wake_engine.set_paused(disabled)
         self.power_watcher = PowerAndHealthWatcher(
             on_suspend=self._handle_power_suspend_sync,
             on_resume=self._handle_power_resume_sync,
@@ -661,6 +666,8 @@ class CompanionLifecycleService:
             asyncio.run_coroutine_threadsafe(self._publish_async(payload), self._loop)
 
     def _handle_wake_sync(self, result: WakeDetectionResult) -> None:
+        if self.disabled:
+            return
         self._emit_sync(
             {
                 "type": "wake_word_detected",
@@ -696,8 +703,8 @@ class CompanionLifecycleService:
 
     def _handle_power_resume_sync(self, detail: str) -> None:
         self._last_power_resume_at = time.time()
-        self.wake_engine.set_paused(False)
-        if self.wake_config.enabled and not self.wake_engine.get_status()["muted"]:
+        self.wake_engine.set_paused(self.disabled)
+        if not self.disabled and self.wake_config.enabled and not self.wake_engine.get_status()["muted"]:
             self.ownership.claim_companion_wake(force=True)
         self._emit_sync(
             {"type": "power_resume", "detail": detail, "timestamp": self._last_power_resume_at}
@@ -706,7 +713,7 @@ class CompanionLifecycleService:
     def startup(self, loop: Optional[asyncio.AbstractEventLoop] = None) -> None:
         if loop is not None:
             self._loop = loop
-        if self.wake_config.enabled:
+        if not self.disabled and self.wake_config.enabled:
             self.ownership.claim_companion_wake(force=True)
         self.wake_engine.start()
         self.power_watcher.start()
@@ -728,6 +735,7 @@ class CompanionLifecycleService:
             "wakeWordBackend": wake_st["backend"],
             "muted": wake_st["muted"],
             "paused": wake_st["paused"],
+            "disabled": self.disabled,
             "assistantSpeaking": wake_st["assistantSpeaking"],
             "suppressed": wake_st["suppressed"],
             "micDeviceOk": wake_st["micDeviceOk"],
@@ -743,22 +751,24 @@ class CompanionLifecycleService:
             self.wake_engine.set_muted(patch["muted"])
             if patch["muted"]:
                 self.ownership.release_companion_wake()
-            elif self.wake_config.enabled and self.ownership.owner == "none":
+            elif not self.disabled and self.wake_config.enabled and self.ownership.owner == "none":
                 self.ownership.claim_companion_wake()
         return self.get_status()
 
     async def handle_command(self, action: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        if self.disabled and action in {"release_mic", "acquire_mic", "activate", "speech_state"}:
+            return self.get_status()
         if action == "release_mic":
             self.ownership.grant_browser_live()
             if not await asyncio.to_thread(self.wake_engine.wait_for_audio_release):
-                self.ownership.release_browser_live(hand_back_to_wake=self.wake_config.enabled)
+                self.ownership.release_browser_live(hand_back_to_wake=not self.disabled and self.wake_config.enabled)
                 raise TimeoutError("The wake listener could not release the microphone.")
         elif action == "acquire_mic":
             if self.wake_config.enabled and not self.wake_engine.get_status()["muted"]:
                 self.ownership.release_browser_live(hand_back_to_wake=True)
         elif action == "standby":
             hand_back = payload.get("handBackMic", True) is not False
-            self.ownership.release_browser_live(hand_back_to_wake=bool(hand_back and self.wake_config.enabled))
+            self.ownership.release_browser_live(hand_back_to_wake=bool(hand_back and not self.disabled and self.wake_config.enabled))
         elif action == "activate":
             self.ownership.grant_browser_live()
             if self._publish_async:
@@ -770,21 +780,24 @@ class CompanionLifecycleService:
                 await self._publish_async({"type": "tray_action", "action": "mute", "timestamp": time.time()})
         elif action == "unmute":
             self.wake_engine.set_muted(False)
-            if self.wake_config.enabled:
+            if not self.disabled and self.wake_config.enabled:
                 self.ownership.claim_companion_wake()
             if self._publish_async:
                 await self._publish_async({"type": "tray_action", "action": "unmute", "timestamp": time.time()})
-        elif action == "pause":
-            self.wake_engine.set_paused(True)
-            self.ownership.release_companion_wake()
-            if self._publish_async:
-                await self._publish_async({"type": "tray_action", "action": "pause", "timestamp": time.time()})
-        elif action == "resume":
-            self.wake_engine.set_paused(False)
-            if self.wake_config.enabled:
+        elif action in {"pause", "resume"}:
+            disabled = action == "pause"
+            if self._on_disabled_changed:
+                self._on_disabled_changed(disabled)
+            self.disabled = disabled
+            self.wake_engine.set_paused(disabled)
+            if disabled:
+                self.wake_engine.set_assistant_speaking(False)
+                self.ownership.release_companion_wake()
+                self.ownership.release_browser_live(hand_back_to_wake=False)
+            elif self.wake_config.enabled and not self.wake_engine.get_status()["muted"]:
                 self.ownership.claim_companion_wake()
             if self._publish_async:
-                await self._publish_async({"type": "tray_action", "action": "resume", "timestamp": time.time()})
+                await self._publish_async({"type": "tray_action", "action": action, "timestamp": time.time()})
         elif action == "speech_state":
             speaking = bool(payload.get("speaking", False))
             cooldown = payload.get("cooldownMs")

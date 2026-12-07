@@ -1246,6 +1246,8 @@ class CapabilityRegistry:
         req_id = request_id or f"wreq_{uuid.uuid4().hex[:12]}"
         started = time.monotonic()
 
+        if self.security.disabled and not self.security.is_emergency_stop_active():
+            raise SecurityError("ASSISTANT_DISABLED", "Enable OPHION before executing Windows tools.")
         if self.security.is_emergency_stop_active():
             entry = self.audit_db.record_audit(
                 entry_id=f"aud_{uuid.uuid4().hex[:12]}",
@@ -1368,7 +1370,6 @@ class CapabilityRegistry:
                 "summary": f"Approval required before executing '{tool_name}'.",
             }
 
-        await self._emit("tool_started", {"requestId": req_id, "toolName": tool_name, "args": {} if tool_name.startswith("win_clipboard_") else clean_args})
         effective_timeout = min(
             max(1.0, float(timeout_seconds or spec.timeout_seconds)),
             60.0,
@@ -1380,6 +1381,7 @@ class CapabilityRegistry:
 
         execution = undo_execution.set((req_id, tool_name))
         try:
+            await self._emit("tool_started", {"requestId": req_id, "toolName": tool_name, "args": {} if tool_name.startswith("win_clipboard_") else clean_args})
             coro = (
                 spec.handler_with_ctx(clean_args, approval_granted)
                 if spec.handler_with_ctx is not None

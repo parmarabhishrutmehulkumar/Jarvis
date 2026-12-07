@@ -407,12 +407,12 @@ export class LifecycleCoordinator {
     options?: { force?: boolean; reason?: string; nowMs?: number },
   ): { granted: boolean; owner: MicOwner; leaseId: string | null; reason: string } {
     const nowMs = options?.nowMs ?? Date.now();
-    if (this.mode === 'SHUTTING_DOWN') {
+    if (this.paused || this.mode === 'SHUTTING_DOWN') {
       return {
         granted: false,
         owner: this.micOwner,
         leaseId: this.micLeaseId,
-        reason: 'Lifecycle manager is shutting down.',
+        reason: this.paused ? 'OPHION is disabled.' : 'Lifecycle manager is shutting down.',
       };
     }
 
@@ -612,11 +612,11 @@ export class LifecycleCoordinator {
   }
 
   activateManual(source = 'ui', nowMs = Date.now()): LifecycleSnapshot {
+    if (this.paused) return this.getSnapshot(nowMs);
     if (this.muted) {
       this.muted = false;
       this.config.micMuted = false;
     }
-    this.paused = false;
     this.lastWakeAt = nowMs;
     this.lastError = null;
     const prevMode = this.mode;
@@ -639,6 +639,7 @@ export class LifecycleCoordinator {
   }
 
   setSpeechState(speaking: boolean, nowMs = Date.now()): LifecycleSnapshot {
+    if (this.paused) return this.getSnapshot(nowMs);
     const wasSpeaking = this.assistantSpeaking;
     this.assistantSpeaking = speaking;
 
@@ -776,6 +777,7 @@ export class LifecycleCoordinator {
     this.paused = paused;
     const prev = this.mode;
     if (paused) {
+      this.assistantSpeaking = false;
       if (this.micOwner !== 'none') {
         this.micOwner = 'none';
         this.micLeaseId = null;
@@ -783,7 +785,7 @@ export class LifecycleCoordinator {
       this.mode = 'PAUSED';
       this.emit(
         source === 'tray' ? 'tray_action' : 'lifecycle_state_changed',
-        `Always-available wake-word monitoring paused (${source}).`,
+        `OPHION disabled (${source}).`,
         { action: 'pause', from: prev, to: this.mode },
         nowMs,
       );
@@ -799,7 +801,7 @@ export class LifecycleCoordinator {
       }
       this.emit(
         source === 'tray' ? 'tray_action' : 'lifecycle_state_changed',
-        `Always-available wake-word monitoring resumed (${source}).`,
+        `OPHION enabled (${source}).`,
         { action: 'resume', from: prev, to: this.mode },
         nowMs,
       );
