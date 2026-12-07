@@ -580,31 +580,6 @@ export function SettingsView() {
             </select>
           </div>
 
-          <div className="flex items-center justify-between gap-4 pt-6">
-            <div>
-              <div className="text-sm text-zinc-200">Local Speech Synthesis</div>
-              <div className="text-xs text-zinc-500">
-                Speak text replies via browser speechSynthesis
-              </div>
-            </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={settings.localSpeechSynthesis}
-              onClick={() =>
-                void updateSettings({
-                  localSpeechSynthesis: !settings.localSpeechSynthesis,
-                })
-              }
-              className={`px-3.5 py-1.5 rounded-lg text-xs font-medium border whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                settings.localSpeechSynthesis
-                  ? 'bg-white text-black border-white'
-                  : 'bg-zinc-950 text-zinc-400 border-white/15 hover:text-white'
-              }`}
-            >
-              {settings.localSpeechSynthesis ? 'Enabled' : 'Disabled'}
-            </button>
-          </div>
         </div>
 
         <div className="flex items-center justify-between gap-4">

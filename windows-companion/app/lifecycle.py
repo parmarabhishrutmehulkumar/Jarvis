@@ -7,6 +7,7 @@ import importlib.util
 import json
 import math
 import os
+import queue
 import sys
 import tempfile
 import threading
@@ -494,6 +495,33 @@ class WakeWordEngine:
         import numpy as np  # type: ignore
         import sounddevice as sd  # type: ignore
 
+        frames: queue.Queue[bytes] = queue.Queue(maxsize=8)
+
+        def receive(data: Any, _count: int, _time: Any, _status: Any) -> None:
+            try:
+                frames.put_nowait(bytes(data))
+            except queue.Full:
+                pass
+
+        def open_stream() -> Any:
+            options: Dict[str, Any] = {
+                "samplerate": self.config.sample_rate, "channels": 1,
+                "dtype": "int16", "blocksize": self.config.chunk_samples, "callback": receive,
+            }
+            try:
+                return sd.RawInputStream(**options)
+            except sd.PortAudioError as error:
+                if sys.platform != "win32":
+                    raise
+                device = next((api["default_input_device"] for api in sd.query_hostapis()
+                               if api["name"] == "Windows WASAPI" and api["default_input_device"] >= 0), None)
+                if device is None:
+                    raise error
+                try:
+                    return sd.RawInputStream(**options, device=device, extra_settings=sd.WasapiSettings(auto_convert=True))
+                except sd.PortAudioError as wasapi_error:
+                    raise RuntimeError(f"Default capture: {error}. WASAPI capture: {wasapi_error}") from wasapi_error
+
         while not self._stop_event.is_set():
             should_listen = (
                 self.config.enabled
@@ -512,29 +540,36 @@ class WakeWordEngine:
                     if self.ownership.owner != "companion_wake_word":
                         self._audio_released.set()
                         continue
-                    self._stream = sd.InputStream(
-                        samplerate=self.config.sample_rate,
-                        channels=1,
-                        dtype="int16",
-                        blocksize=self.config.chunk_samples,
-                    )
+                    while not frames.empty():
+                        frames.get_nowait()
+                    self._stream = open_stream()
+                    if self.ownership.owner != "companion_wake_word" or self._paused or self._muted:
+                        self._close_audio_stream()
+                        continue
                     self._stream.start()
                     self._mic_device_ok = True
                     self._last_error = None
                     if self.on_mic_ready:
                         self.on_mic_ready()
                 except Exception as exc:
-                    self._mic_device_ok = False
                     self._last_error = f"Microphone stream unavailable: {exc}"
-                    if self.on_mic_error:
+                    if self._mic_device_ok and self.on_mic_error and self.ownership.owner == "companion_wake_word":
                         self.on_mic_error(self._last_error)
+                    self._mic_device_ok = False
                     self._close_audio_stream()
                     self._stop_event.wait(2.0)
                     continue
 
             try:
-                frames, _overflowed = self._stream.read(self.config.chunk_samples)
-                mono = np.asarray(frames, dtype=np.int16).reshape(-1)
+                try:
+                    audio = frames.get(timeout=0.10)
+                except queue.Empty:
+                    if self._stream.active:
+                        continue
+                    raise RuntimeError("Default audio input stopped.")
+                if self.ownership.owner != "companion_wake_word":
+                    continue
+                mono = np.frombuffer(audio, dtype=np.int16)
                 rms = float(np.sqrt(np.mean((mono.astype(np.float32) / 32768.0) ** 2)))
                 self.process_frame(mono, rms_override=rms)
             except Exception as exc:

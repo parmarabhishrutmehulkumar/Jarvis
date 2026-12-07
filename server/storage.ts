@@ -543,7 +543,7 @@ export async function deleteTask(id: string): Promise<boolean> {
 
 export async function getSettings(): Promise<StoredSettings> {
   const store = await ensureStore();
-  return store.settings;
+  return { ...store.settings, localSpeechSynthesis: false };
 }
 
 export async function updateSettings(
@@ -553,6 +553,7 @@ export async function updateSettings(
   store.settings = {
     ...store.settings,
     ...patch,
+    localSpeechSynthesis: false,
   };
   return store.settings;
   });

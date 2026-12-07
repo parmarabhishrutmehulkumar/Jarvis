@@ -218,37 +218,6 @@ export class GaplessPcmPlayer {
   }
 }
 
-export function speakWithBrowserSynthesis(
-  text: string,
-  callbacks?: {
-    onStart?: () => void;
-    onEnd?: () => void;
-    onError?: () => void;
-  },
-): boolean {
-  if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
-    return false;
-  }
-
-  window.speechSynthesis.cancel();
-  const utterance = new SpeechSynthesisUtterance(text);
-  utterance.rate = 1.02;
-  utterance.pitch = 0.96;
-
-  utterance.onstart = () => callbacks?.onStart?.();
-  utterance.onend = () => callbacks?.onEnd?.();
-  utterance.onerror = () => callbacks?.onError?.();
-
-  window.speechSynthesis.speak(utterance);
-  return true;
-}
-
-export function cancelBrowserSynthesis(): void {
-  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-    window.speechSynthesis.cancel();
-  }
-}
-
 export function playActivationChime(): void {
   if (typeof window === 'undefined' || typeof AudioContext === 'undefined') return;
   try {

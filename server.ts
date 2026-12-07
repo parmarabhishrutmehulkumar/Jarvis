@@ -258,15 +258,19 @@ async function startServer() {
       );
       defaultServiceHealthMonitor.recordSuccess('windows_companion');
     } else if (ev.type === 'mic_device_lost') {
-      defaultLifecycleCoordinator.handleMicDeviceEvent(
-        'lost',
-        typeof ev.detail === 'string' ? ev.detail : undefined,
-      );
+      if (!microphoneHandoff && defaultLifecycleCoordinator.getSnapshot().micOwner !== 'browser_live_audio') {
+        defaultLifecycleCoordinator.handleMicDeviceEvent(
+          'lost',
+          typeof ev.detail === 'string' ? ev.detail : undefined,
+        );
+      }
     } else if (ev.type === 'mic_device_restored') {
-      defaultLifecycleCoordinator.handleMicDeviceEvent(
-        'restored',
-        typeof ev.detail === 'string' ? ev.detail : undefined,
-      );
+      if (!microphoneHandoff && defaultLifecycleCoordinator.getSnapshot().micOwner !== 'browser_live_audio') {
+        defaultLifecycleCoordinator.handleMicDeviceEvent(
+          'restored',
+          typeof ev.detail === 'string' ? ev.detail : undefined,
+        );
+      }
     } else if (ev.type === 'tray_action') {
       const action = typeof ev.action === 'string' ? ev.action : '';
       if (action === 'activate') {
@@ -1721,6 +1725,7 @@ async function startServer() {
           reasonRaw,
           typeof body.source === 'string' ? body.source.slice(0, 120) : undefined,
         );
+        activeVoiceSocket?.socket.close(1000, 'OPHION_STANDBY');
         traceMic('mic_standby', snap.micOwner);
         await defaultCompanionClient.sendLifecycleCommand('standby', {
           reason: reasonRaw,
@@ -1836,6 +1841,12 @@ async function startServer() {
         return;
       }
       case 'speech_state': {
+        const owner = defaultLifecycleCoordinator.getSnapshot();
+        if (owner.paused || owner.micOwner !== 'browser_live_audio' ||
+            typeof body.leaseId !== 'string' || body.leaseId !== issuedBrowserLease || body.leaseId !== owner.micLeaseId) {
+          res.status(409).json({ error: 'The voice session lease is no longer active.' });
+          return;
+        }
         const speaking = Boolean(body.speaking);
         const snap = defaultLifecycleCoordinator.setSpeechState(speaking);
         await defaultCompanionClient.sendLifecycleCommand('speech_state', {
@@ -2493,9 +2504,6 @@ async function startServer() {
     ) {
       patch.voiceName = body.voiceName;
     }
-    if (typeof body.localSpeechSynthesis === 'boolean') {
-      patch.localSpeechSynthesis = body.localSpeechSynthesis;
-    }
     if (typeof body.includeMemoryContext === 'boolean') {
       patch.includeMemoryContext = body.includeMemoryContext;
     }
@@ -2632,47 +2640,52 @@ async function startServer() {
         return;
       }
       const lease = url.searchParams.get('micLeaseId');
-      if (lease && (lease !== issuedBrowserLease || lease !== defaultLifecycleCoordinator.getSnapshot().micLeaseId ||
-          activeVoiceSocket?.lease === lease)) {
+      if (!lease || lease !== issuedBrowserLease || lease !== defaultLifecycleCoordinator.getSnapshot().micLeaseId ||
+          activeVoiceSocket !== null) {
         socket.destroy();
         return;
       }
       wss.handleUpgrade(request, socket, head, async (ws) => {
         voiceSockets.add(ws);
         ws.once('close', () => voiceSockets.delete(ws));
-        if (lease) {
-          activeVoiceSocket?.socket.close(1000, 'Microphone lease changed.');
-          activeVoiceSocket = { socket: ws, lease };
-          ws.once('close', () => {
-            if (activeVoiceSocket?.socket !== ws) return;
-            activeVoiceSocket = null;
-            // Give a normal client teardown time to report its specific standby reason.
-            setTimeout(() => {
-              if (activeVoiceSocket?.lease === lease || defaultLifecycleCoordinator.getSnapshot().micLeaseId !== lease) return;
-              const standby = defaultLifecycleCoordinator.enterStandby('manual', 'Voice socket closed.');
-              traceMic('mic_socket_closed', standby.micOwner);
-              void defaultCompanionClient.sendLifecycleCommand('standby', {
-                handBackMic: standby.micOwner === 'companion_wake_word',
-              });
-            }, 500).unref();
-          });
-        }
-        if (url.pathname === '/ws/live') {
-          const settings = await getSettings();
-          const [memories, tasks] = await Promise.all([
-            settings.includeMemoryContext ? listMemories() : Promise.resolve([]),
-            listTasks(),
-          ]);
-          if (isDisabled() || ws.readyState !== ws.OPEN) return;
-          const sessionId = normalizeSessionId(url.searchParams.get('sessionId'));
-          void handleLiveVoiceSocket(ws, {
-            sessionId,
-            voiceName: settings.voiceName,
-            memories,
-            tasks,
-          });
-        } else {
-          void handleLiveTranscribeSocket(ws);
+        activeVoiceSocket = { socket: ws, lease };
+        ws.once('close', () => {
+          if (activeVoiceSocket?.socket !== ws) return;
+          activeVoiceSocket = null;
+          // Give the owner time to report its more specific standby reason.
+          setTimeout(() => {
+            if (activeVoiceSocket || defaultLifecycleCoordinator.getSnapshot().micLeaseId !== lease) return;
+            const standby = defaultLifecycleCoordinator.enterStandby('manual', 'Voice socket closed.');
+            traceMic('mic_socket_closed', standby.micOwner);
+            void defaultCompanionClient.sendLifecycleCommand('standby', {
+              handBackMic: standby.micOwner === 'companion_wake_word',
+            });
+          }, 500).unref();
+        });
+        try {
+          if (url.pathname === '/ws/live') {
+            const settings = await getSettings();
+            const [memories, tasks] = await Promise.all([
+              settings.includeMemoryContext ? listMemories() : Promise.resolve([]),
+              listTasks(),
+            ]);
+            if (isDisabled() || ws.readyState !== ws.OPEN) return;
+            const sessionId = normalizeSessionId(url.searchParams.get('sessionId'));
+            await handleLiveVoiceSocket(ws, {
+              sessionId,
+              voiceName: settings.voiceName,
+              memories,
+              tasks,
+            });
+          } else {
+            await handleLiveTranscribeSocket(ws);
+          }
+        } catch (error) {
+          console.warn('Voice session initialization failed', error instanceof Error ? error.name : 'UnknownError');
+          if (ws.readyState === ws.OPEN) {
+            ws.send(JSON.stringify({ type: 'error', code: 'VOICE_START_FAILED', message: 'OPHION could not start the Gemini voice session.' }));
+            ws.close(1011, 'VOICE_START_FAILED');
+          }
         }
       });
     } else {

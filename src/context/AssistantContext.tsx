@@ -45,13 +45,11 @@ import {
 } from '../types/assistant';
 import { canTransition, STATE_PROFILES } from '../state/assistantMachine';
 import {
-  cancelBrowserSynthesis,
   float32ToPcm16Base64,
   GaplessPcmPlayer,
   createAudioTrace,
   playActivationChime,
   playStandbyChime,
-  speakWithBrowserSynthesis,
 } from '../audio/liveAudioSession';
 
 interface AssistantContextValue {
@@ -425,11 +423,6 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
       if (next !== AssistantState.ERROR) {
         setLastError(null);
       }
-      if (next === AssistantState.SPEAKING && current !== AssistantState.SPEAKING) {
-        void postLifecycleCommand('speech_state', { speaking: true });
-      } else if (current === AssistantState.SPEAKING && next !== AssistantState.SPEAKING) {
-        void postLifecycleCommand('speech_state', { speaking: false });
-      }
       setStateHistory((prev) => [
         {
           from: current,
@@ -440,7 +433,7 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
         ...prev.slice(0, 24),
       ]);
     },
-    [postLifecycleCommand],
+    [],
   );
 
   const refreshMemories = useCallback(async () => {
@@ -1269,7 +1262,6 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
       setLifecycleSnapshot(snapshot);
       if (!snapshot.paused) return;
       activeAbortRef.current?.abort();
-      cancelBrowserSynthesis();
       if (micStreamRef.current || micOpeningRef.current || wsRef.current || playerRef.current) {
         stopMicrophoneRef.current?.('manual');
       }
@@ -1308,20 +1300,16 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
         if (disabledRef.current) return;
 
         if (item.type === 'wake_word_detected') {
-          if (settingsRef.current.activationChimeEnabled) {
-            playActivationChime();
-          }
           if (!micStreamRef.current && !micOpeningRef.current && (nativeOrb || !settingsRef.current.micMuted)) {
+            if (settingsRef.current.activationChimeEnabled) playActivationChime();
             void startMicrophoneRef.current?.();
           }
         } else if (
           item.type === 'tray_action' &&
           item.metadata?.action === 'activate'
         ) {
-          if (settingsRef.current.activationChimeEnabled) {
-            playActivationChime();
-          }
           if (!micStreamRef.current && !micOpeningRef.current) {
+            if (settingsRef.current.activationChimeEnabled) playActivationChime();
             void startMicrophoneRef.current?.();
           }
         } else if (
@@ -2031,7 +2019,6 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
     return () => {
       activeAbortRef.current?.abort();
       stopMicrophone();
-      cancelBrowserSynthesis();
     };
   }, [stopMicrophone]);
 
@@ -2040,7 +2027,6 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
       activeAbortRef.current.abort();
       activeAbortRef.current = null;
     }
-    cancelBrowserSynthesis();
     audioOutputLevelRef.current = 0;
     setIsStreaming(false);
     setStreamingEntryId(null);
@@ -2050,9 +2036,8 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
   const sendTextPrompt = useCallback(
     async (rawText: string) => {
       const prompt = rawText.trim();
-      if (!prompt) return;
+      if (!prompt || disabledRef.current) return;
 
-      cancelBrowserSynthesis();
 
       if (isNaturalSleepCommand(prompt)) {
         if (settingsRef.current.activationChimeEnabled) {
@@ -2086,7 +2071,7 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
         micActive &&
         wsRef.current &&
         wsRef.current.readyState === WebSocket.OPEN &&
-        settingsRef.current.voiceMode === 'live-voice'
+        new URL(wsRef.current.url).pathname === '/ws/live'
       ) {
         setTranscript((prev) => [
           ...prev,
@@ -2200,6 +2185,7 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
         let buffer = '';
 
         const handleSseBlock = (block: string) => {
+          if (abortController.signal.aborted || activeAbortRef.current !== abortController || disabledRef.current) return;
           const lines = block.split('\n');
           let eventName = 'message';
           const dataLines: string[] = [];
@@ -2232,7 +2218,7 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
             if (stage === 'executing_tools') {
               transitionTo(AssistantState.EXECUTING, detail, true);
             } else if (stage === 'streaming') {
-              transitionTo(AssistantState.SPEAKING, detail, true);
+              transitionTo(AssistantState.THINKING, detail, true);
             } else {
               transitionTo(AssistantState.THINKING, detail, true);
             }
@@ -2351,35 +2337,7 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
         void refreshDocuments();
         void refreshAgentRuns();
 
-        if (settingsRef.current.localSpeechSynthesis) {
-          const started = speakWithBrowserSynthesis(finalText, {
-            onStart: () => {
-              audioOutputLevelRef.current = 0.55;
-              transitionTo(
-                AssistantState.SPEAKING,
-                'Synthesizing local speech',
-                true,
-              );
-            },
-            onEnd: () => {
-              audioOutputLevelRef.current = 0;
-              transitionTo(AssistantState.STANDBY, 'Response complete', true);
-            },
-            onError: () => {
-              audioOutputLevelRef.current = 0;
-              transitionTo(AssistantState.STANDBY, 'Speech synthesis ended', true);
-            },
-          });
-          if (!started) {
-            transitionTo(AssistantState.STANDBY, 'Response delivered', true);
-          }
-        } else {
-          window.setTimeout(() => {
-            if (stateRef.current === AssistantState.SPEAKING && !micActive) {
-              transitionTo(AssistantState.STANDBY, 'Awaiting next directive', true);
-            }
-          }, 700);
-        }
+        if (!micLeaseIdRef.current) transitionTo(AssistantState.STANDBY, 'Response delivered', true);
       } catch (err) {
         audioOutputLevelRef.current = 0;
         const isAbort =
@@ -2524,12 +2482,12 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
       return;
     }
 
+    activeAbortRef.current?.abort();
     const attempt = ++micAttemptRef.current;
     const diagnostics = createAudioTrace(nativeOrb ? 'electron' : 'dashboard');
     audioTraceRef.current = diagnostics;
     micOpeningRef.current = true;
     setMicOpening(true);
-    cancelBrowserSynthesis();
 
     if (nativeOrb) {
       const [configured, currentSettings] = await Promise.all([
@@ -2626,8 +2584,10 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
                 detail: 'Active microphone audio track ended unexpectedly.',
               }),
             });
-            setLastError('Microphone disconnected during active voice session.');
             stopMicrophone('mic_lost');
+            const message = 'Microphone disconnected during the active voice session.';
+            transitionTo(AssistantState.ERROR, message, true);
+            setLastError(message);
           }
         };
       }
@@ -2639,6 +2599,12 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
       if (attempt !== micAttemptRef.current) return;
       diagnostics.trace('mic_worklet_ready');
       const device = stream.getAudioTracks()[0]?.getSettings();
+      let speaking = false;
+      const setSpeaking = (value: boolean) => {
+        if (speaking === value || micLeaseIdRef.current !== leaseId) return;
+        speaking = value;
+        void postLifecycleCommand('speech_state', { speaking: value, leaseId });
+      };
 
       const player = new GaplessPcmPlayer(
         (level) => {
@@ -2646,6 +2612,7 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
         },
         () => {
           if (playerRef.current !== player || !micStreamRef.current) return;
+          setSpeaking(false);
           if (stateRef.current === AssistantState.SPEAKING) {
             transitionTo(AssistantState.LISTENING, 'Listening for follow-up', true);
           }
@@ -2662,14 +2629,24 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
       const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
       let upstreamReady = false;
+      let discardedThrough = 0;
+      let completedThrough = 0;
       let captureSequence = 0;
       const preReadyAudio: string[] = [];
+      const providerStartup = window.setTimeout(() => {
+        if (ws !== wsRef.current || upstreamReady) return;
+        const message = 'Gemini did not finish opening the voice session. Activate OPHION again to retry.';
+        diagnostics.trace('provider_ready_timeout');
+        stopMicrophone('manual');
+        transitionTo(AssistantState.ERROR, message, true);
+        setLastError(message);
+      }, 15_000);
       scheduleInactivityTimeout();
       liveOutputBufferRef.current = '';
       liveInputBufferRef.current = '';
 
       ws.onmessage = (event) => {
-        if (ws !== wsRef.current) return;
+        if (ws !== wsRef.current || attempt !== micAttemptRef.current || disabledRef.current) return;
         try {
           const msg = JSON.parse(event.data as string) as {
             type?: string;
@@ -2680,14 +2657,18 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
             turn?: number;
             sequence?: number;
             sampleRate?: number;
+            voiceName?: string;
           };
 
           if (msg.type === 'ready') {
+            if (upstreamReady) return;
             upstreamReady = true;
+            window.clearTimeout(providerStartup);
             if (msg.diagnostics) diagnostics.enable();
             for (const audio of preReadyAudio) ws.send(JSON.stringify({ audio }));
             if (preReadyAudio.length) diagnostics.trace('startup_pcm_flushed', { frames: preReadyAudio.length });
             preReadyAudio.length = 0;
+            diagnostics.trace('speech_engine_ready', { engine: mode === 'live-voice' ? 'gemini-live-pcm' : 'gemini-transcription', voice: msg.voiceName ?? '' });
             diagnostics.trace('mic_acquired', {
               captureSampleRate: inputCtx.sampleRate,
               deviceSampleRate: device?.sampleRate ?? 0,
@@ -2707,8 +2688,10 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
               true,
             );
           } else if (msg.type === 'audio' && msg.data) {
+            if (!upstreamReady || (msg.turn ?? 1) <= Math.max(discardedThrough, completedThrough)) return;
             diagnostics.trace('chunk_arrived', { turn: msg.turn ?? 0, sequence: msg.sequence ?? 0, chars: msg.data.length });
             clearInactivityTimer();
+            setSpeaking(true);
             if (stateRef.current !== AssistantState.SPEAKING) {
               transitionTo(
                 AssistantState.SPEAKING,
@@ -2717,9 +2700,19 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
               );
             }
             void player.enqueueBase64Pcm(msg.data, msg.turn, msg.sequence, msg.sampleRate)
-              .catch(() => diagnostics.trace('playback_error', { turn: msg.turn ?? 0, sequence: msg.sequence ?? 0 }));
+              .catch(() => {
+                if (ws !== wsRef.current) return;
+                diagnostics.trace('playback_error', { turn: msg.turn ?? 0, sequence: msg.sequence ?? 0 });
+                const message = 'Windows audio playback failed during Gemini Live.';
+                stopMicrophone('manual');
+                transitionTo(AssistantState.ERROR, message, true);
+                setLastError(message);
+              });
           } else if (msg.type === 'inputActivity') {
             scheduleInactivityTimeout();
+            if ((msg as { activity?: string }).activity === 'end' && !player.isPlaying()) {
+              transitionTo(AssistantState.THINKING, 'Waiting for Gemini Live', true);
+            }
           } else if (msg.type === 'inputTranscript' && msg.text) {
             scheduleInactivityTimeout();
             liveInputBufferRef.current += msg.text;
@@ -2735,6 +2728,7 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
               }
             }
           } else if (msg.type === 'outputTranscript' && msg.text) {
+            if ((msg.turn ?? 1) <= Math.max(discardedThrough, completedThrough)) return;
             liveOutputBufferRef.current += msg.text;
           } else if (msg.type === 'interimTranscript' && msg.text) {
             scheduleInactivityTimeout();
@@ -2757,6 +2751,9 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
             }
             scheduleInactivityTimeout();
           } else if (msg.type === 'turnComplete') {
+            const turn = msg.turn ?? 1;
+            if (turn <= completedThrough) return;
+            completedThrough = turn;
             const userSaid = liveInputBufferRef.current.trim();
             const assistantSaid = liveOutputBufferRef.current.trim();
             liveInputBufferRef.current = '';
@@ -2793,7 +2790,11 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
               stopMicrophone('manual');
               return;
             }
-            if (!hasPlayback) scheduleInactivityTimeout();
+            if (!hasPlayback) {
+              setSpeaking(false);
+              scheduleInactivityTimeout();
+              transitionTo(AssistantState.LISTENING, 'Listening for follow-up', true);
+            }
             void refreshMemories();
             void refreshMemoryMetrics();
           } else if (msg.type === 'toolCall') {
@@ -2813,21 +2814,26 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
             const runObj = (msg as { run?: AgentExecutionRunSummary }).run;
             if (runObj) upsertLocalRun(runObj);
           } else if (msg.type === 'interrupted') {
-            const applied = player.stopTurn(msg.turn ?? 1);
+            const turn = msg.turn ?? 1;
+            if (turn <= discardedThrough) return;
+            discardedThrough = turn;
+            if (turn > completedThrough) liveOutputBufferRef.current = '';
+            const applied = player.stopTurn(turn);
             diagnostics.trace('interrupted', { turn: msg.turn ?? 0, stoppedPlayback: applied });
             if (!player.isPlaying()) {
+              setSpeaking(false);
               scheduleInactivityTimeout();
               transitionTo(AssistantState.LISTENING, 'Voice output interrupted', true);
             }
           } else if (msg.type === 'error') {
             const errMsg = msg.message || 'Live WebSocket connection error.';
-            setLastError(errMsg);
             setTranscript((prev) => [
               ...prev,
               makeEntry('system', errMsg, AssistantState.ERROR, { source: mode }),
             ]);
             stopMicrophone('manual');
             transitionTo(AssistantState.ERROR, errMsg, true);
+            setLastError(errMsg);
           }
         } catch {
           // Ignore malformed packet
@@ -2837,15 +2843,25 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
       ws.onerror = () => {
         if (ws !== wsRef.current) return;
         const msg = 'WebSocket connection error while streaming audio.';
-        setLastError(msg);
         stopMicrophone('manual');
         transitionTo(AssistantState.ERROR, msg, true);
+        setLastError(msg);
       };
 
-      ws.onclose = () => {
-        if (ws === wsRef.current && micStreamRef.current) {
-          stopMicrophone('manual');
-        }
+      ws.onclose = (event) => {
+        window.clearTimeout(providerStartup);
+        if (ws !== wsRef.current) return;
+        stopMicrophone('manual');
+        if (event.reason === 'OPHION_STANDBY') return;
+        void fetch('/api/lifecycle/status', { signal: AbortSignal.timeout(2500) })
+          .then(async (response) => response.ok ? (await response.json()).lifecycle as LifecycleSnapshot : null)
+          .catch(() => null)
+          .then((snapshot) => {
+            if (micAttemptRef.current !== attempt + 1 || disabledRef.current || snapshot?.paused) return;
+            const message = 'The Gemini voice connection closed. Activate OPHION again to reconnect.';
+            transitionTo(AssistantState.ERROR, message, true);
+            setLastError(message);
+          });
       };
 
       const source = inputCtx.createMediaStreamSource(stream);
@@ -2876,17 +2892,16 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
     } catch (err) {
       if (attempt !== micAttemptRef.current) return;
       diagnostics.trace('mic_start_error', { error: err instanceof Error ? err.name : 'unknown' });
-      const msg =
-        err instanceof Error
-          ? err.message
-          : 'Microphone permission denied or unavailable.';
-      setLastError(msg);
+      const msg = err instanceof DOMException && ['NotAllowedError', 'NotReadableError', 'NotFoundError'].includes(err.name)
+        ? `The Windows microphone could not be opened (${err.name}). ${err.message}`
+        : err instanceof Error ? err.message : 'The Windows microphone is unavailable.';
       setTranscript((prev) => [
         ...prev,
         makeEntry('system', msg, AssistantState.ERROR, { source: mode }),
       ]);
       stopMicrophone('mic_lost');
       transitionTo(AssistantState.ERROR, msg, true);
+      setLastError(msg);
     } finally {
       window.clearTimeout(deviceTimeout);
       if (attempt === micAttemptRef.current && !wsRef.current) {
