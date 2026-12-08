@@ -368,6 +368,7 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
       const hash = window.location.hash.replace('#', '').toLowerCase();
       if (
         hash === 'core' ||
+        hash === 'commands' ||
         hash === 'memory' ||
         hash === 'tasks' ||
         hash === 'skills' ||
@@ -2658,6 +2659,7 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
             sequence?: number;
             sampleRate?: number;
             voiceName?: string;
+            textOnly?: boolean;
           };
 
           if (msg.type === 'ready') {
@@ -2785,6 +2787,13 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
               stopMicrophone('sleep_command');
               return;
             }
+            if (msg.textOnly && assistantSaid) {
+              const notice = `Gemini returned text without audio. ${assistantSaid.slice(0, 180)}`;
+              stopMicrophone('manual');
+              transitionTo(AssistantState.ERROR, notice, true);
+              setLastError(notice);
+              return;
+            }
             const hasPlayback = player.finishTurn(msg.turn ?? 1) || player.isPlaying();
             if (!hasPlayback && !settingsRef.current.continuousFollowUp) {
               stopMicrophone('manual');
@@ -2827,8 +2836,12 @@ export function AssistantProvider({ children, nativeOrb = false }: { children: R
             }
           } else if (msg.type === 'error') {
             const errMsg = msg.message || 'Live WebSocket connection error.';
+            const userSaid = liveInputBufferRef.current.trim();
+            const partialReply = liveOutputBufferRef.current.trim();
             setTranscript((prev) => [
               ...prev,
+              ...(userSaid ? [makeEntry('user', userSaid, AssistantState.LISTENING, { source: mode })] : []),
+              ...(partialReply ? [makeEntry('assistant', partialReply, AssistantState.SPEAKING, { source: mode })] : []),
               makeEntry('system', errMsg, AssistantState.ERROR, { source: mode }),
             ]);
             stopMicrophone('manual');

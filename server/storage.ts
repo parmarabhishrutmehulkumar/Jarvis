@@ -95,6 +95,7 @@ export interface StoredSettings {
 }
 
 interface StoreSchema {
+  commandCenter: import('./commands/types.ts').CommandCenterState;
   memories: StoredMemory[];
   tasks: StoredTask[];
   notes: StoredNote[];
@@ -113,6 +114,7 @@ const DATA_DIR = path.resolve(process.env.PROJECT_X_DATA_DIR ?? 'data');
 const STORE_PATH = path.join(DATA_DIR, 'project-x-store.json');
 
 const DEFAULT_STORE: StoreSchema = {
+  commandCenter: { routines: [], reminders: [], usage: [], dailyCapUsd: 0 },
   memories: [],
   tasks: [],
   notes: [],
@@ -341,6 +343,12 @@ async function ensureStore(): Promise<StoreSchema> {
     const raw = await fs.readFile(STORE_PATH, 'utf-8');
     const parsed = JSON.parse(raw) as Partial<StoreSchema>;
     return {
+      commandCenter: {
+        routines: Array.isArray(parsed.commandCenter?.routines) ? parsed.commandCenter.routines : [],
+        reminders: Array.isArray(parsed.commandCenter?.reminders) ? parsed.commandCenter.reminders : [],
+        usage: Array.isArray(parsed.commandCenter?.usage) ? parsed.commandCenter.usage : [],
+        dailyCapUsd: typeof parsed.commandCenter?.dailyCapUsd === 'number' ? parsed.commandCenter.dailyCapUsd : 0,
+      },
       memories: Array.isArray(parsed.memories)
         ? parsed.memories.map((m) => hydrateMemoryRecord(m))
         : [],
@@ -539,6 +547,14 @@ export async function deleteTask(id: string): Promise<boolean> {
   store.tasks = next;
   return true;
   });
+}
+
+export async function getCommandCenter(): Promise<StoreSchema['commandCenter']> {
+  return (await ensureStore()).commandCenter;
+}
+
+export function updateCommandCenter<T>(update: (state: StoreSchema['commandCenter']) => T): Promise<T> {
+  return mutateStore((store) => update(store.commandCenter));
 }
 
 export async function getSettings(): Promise<StoredSettings> {

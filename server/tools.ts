@@ -54,6 +54,7 @@ export async function executeServerTool(
       initiator: options?.initiator ?? 'gateway_tool',
       signal: options?.signal,
       approvalGranted: options?.approvalGranted,
+      userRequest: options?.userRequest,
     },
   );
   return {

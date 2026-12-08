@@ -3,6 +3,8 @@ import express from 'express';
 import http from 'node:http';
 import path from 'node:path';
 import { WebSocketServer } from 'ws';
+import { commandCenterRouter } from './server/commands/routes.ts';
+import { claimDueReminders, CommandInputError, recordCompletedTextUsage, runInstantCommand, textBudgetReached } from './server/commands/center.ts';
 import {
   createNote,
   createTask,
@@ -31,6 +33,7 @@ import {
 import {
   approveAgentRun,
   cancelAgentRun,
+  clearActiveFileEvidence,
   rejectAgentRun,
   resumeAgentRunFromCheckpoint,
   resumeObjectiveWithApprovedSkill,
@@ -143,17 +146,18 @@ async function startServer() {
   const desktopToken = process.env.PROJECT_X_DESKTOP_TOKEN;
   const host = process.env.PROJECT_X_BIND_HOST ?? '127.0.0.1';
   const localHosts = new Set([`127.0.0.1:${PORT}`, `localhost:${PORT}`, `[::1]:${PORT}`]);
-  const isTrustedLocalRequest = (request: http.IncomingMessage) => {
+  const allowedHosts = new Set([...localHosts, ...(process.env.PROJECT_X_ALLOWED_HOSTS ?? '').split(',')
+    .map((name) => name.trim().toLowerCase()).filter((name) => /^(?:[a-z0-9.-]+|\[[0-9a-f:]+\])(?::\d{1,5})?$/i.test(name))]);
+  const matchesRequest = (request: http.IncomingMessage, hosts: Set<string>) => {
     const requestHost = request.headers.host ?? '';
-    return localHosts.has(requestHost) &&
+    return hosts.has(requestHost.toLowerCase()) &&
       (!request.headers.origin || request.headers.origin === `http://${requestHost}`);
   };
-  if (host === '127.0.0.1') {
-    app.use((req, res, next) => {
-      if (isTrustedLocalRequest(req)) next();
-      else res.sendStatus(403);
-    });
-  }
+  const isTrustedLocalRequest = (request: http.IncomingMessage) => matchesRequest(request, localHosts);
+  app.use((req, res, next) => {
+    if (matchesRequest(req, allowedHosts)) next();
+    else res.sendStatus(403);
+  });
   app.use(express.json({ limit: '16mb' }));
   await syncApprovedSkillsToRegistry(defaultCapabilityRegistry);
 
@@ -206,6 +210,9 @@ async function startServer() {
     else next();
   };
   app.use('/api/assistant', requireEnabled);
+  const isLocalCommandRequest = (req: express.Request) => isTrustedLocalRequest(req) &&
+    ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress ?? '');
+  app.use('/api/command-center', commandCenterRouter({ trusted: isLocalCommandRequest, enabled: () => !isDisabled() }));
   app.post(['/api/agent/runs/:id/approve', '/api/agent/runs/:id/rollback',
     '/api/agent/runs/:id/resume', '/api/agent/runs/:id/resume-with-skill'], requireEnabled);
 
@@ -516,6 +523,29 @@ async function startServer() {
     });
 
     try {
+      if (enableTools && isLocalCommandRequest(req) && req.get('Origin') === `http://${req.get('Host')}`) {
+        const local = await runInstantCommand(prompt, {
+          sessionId, signal: abortController.signal, enabled: () => !isDisabled(),
+          callbacks: {
+            onRunUpdate: (run) => writeSseEvent(res, 'agent_run', { run }),
+            onApprovalRequired: (run) => writeSseEvent(res, 'approval_required', { run }),
+            onToolCall: (event) => writeSseEvent(res, 'tool_call', event),
+            onToolResult: (event) => writeSseEvent(res, 'tool_result', event),
+          },
+        });
+        if (local) {
+          writeSseEvent(res, 'delta', { text: local.message });
+          writeSseEvent(res, 'done', { model: 'local-windows-control', finishReason: local.run?.state ?? 'COMPLETED' });
+          res.end();
+          return;
+        }
+      }
+      if (await textBudgetReached()) {
+        writeSseEvent(res, 'error', { message: 'The estimated daily text limit has been reached. Local commands remain available.',
+          code: 'TEXT_BUDGET_REACHED', statusCode: 429, retryable: false });
+        res.end();
+        return;
+      }
       const result = await executeGatewayStream({
         sessionId,
         prompt,
@@ -548,6 +578,8 @@ async function startServer() {
           onDelta: (text) => writeSseEvent(res, 'delta', { text }),
         },
       });
+      await recordCompletedTextUsage(result.model, result.usage.promptTokens, result.usage.completionTokens)
+        .catch(() => console.warn('Could not save Command Center text usage.'));
 
       writeSseEvent(res, 'done', {
         provider: result.provider,
@@ -568,7 +600,7 @@ async function startServer() {
       const statusCode =
         typeof (err as { statusCode?: unknown }).statusCode === 'number'
           ? (err as { statusCode: number }).statusCode
-          : 500;
+            : err instanceof CommandInputError ? 400 : 500;
       const code =
         typeof (err as { code?: unknown }).code === 'string'
           ? (err as { code: string }).code
@@ -1289,6 +1321,58 @@ async function startServer() {
     }
   });
 
+  app.get('/api/companion/filesystem', async (req, res) => {
+    if (!isTrustedLocalRequest(req)) return res.sendStatus(403);
+    try {
+      res.json(await defaultCompanionClient.getFilesystemStatus());
+    } catch {
+      res.status(503).json({ error: 'The Windows filesystem catalog is unavailable.' });
+    }
+  });
+
+  app.post('/api/companion/filesystem/exclusions', async (req, res) => {
+    if (!isTrustedLocalRequest(req) || req.get('Origin') !== `http://${req.get('Host')}`) return res.sendStatus(403);
+    const { path, excluded } = req.body ?? {};
+    if (typeof path !== 'string' || !path.trim() || path.length > 32760 || typeof excluded !== 'boolean') {
+      return res.status(400).json({ error: 'Select a valid filesystem exclusion.' });
+    }
+    try {
+      const result = await defaultCompanionClient.changeFilesystemExclusion(path, excluded);
+      clearActiveFileEvidence();
+      for (const socket of voiceSockets) socket.close(1000, 'OPHION_STANDBY');
+      res.json(result);
+    } catch {
+      res.status(502).json({ error: 'Could not update the filesystem exclusion.' });
+    }
+  });
+
+  app.post('/api/companion/filesystem/search', requireEnabled, async (req, res) => {
+    if (!isTrustedLocalRequest(req) || req.get('Origin') !== `http://${req.get('Host')}`) return res.sendStatus(403);
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) return res.sendStatus(400);
+    const controller = new AbortController();
+    res.once('close', () => { if (!res.writableEnded) controller.abort(); });
+    const outcome = await defaultCapabilityRegistry.executeWithGovernance('win_search_files', req.body, {
+      sessionId: `filesystem-ui-${crypto.randomUUID()}`, initiator: 'direct_user', signal: controller.signal,
+    });
+    if (controller.signal.aborted) return;
+    return res.status(outcome.outcome.ok ? 200 : 400).json({
+      ...outcome.outcome.data, error: outcome.outcome.ok ? undefined : outcome.outcome.summary,
+    });
+  });
+
+  app.post('/api/companion/filesystem/:scope', async (req, res) => {
+    if (!isTrustedLocalRequest(req) || req.get('Origin') !== `http://${req.get('Host')}`) return res.sendStatus(403);
+    const { action } = req.body ?? {};
+    if (!/^[a-z0-9_]{1,64}$/.test(req.params.scope) || !['pause', 'resume', 'cancel', 'refresh', 'clear'].includes(action)) {
+      return res.status(400).json({ error: 'Select a valid indexing action.' });
+    }
+    try {
+      res.json(await defaultCompanionClient.controlFilesystem(req.params.scope, action));
+    } catch {
+      res.status(502).json({ error: 'Could not update the filesystem catalog.' });
+    }
+  });
+
   app.put('/api/companion/permission-presets/:preset', async (req, res) => {
     if (!['desktop', 'file_read', 'file_create'].includes(req.params.preset) || typeof req.body?.enabled !== 'boolean') {
       res.status(400).json({ error: 'Select a valid Windows permission preset.' });
@@ -1303,7 +1387,7 @@ async function startServer() {
 
   app.post('/api/companion/folder-access', async (req, res) => {
     const { path, access } = req.body ?? {};
-    if (typeof path !== 'string' || !path.trim() || path.length > 260 || !['read', 'read_write'].includes(access)) {
+    if (typeof path !== 'string' || !path.trim() || path.length > 32760 || !['read', 'read_write'].includes(access)) {
       res.status(400).json({ error: 'Enter a folder or drive path and select an access level.' });
       return;
     }
@@ -1320,7 +1404,10 @@ async function startServer() {
       return;
     }
     try {
-      res.json(await defaultCompanionClient.revokeFolderAccess(req.params.id));
+      const result = await defaultCompanionClient.revokeFolderAccess(req.params.id);
+      clearActiveFileEvidence();
+      for (const socket of voiceSockets) socket.close(1000, 'OPHION_STANDBY');
+      res.json(result);
     } catch (err) {
       res.status(502).json({ error: err instanceof Error ? err.message : 'Cannot revoke Windows folder access.' });
     }
@@ -2628,7 +2715,7 @@ async function startServer() {
   const wss = new WebSocketServer({ noServer: true });
 
   server.on('upgrade', (request, socket, head) => {
-    if ((host === '127.0.0.1' && !isTrustedLocalRequest(request)) ||
+    if (!matchesRequest(request, allowedHosts) ||
         (desktopToken && request.headers['x-project-x-desktop'] !== desktopToken)) {
       socket.destroy();
       return;
@@ -2711,15 +2798,33 @@ async function startServer() {
     });
   }
 
+  let reminderTickRunning = false;
+  const deliverReminders = async () => {
+    if (reminderTickRunning || !process.send || !process.connected || isDisabled()) return;
+    reminderTickRunning = true;
+    try {
+      if (!(await getSettings()).lifecycleNotifications) return;
+      const due = await claimDueReminders();
+      if (due.length && process.connected) process.send?.({ type: 'command-reminders-due', count: due.length }, () => {});
+    } catch {
+      console.warn('Could not check for due reminders.');
+    } finally {
+      reminderTickRunning = false;
+    }
+  };
+  const reminderTimer = setInterval(() => void deliverReminders(), 5000);
+  reminderTimer.unref();
   server.listen(PORT, host, () => {
     console.log(`OPHION server listening on http://${host}:${PORT}`);
     defaultCompanionClient.startMonitor(desktopToken ? 5000 : undefined);
+    void deliverReminders();
   });
 
   let shuttingDown = false;
   const shutdown = async (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
+    clearInterval(reminderTimer);
     console.log(`[lifecycle] Received ${signal}; performing graceful shutdown...`);
     unsubscribeCompanionLifecycle();
     defaultLifecycleCoordinator.dispose();

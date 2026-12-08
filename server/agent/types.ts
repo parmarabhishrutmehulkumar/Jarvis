@@ -92,6 +92,7 @@ export interface CapabilityVerificationResult {
 }
 
 export interface CapabilityExecutionContext {
+  userRequest?: string;
   localProcessingOnly?: boolean;
   sessionId: string;
   runId?: string;

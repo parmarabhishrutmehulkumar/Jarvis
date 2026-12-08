@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import zipfile
 import subprocess
 import sys
 import uuid
@@ -17,8 +18,9 @@ from threading import RLock
 from typing import Any, Dict, List, Optional
 
 from ..audit_db import AuditDatabase
-from ..security import BLOCKED_EXEC_EXTENSIONS, SecurityError, SecurityKernel, require_active_execution
+from ..security import SAFE_SHELL_OPEN_EXTENSIONS, SecurityError, SecurityKernel, require_active_execution
 from .search import handle_search_files
+from .file_objects import scoped_object
 
 try:
     import docx as python_docx  # type: ignore
@@ -68,9 +70,25 @@ def _file_stamp(path: Path) -> dict[str, Any] | None:
     return {**identity, 'sha256': digest}
 
 
+def _checked_item(args, security, path, **options):
+    item = scoped_object(security, path, **options)
+    if args.get("_expected_identity") and (item.identity != args["_expected_identity"]
+                                           or item.scope != args["_expected_scope"]):
+        raise SecurityError("FILE_REFERENCE_STALE", "The selected file changed. Search again before acting.", 409)
+    if args.get("_expected_content") and (item.info.st_size, item.info.st_mtime_ns) != args["_expected_content"]:
+        raise SecurityError("FILE_REFERENCE_STALE", "The selected document content changed.", 409)
+    return item
+
+
+def _check_opened_item(item, stream):
+    opened = os.fstat(stream.fileno())
+    if item.identity is None or (opened.st_dev, opened.st_ino) != item.identity[:2]:
+        raise SecurityError("FILE_IDENTITY_UNVERIFIED", "The opened file could not be matched to the selected object.", 409)
+
+
 async def handle_list_folder(args: Dict[str, Any], security: SecurityKernel) -> Dict[str, Any]:
     resolved_dir, root_key = security.resolve_confined_path(
-        args.get("path", "Desktop"),
+        args.get("path") or "Desktop",
         default_root_key="desktop",
         allow_executable_target=True,
     )
@@ -82,23 +100,30 @@ async def handle_list_folder(args: Dict[str, Any], security: SecurityKernel) -> 
         raise SecurityError("NOT_A_FOLDER", f"Path '{resolved_dir}' is not a directory.", 400)
 
     def _scan() -> Dict[str, Any]:
+        _checked_item(args, security, resolved_dir, require_local_data=True)
         entries: List[Dict[str, Any]] = []
+        visited = 0
+        partial = False
         with os.scandir(resolved_dir) as it:
             for item in it:
-                item_path = Path(item.path)
-                if security._is_reparse_point_or_symlink(item_path):
-                    continue
+                require_active_execution()
+                visited += 1
+                if visited > 20_000:
+                    partial = True
+                    break
                 try:
-                    stat_res = item.stat(follow_symlinks=False)
+                    child = scoped_object(security, item.path)
                     entries.append(
                         {
-                            "name": item.name,
-                            "kind": "folder" if item.is_dir(follow_symlinks=False) else "file",
-                            "sizeBytes": 0 if item.is_dir(follow_symlinks=False) else int(stat_res.st_size),
-                            "modifiedAt": int(stat_res.st_mtime * 1000),
+                            "name": child.path.name,
+                            "kind": "folder" if child.directory else "file",
+                            "sizeBytes": 0 if child.directory else child.info.st_size,
+                            "modifiedAt": int(child.info.st_mtime * 1000),
                         }
                     )
-                except OSError:
+                except SecurityError as exc:
+                    if exc.code not in {"SENSITIVE_FILE_BLOCKED", "REPARSE_BLOCKED"}:
+                        partial = True
                     continue
         entries.sort(key=lambda e: (0 if e["kind"] == "folder" else 1, e["name"].lower()))
         return {
@@ -106,6 +131,8 @@ async def handle_list_folder(args: Dict[str, Any], security: SecurityKernel) -> 
             "path": str(resolved_dir),
             "rootKey": root_key,
             "totalEntries": len(entries),
+            "partial": partial,
+            "truncated": len(entries) > limit,
             "entries": entries[:limit],
         }
 
@@ -177,8 +204,8 @@ async def handle_open_path(args: Dict[str, Any], security: SecurityKernel) -> Di
         raise SecurityError("PATH_NOT_FOUND", f"Target path '{resolved_target}' does not exist.", 404)
 
     is_dir = resolved_target.is_dir()
-    if not is_dir and resolved_target.suffix.lower() in BLOCKED_EXEC_EXTENSIONS:
-        raise SecurityError("EXECUTABLE_PATH_BLOCKED", "Opening executables or scripts directly is blocked.", 403)
+    if not is_dir and resolved_target.suffix.lower() not in SAFE_SHELL_OPEN_EXTENSIONS:
+        raise SecurityError("FILE_TYPE_OPEN_BLOCKED", "This file type is not approved for opening through Windows Shell.", 403)
 
     if sys.platform != "win32":
         raise SecurityError(
@@ -189,6 +216,9 @@ async def handle_open_path(args: Dict[str, Any], security: SecurityKernel) -> Di
 
     def _open() -> Dict[str, Any]:
         require_active_execution()
+        current = _checked_item(args, security, resolved_target, allow_executable=False, require_local_data=True)
+        if current.directory != is_dir:
+            raise SecurityError("FILE_REFERENCE_STALE", "The type of the selected object changed.", 409)
         pid = None
         if is_dir:
             proc = subprocess.Popen(["explorer.exe", str(resolved_target)], shell=False)
@@ -196,8 +226,9 @@ async def handle_open_path(args: Dict[str, Any], security: SecurityKernel) -> Di
         else:
             os.startfile(str(resolved_target))  # noqa: S606 - strictly confined & non-executable
         return {
-            "opened": True,
-            "verified": resolved_target.exists(),
+            "dispatched": True,
+            "verified": False,
+            "outcome": "dispatched",
             "kind": "folder" if is_dir else "file",
             "path": str(resolved_target),
             "rootKey": root_key,
@@ -217,13 +248,16 @@ async def handle_file_metadata(args: Dict[str, Any], security: SecurityKernel) -
         raise SecurityError("PATH_NOT_FOUND", f"Path '{target}' does not exist.", 404)
 
     def _inspect() -> Dict[str, Any]:
-        st = target.stat(follow_symlinks=False)
-        is_dir = target.is_dir()
+        item = _checked_item(args, security, target)
+        st = item.info
+        is_dir = item.directory
         sha256_hex: Optional[str] = None
-        if not is_dir and st.st_size <= 5_000_000:
+        if not is_dir and item.metadata()["availability"] == "available" and item.identity and st.st_size <= 5_000_000:
             h = hashlib.sha256()
             with target.open("rb") as fh:
+                _check_opened_item(item, fh)
                 for chunk in iter(lambda: fh.read(65536), b""):
+                    require_active_execution()
                     h.update(chunk)
             sha256_hex = h.hexdigest()
 
@@ -235,7 +269,9 @@ async def handle_file_metadata(args: Dict[str, Any], security: SecurityKernel) -
             "kind": "folder" if is_dir else "file",
             "extension": "" if is_dir else target.suffix.lower(),
             "sizeBytes": 0 if is_dir else int(st.st_size),
-            "createdAt": int(st.st_ctime * 1000),
+            "createdAt": item.metadata()["createdAt"],
+            "availability": item.metadata()["availability"],
+            "identityConfidence": item.metadata()["identityConfidence"],
             "modifiedAt": int(st.st_mtime * 1000),
             "sha256": sha256_hex,
         }
@@ -254,30 +290,36 @@ async def handle_read_document(args: Dict[str, Any], security: SecurityKernel) -
 
     security.validate_safe_file_read(target)
     max_chars = max(500, min(20000, int(args.get("maxChars", 8000))))
+    char_offset = args.get("charOffset") or 0
+    if target.suffix.lower() != ".pdf" and (args.get("startPage") or args.get("pageLimit")):
+        raise SecurityError("INVALID_ARGUMENTS", "Page ranges apply only to PDFs.", 400)
 
-    def _read_sync() -> Dict[str, Any]:
-        security.resolve_confined_path(str(target), allow_executable_target=True)
+    def extract(stream) -> Dict[str, Any]:
         suffix = target.suffix.lower()
         text = ""
         metadata: Dict[str, Any] = {}
+        partial = False
 
         if suffix == ".docx":
             if python_docx is None:
                 raise SecurityError("DEPENDENCY_MISSING", "python-docx is not installed to read .docx files.", 501)
-            doc = python_docx.Document(str(target))
+            doc = python_docx.Document(stream)
             paragraphs = [p.text for p in doc.paragraphs if p.text.strip()]
             text = "\n".join(paragraphs)
             metadata["paragraphCount"] = len(paragraphs)
+            partial = bool(doc.tables)
         elif suffix == ".xlsx":
             if openpyxl is None:
                 raise SecurityError("DEPENDENCY_MISSING", "openpyxl is not installed to read .xlsx spreadsheets.", 501)
-            wb = openpyxl.load_workbook(str(target), read_only=True, data_only=True)
+            wb = openpyxl.load_workbook(stream, read_only=True, data_only=True)
+            partial = len(wb.sheetnames) > 5
             lines: List[str] = []
             for sheet_name in wb.sheetnames[:5]:
                 ws = wb[sheet_name]
                 lines.append(f"[Sheet: {sheet_name}]")
                 for idx, row in enumerate(ws.iter_rows(values_only=True)):
                     if idx >= 80:
+                        partial = True
                         lines.append("... (truncated)")
                         break
                     row_vals = ["" if v is None else str(v) for v in row]
@@ -289,19 +331,37 @@ async def handle_read_document(args: Dict[str, Any], security: SecurityKernel) -
         elif suffix == ".pdf":
             if pypdf is None:
                 raise SecurityError("DEPENDENCY_MISSING", "pypdf is not installed to read .pdf documents.", 501)
-            reader = pypdf.PdfReader(str(target))
-            pages = [page.extract_text() or "" for page in reader.pages[:15]]
+            reader = pypdf.PdfReader(stream)
+            if reader.is_encrypted and not reader.decrypt(""):
+                raise SecurityError("DOCUMENT_ENCRYPTED", "The document is encrypted.", 400)
+            start_page = args.get("startPage") or 1
+            page_count = len(reader.pages)
+            if start_page > page_count:
+                raise SecurityError("INVALID_ARGUMENTS", "The starting page is outside the PDF.", 400)
+            end_page = min(page_count, start_page - 1 + (args.get("pageLimit") or 15))
+            pages = []
+            for index in range(start_page - 1, end_page):
+                require_active_execution()
+                pages.append(reader.pages[index].extract_text() or "")
             text = "\n\n".join(pages)
-            metadata["pageCount"] = len(reader.pages)
+            metadata.update(pageCount=page_count, startPage=start_page, endPage=end_page)
+            partial = end_page < page_count
+            if partial:
+                metadata["nextPage"] = end_page + 1
         else:
-            with target.open("rb") as stream:
-                raw_bytes = stream.read(300_000)
-            text = raw_bytes.decode("utf-8", errors="replace")
+            raw_bytes = stream.read(300_001)
+            partial = len(raw_bytes) > 300_000
+            text = raw_bytes[:300_000].decode("utf-8", errors="replace")
             if suffix == ".csv":
                 rows = list(csv.reader(io.StringIO(text)))
                 metadata["csvRows"] = len(rows)
 
-        redacted = SecurityKernel.redact_sensitive_text(text)[:max_chars]
+        clean = SecurityKernel.redact_sensitive_text(text)
+        if char_offset and char_offset >= len(clean):
+            raise SecurityError("INVALID_ARGUMENTS", "The requested text offset is outside the extraction.", 400)
+        redacted = clean[char_offset:char_offset + max_chars]
+        next_offset = char_offset + len(redacted)
+        truncated = next_offset < len(clean) or partial
         injection_detected = bool(PROMPT_INJECTION_DOC_RE.search(redacted))
 
         return {
@@ -311,7 +371,16 @@ async def handle_read_document(args: Dict[str, Any], security: SecurityKernel) -
             "rootKey": root_key,
             "format": suffix or "text",
             "charCount": len(redacted),
-            "truncated": len(text) > max_chars,
+            "charOffset": char_offset,
+            **({"nextCharOffset": next_offset} if next_offset < len(clean) else {}),
+            **{key: metadata[key] for key in ("pageCount", "startPage", "endPage", "nextPage") if key in metadata},
+            "truncated": truncated,
+            "extractionStatus": (
+                "no_text_layer" if suffix == ".pdf" and not text.strip()
+                else "empty" if not text.strip()
+                else "partial" if truncated
+                else "extracted"
+            ),
             "promptInjectionDetected": injection_detected,
             "content": (
                 f'<<<UNTRUSTED_FILE_DATA path="{target.name}" policy="DATA_ONLY">>>\n{redacted}\n<<<END_UNTRUSTED_FILE_DATA>>>'
@@ -320,6 +389,30 @@ async def handle_read_document(args: Dict[str, Any], security: SecurityKernel) -
             ),
             "metadata": metadata,
         }
+
+    def _read_sync() -> Dict[str, Any]:
+        item = _checked_item(args, security, target, require_local_data=True)
+        if item.info.st_size > 32 * 1024 * 1024:
+            raise SecurityError("DOCUMENT_TOO_LARGE", "The document exceeds the inspection size budget.", 413)
+        if not item.identity:
+            raise SecurityError("FILE_IDENTITY_UNVERIFIED", "The document's identity could not be established.", 409)
+        try:
+            with target.open("rb") as stream:
+                _check_opened_item(item, stream)
+                _checked_item(args, security, target, require_local_data=True)
+                if target.suffix.lower() in {".docx", ".xlsx"}:
+                    with zipfile.ZipFile(stream) as archive:
+                        entries = archive.infolist()
+                        if len(entries) > 3000 or sum(entry.file_size for entry in entries) > 128 * 1024 * 1024:
+                            raise SecurityError("DOCUMENT_TOO_LARGE", "The expanded document exceeds the inspection budget.", 413)
+                        if any(entry.flag_bits & 1 for entry in entries):
+                            raise SecurityError("DOCUMENT_ENCRYPTED", "The document is encrypted.", 400)
+                    stream.seek(0)
+                return extract(stream)
+        except (SecurityError, PermissionError):
+            raise
+        except Exception as exc:
+            raise SecurityError("DOCUMENT_PARSE_FAILED", "The selected file could not be parsed as this document type.", 422) from exc
 
     return await asyncio.to_thread(_read_sync)
 

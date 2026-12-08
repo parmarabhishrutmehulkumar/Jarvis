@@ -11,7 +11,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test tests/*.test.ts"
+    "test": "tsx --import ./tests/setup.ts --test tests/*.test.ts"
   },
   "dependencies": {
     "@google/genai": "^3.7.0",

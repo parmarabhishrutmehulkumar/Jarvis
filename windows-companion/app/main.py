@@ -43,6 +43,18 @@ class ExecuteToolRequest(BaseModel):
     requestId: Optional[str] = Field(default=None, max_length=64)
     approvalGranted: bool = Field(default=False)
     timeoutSeconds: Optional[float] = Field(default=None, ge=1.0, le=60.0)
+    contextSession: Optional[str] = Field(default=None, min_length=1, max_length=120)
+
+
+class CatalogControlRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["pause", "resume", "cancel", "refresh", "clear"]
+
+
+class CatalogExclusionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    path: str = Field(min_length=1, max_length=32760)
+    excluded: bool
 
 
 class UpdatePermissionRequest(BaseModel):
@@ -83,7 +95,7 @@ class LifecycleConfigPatchRequest(BaseModel):
 
 class FolderGrantRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    path: str = Field(min_length=1, max_length=260)
+    path: str = Field(min_length=1, max_length=32760)
     access: Literal["read", "read_write"]
 
 
@@ -99,7 +111,7 @@ class PermissionPresetRequest(BaseModel):
 
 ROUTINE_PRESETS = {
     "desktop": ("win_discover_apps", "win_launch_app", "win_switch_app", "win_list_windows", "win_focus_window", "win_volume"),
-    "file_read": ("win_list_folder", "win_search_files", "win_file_metadata", "win_read_document"),
+    "file_read": ("win_list_folder", "win_search_files", "win_file_metadata", "win_read_document", "win_discover_storage"),
     "file_create": ("win_create_folder", "win_write_file"),
 }
 
@@ -151,6 +163,7 @@ def create_app(
     persisted_policy = audit_db.get_policy_map()
     security.disabled = persisted_policy.get("assistantDisabled") is True
     security.folder_grants = persisted_policy.get("folderGrants", {})
+    security.filesystem_exclusions = tuple(Path(path) for path in persisted_policy.get("filesystemExclusions", []))
     notepad = NotepadProgress(Path(cfg.db_path).resolve().parent / "task-progress", security)
     emergency_paused_assistant = False
 
@@ -189,6 +202,7 @@ def create_app(
         lifecycle.bind_event_loop(loop)
         if enable_background_lifecycle:
             lifecycle.startup(loop)
+            registry.file_catalog.start()
             if cfg.tray_enabled:
                 tray = CompanionSystemTray(
                     lifecycle=lifecycle,
@@ -202,6 +216,7 @@ def create_app(
         if tray_holder["tray"] is not None:
             tray_holder["tray"].stop()
         lifecycle.shutdown()
+        await asyncio.to_thread(registry.file_catalog.close)
         await registry.browser_manager.close_all()
         audit_db.close()
 
@@ -325,6 +340,7 @@ def create_app(
             request_id=body.requestId,
             approval_granted=body.approvalGranted,
             timeout_seconds=body.timeoutSeconds,
+            context_session=body.contextSession,
         )
         status_code = 200
         if not outcome.get("ok"):
@@ -485,6 +501,7 @@ def create_app(
         updated = {**security.folder_grants, key: grant}
         audit_db.set_policy_values({"folderGrants": updated})
         security.folder_grants = updated
+        security.filesystem_policy_generation += 1
         return folder_access()
 
     @app.delete("/v1/folder-access/{grant_id}")
@@ -494,7 +511,47 @@ def create_app(
         updated = {key: grant for key, grant in security.folder_grants.items() if key != grant_id}
         audit_db.set_policy_values({"folderGrants": updated})
         security.folder_grants = updated
+        security.filesystem_policy_generation += 1
+        await asyncio.to_thread(registry.file_catalog.synchronize)
         return folder_access()
+
+    @app.get("/v1/filesystem")
+    async def filesystem_status(_auth: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
+        from .windows_storage import known_folders, local_storage
+        catalog, volumes, folders = await asyncio.gather(
+            asyncio.to_thread(registry.file_catalog.status),
+            asyncio.to_thread(local_storage, security.authorized_roots()),
+            asyncio.to_thread(known_folders),
+        )
+        return {**catalog, "volumes": volumes, "knownFolders": {key: str(path) for key, path in folders.items()},
+                "exclusions": [str(path) for path in security.filesystem_exclusions]}
+
+    @app.post("/v1/filesystem/exclusions")
+    async def change_filesystem_exclusion(
+        body: CatalogExclusionRequest, _auth: Dict[str, Any] = Depends(require_auth),
+    ) -> Dict[str, Any]:
+        if body.excluded:
+            path, _ = await asyncio.to_thread(security.resolve_confined_path, body.path, allow_executable_target=True)
+            updated = (*security.filesystem_exclusions, path)
+        else:
+            path = Path(body.path)
+            updated = tuple(entry for entry in security.filesystem_exclusions if entry != path)
+        audit_db.set_policy_values({"filesystemExclusions": [str(entry) for entry in dict.fromkeys(updated)]})
+        security.filesystem_exclusions = tuple(dict.fromkeys(updated))
+        security.filesystem_policy_generation += 1
+        if body.excluded:
+            await asyncio.to_thread(registry.file_catalog.purge_tree, path)
+        for key, root in security.authorized_roots().items():
+            if path.is_relative_to(root):
+                await asyncio.to_thread(registry.file_catalog.changes, key, None)
+        return {"ok": True, "exclusions": [str(entry) for entry in security.filesystem_exclusions]}
+
+    @app.post("/v1/filesystem/{scope_id}")
+    async def control_filesystem_catalog(
+        scope_id: str, body: CatalogControlRequest, _auth: Dict[str, Any] = Depends(require_auth),
+    ) -> Dict[str, Any]:
+        await asyncio.to_thread(registry.file_catalog.control, scope_id, body.action)
+        return await asyncio.to_thread(registry.file_catalog.status)
 
     @app.put("/v1/run-progress/{run_id}")
     async def publish_run_progress(

@@ -18,6 +18,8 @@ import type {
 } from '../agent/types.ts';
 import { isExplicitlyPrivateText, sanitizeForCloudProvider } from '../context/privacy.ts';
 import { sanitizeUntrustedExternalText } from '../agent/permissions.ts';
+import { describeFileSelection, recentFileSelection, safeFileDiscovery, safeFileLabel, selectFileReference } from '../context/filesystemEvidence.ts';
+import { parseFileSelection } from '../agent/windowsIntent.ts';
 import { diagnoseFailure } from '../recovery/classifier.ts';
 import { defaultServiceHealthMonitor } from '../recovery/health.ts';
 import { setCompanionConnectionFlag } from './state.ts';
@@ -453,6 +455,7 @@ export class WindowsCompanionClient {
           const latest = this.capabilities.find((c) => c.name === cap.name);
           return Boolean(latest ? latest.requireConfirmation : cap.requireConfirmation) ||
             (cap.name === 'win_read_document' && !ctx.localProcessingOnly && ctx.initiator !== 'direct_user') ||
+            (cap.name === 'win_search_files' && args.includePassages === true) ||
             (['win_focus_window', 'win_user_browser_tabs', 'win_browser_tabs'].includes(cap.name) && args.action === 'close') ||
             (cap.name === 'win_manage_file' && ['move', 'rename'].includes(String(args.action))) ||
             (cap.name === 'win_write_file' && args.overwrite === true) || cap.name === 'win_undo_file_action';
@@ -461,18 +464,99 @@ export class WindowsCompanionClient {
           if (cap.name === 'win_ocr_screen' && ctx.initiator !== 'direct_user' && !(await this.getPolicy(true))?.allowCloudVisualDisclosure) {
             return { ok: false, errorCode: 'CLOUD_DISCLOSURE_DENIED', summary: 'Cloud disclosure of screen OCR is disabled.', data: {} };
           }
+          const fileTools = ['win_search_files', 'win_list_folder', 'win_file_metadata', 'win_read_document', 'win_open_path'];
+          if (cap.name === 'win_open_path' && typeof args.reference === 'string' &&
+              ctx.initiator !== 'direct_user' && ctx.userRequest !== undefined) {
+            const selection = recentFileSelection(ctx.sessionId);
+            const explicit = parseFileSelection(ctx.userRequest, selection?.collection, selection?.activeReference);
+            const exactOrdinal = Boolean(explicit?.toolName === 'win_open_path' && (
+              args.reference === explicit.args.reference && args.ordinal === explicit.args.ordinal ||
+              explicit.args.ordinal !== undefined && selection?.candidates[explicit.args.ordinal - 1]?.reference === args.reference
+            ));
+            const candidate = describeFileSelection(ctx.sessionId, args);
+            const directMatches = selection?.candidates.filter((item) => item.name &&
+              ctx.userRequest?.normalize('NFKC').toLowerCase().includes(item.name.normalize('NFKC').toLowerCase()));
+            const uniqueNamed = Boolean(candidate && !selection?.partial && directMatches?.length === 1 &&
+              (directMatches[0].reference === args.reference ||
+                args.reference === selection?.collection && selection.candidates[Number(args.ordinal) - 1] === directMatches[0]));
+            if (!exactOrdinal && !uniqueNamed) {
+              return { ok: false, errorCode: 'FILE_SELECTION_REQUIRED', data: {},
+                summary: 'Ask the user to select a result by its displayed number, or specify the exact authorized path.' };
+            }
+          }
+          if (['win_open_path', 'win_read_document', 'win_file_metadata'].includes(cap.name) &&
+              typeof args.path === 'string' && ctx.initiator !== 'direct_user' && ctx.userRequest !== undefined) {
+            const comparable = (value: string) => value.normalize('NFKC').toLocaleLowerCase().replaceAll('\\', '/');
+            if (!comparable(ctx.userRequest).includes(comparable(args.path))) {
+              return { ok: false, errorCode: 'FILE_REFERENCE_REQUIRED', data: {},
+                summary: 'Use a verified reference from a filesystem search, or ask the user for the full authorized path.' };
+            }
+          }
+          if (cap.name === 'win_search_files' && ctx.initiator !== 'direct_user' &&
+              (typeof args.limit !== 'number' || args.limit > 12)) args = { ...args, limit: 12 };
+          if (cap.name === 'win_list_folder' && ctx.initiator !== 'direct_user' &&
+              (typeof args.limit !== 'number' || args.limit > 12)) args = { ...args, limit: 12 };
           const result = await this.executeTool(cap.name, args, {
             signal: ctx.signal,
             approvalGranted: Boolean(ctx.approvalGranted),
             timeoutMs: cap.timeoutMs,
+            ...(cap.inputSchema?.properties?.reference ? { contextSession: ctx.sessionId } : {}),
           });
+          if (fileTools.includes(cap.name) && ctx.initiator !== 'direct_user' && !result.ok) {
+            const messages: Record<string, string> = {
+              FILE_REFERENCE_EXPIRED: 'Search again to refresh the file selection.',
+              FILE_REFERENCE_STALE: 'The selected object or its access changed. Search again before acting.',
+              FILE_SELECTION_REQUIRED: 'Select a result from the current search.',
+              SEARCH_SCOPE_CHANGED: 'Folder access changed during search. Search again.',
+              UNSUPPORTED_FILE_TYPE: 'The file is discoverable but this document format has no supported extractor.',
+              DOCUMENT_ENCRYPTED: 'The document is encrypted.',
+              DOCUMENT_PARSE_FAILED: 'The selected document could not be parsed.',
+              DOCUMENT_TOO_LARGE: 'The document exceeds the local inspection budget.',
+              FILE_OFFLINE: 'The storage provider has not made this file available locally.',
+            };
+            const code = result.errorCode ?? 'FILESYSTEM_OPERATION_FAILED';
+            const summary = messages[code] ?? `The filesystem request did not complete (${code}).`;
+            return { ...result, summary, data: { error: summary, errorCode: code } };
+          }
           if (cap.name === 'win_read_document' && result.ok) {
             if (ctx.localProcessingOnly) return result;
             const { content, ...metadata } = result.data as Record<string, unknown>;
             if (typeof content !== 'string') return result;
             const clean = sanitizeForCloudProvider(content, [this.getSharedSecret()]);
             const evidence = sanitizeUntrustedExternalText(clean.sanitizedText, 'windows-document', 20_000);
-            return { ...result, untrustedContent: true, data: { ...metadata, content: evidence.wrappedText } };
+            return { ...result, summary: 'Document inspection returned bounded, untrusted evidence.',
+              untrustedContent: true, data: { ...safeFileDiscovery(cap.name, metadata), content: evidence.wrappedText } };
+          }
+          if (fileTools.includes(cap.name) && ctx.initiator !== 'direct_user' && result.ok) {
+            const safe = safeFileDiscovery(cap.name, result.data as Record<string, unknown>, {
+              allowPassages: Boolean(ctx.approvalGranted && args.includePassages === true),
+              knownSecrets: [this.getSharedSecret()],
+            });
+            const selection = recentFileSelection(ctx.sessionId);
+            const parsed = ctx.userRequest && parseFileSelection(ctx.userRequest, selection?.collection);
+            if (cap.name === 'win_file_metadata' && parsed && parsed.toolName === cap.name && parsed.args.ordinal !== undefined &&
+                (args.reference === parsed.args.reference && args.ordinal === parsed.args.ordinal ||
+                  args.reference === selection?.candidates[parsed.args.ordinal - 1]?.reference)) {
+              selectFileReference(ctx.sessionId, selection?.candidates[parsed.args.ordinal - 1]?.reference ?? safe.reference);
+            }
+            return { ...result, data: safe, untrustedContent: true,
+              summary: cap.name === 'win_search_files'
+                ? `Returned ${safe.totalMatches ?? 0} file candidates.${safe.partial ? ' Coverage is partial. Absence cannot be established.' : ''}`
+                : cap.name === 'win_open_path' ? (safe.outcome === 'dispatched'
+                  ? 'Windows accepted the open request. The application outcome is unverified.' : result.summary)
+                : cap.name === 'win_list_folder' ? 'Listed authorized folder entries.' : 'Inspected authorized file metadata.' };
+          }
+          if (cap.name === 'win_discover_storage' && ctx.initiator !== 'direct_user' && result.ok) {
+            const { volumes, scopeIds } = result.data as Record<string, unknown>;
+            return { ...result, summary: 'Discovered local storage and authorized scopes.',
+              data: { verified: true, scopeIds, volumes: Array.isArray(volumes)
+                ? volumes.map(({ volumeKey, driveType, filesystem, available, label, mount, bus, external,
+                  physicalDisks, capacityBytes, availableBytes, authorizedScopes }) => ({
+                  volumeKey, driveType, filesystem, available, label: safeFileLabel(label), bus, external,
+                  physicalDiskCount: Array.isArray(physicalDisks) ? physicalDisks.length : undefined,
+                  mount: typeof mount === 'string' && /^[a-z]:[\\/]$/i.test(mount) ? mount : undefined,
+                  capacityBytes, availableBytes, authorizedScopes,
+                })) : [] }, untrustedContent: true };
           }
           if (JOURNALED_TOOLS.has(cap.name) && result.ok) {
             const { undoId, requestId, verified } = result.data as Record<string, unknown>;
@@ -643,6 +727,7 @@ export class WindowsCompanionClient {
       signal?: AbortSignal;
       approvalGranted?: boolean;
       timeoutMs?: number;
+      contextSession?: string;
     },
   ) {
     if (!this.isConnected()) {
@@ -689,6 +774,7 @@ export class WindowsCompanionClient {
           args,
           requestId,
           approvalGranted: Boolean(opts?.approvalGranted),
+          contextSession: opts?.contextSession,
           timeoutSeconds: Math.max(1, Math.min(60, Math.round((opts?.timeoutMs ?? 15000) / 1000))),
         }),
       });
@@ -923,6 +1009,22 @@ export class WindowsCompanionClient {
 
   async getFolderAccess() {
     return this.requestJson('/v1/folder-access', { method: 'GET' });
+  }
+
+  async getFilesystemStatus() {
+    return this.requestJson('/v1/filesystem', { method: 'GET', timeoutMs: 6500 });
+  }
+
+  async controlFilesystem(scope: string, action: string) {
+    return this.requestJson(`/v1/filesystem/${encodeURIComponent(scope)}`, {
+      method: 'POST', body: JSON.stringify({ action }),
+    });
+  }
+
+  async changeFilesystemExclusion(path: string, excluded: boolean) {
+    return this.requestJson('/v1/filesystem/exclusions', {
+      method: 'POST', body: JSON.stringify({ path, excluded }),
+    });
   }
 
   async updateRoutinePermissions(preset: string, enabled: boolean) {

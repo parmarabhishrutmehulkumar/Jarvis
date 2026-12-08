@@ -20,6 +20,7 @@ from pathlib import Path, PureWindowsPath
 from typing import Deque, Dict, Iterable, List, Optional, Tuple
 
 from .config import CompanionConfig
+from .windows_storage import KNOWN_FOLDERS, known_folders
 
 WINDOWS_RESERVED_DEVICE_NAMES = {
     "CON",
@@ -54,6 +55,15 @@ BLOCKED_EXEC_EXTENSIONS = {
     ".appref-ms",
     ".chm",
     ".msc",
+    ".com", ".cpl", ".jar", ".settingcontent-ms", ".inf", ".scf", ".iso", ".img",
+    ".vhd", ".vhdx", ".docm", ".dotm", ".xlsm", ".xlam", ".pptm", ".ppam", ".ppsm",
+}
+
+SAFE_SHELL_OPEN_EXTENSIONS = {
+    ".txt", ".md", ".csv", ".tsv", ".json", ".log", ".pdf", ".rtf", ".docx", ".xlsx", ".pptx",
+    ".odt", ".ods", ".odp", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff",
+    ".mp3", ".wav", ".ogg", ".flac", ".m4a", ".mp4", ".mov", ".mkv", ".webm",
+    ".zip", ".7z", ".rar", ".blend", ".psd", ".kra",
 }
 
 FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
@@ -118,11 +128,26 @@ class SecurityKernel:
         self._emergency_stop_active = False
         self.disabled = False
         self.folder_grants: Dict[str, Dict[str, str]] = {}
+        self._configured_roots = {}
+        for key, root in config.authorized_folders.items():
+            path = Path(os.path.abspath(Path(root).expanduser()))
+            try:
+                self._validate_path_tokens(str(path))
+                self._validate_path_components(path, missing_allowed=True)
+                canonical = Path(os.path.realpath(path))
+                self._validate_path_tokens(str(canonical))
+                self._configured_roots[key] = canonical
+            except (OSError, SecurityError):
+                # Keep unusable configured locations visible; dispatch still checks them.
+                self._configured_roots[key] = path
+        self.filesystem_exclusions: tuple[Path, ...] = ()
+        self.filesystem_policy_generation = 0
         self._policy_db = Path(config.db_path).resolve() if config.db_path != ":memory:" else None
         project_root = Path(__file__).resolve().parents[2]
         data_dir = Path(os.environ.get("PROJECT_X_DATA_DIR") or project_root / "data").resolve()
         self._protected_state = {data_dir / "project-x-store.json", data_dir / "context-sessions.json"}
         self._credential_roots = tuple(Path.home() / name for name in (".ssh", ".aws", ".gnupg"))
+        self._system_root = Path(os.environ["SystemRoot"]) if sys.platform == "win32" and "SystemRoot" in os.environ else None
         self._emergency_stop_reason: Optional[str] = None
         self._emergency_stop_at: Optional[int] = None
         self._active_tasks: Dict[str, Tuple[asyncio.Task, threading.Event]] = {}
@@ -285,6 +310,8 @@ class SecurityKernel:
         try:
             self._validate_path_components(path)
             path = path.resolve(strict=True)
+            self._validate_path_tokens(str(path))
+            self.validate_filesystem_target(path)
             if not path.is_dir():
                 raise SecurityError("NOT_A_FOLDER", "Select a folder or drive root.", 400)
             with os.scandir(path):
@@ -294,11 +321,12 @@ class SecurityKernel:
         except PermissionError as exc:
             raise SecurityError("WINDOWS_ACCESS_DENIED", "Windows denied access to the selected folder.") from exc
         key = "grant_" + hashlib.sha256(os.path.normcase(str(path)).encode("utf-8")).hexdigest()[:24]
-        return key, {"path": str(path), "access": access, "volume": str(path.stat().st_dev)}
+        from .windows_storage import volume_id
+        return key, {"path": str(path), "access": access, "volume": str(path.stat().st_dev),
+                     **({"nativeVolume": native} if (native := volume_id(path)) else {})}
 
     def authorized_roots(self, *, allow_grants: bool = True) -> Dict[str, Path]:
-        roots = {key: Path(os.path.abspath(Path(folder).expanduser()))
-                 for key, folder in self.config.authorized_folders.items()}
+        roots = dict(self._configured_roots)
         if allow_grants:
             roots.update({key: Path(grant["path"]) for key, grant in self.folder_grants.items()})
         return roots
@@ -306,9 +334,12 @@ class SecurityKernel:
     def validate_filesystem_target(self, path: Path) -> None:
         name = path.name.lower()
         if (path in self._protected_state or any(path.is_relative_to(root) for root in self._credential_roots)
+                or any(path.is_relative_to(root) for root in self.filesystem_exclusions)
+                or self._system_root and path.is_relative_to(self._system_root)
                 or name == ".env" or name.startswith(".env.") and name != ".env.example"
                 or self._policy_db and path.parent == self._policy_db.parent
-                and (path == self._policy_db or name.startswith(self._policy_db.name.lower() + "-"))):
+                and (path == self._policy_db or name.startswith(self._policy_db.name.lower() + "-")
+                     or name == "filesystem-catalog.db" or name.startswith("filesystem-catalog.db-"))):
             raise SecurityError("SENSITIVE_FILE_BLOCKED", "This file is protected by OPHION policy.")
 
     @staticmethod
@@ -368,6 +399,8 @@ class SecurityKernel:
             matched_key = first_lower
             base = authorized[first_lower]
             candidate = base.joinpath(*parts[1:]) if len(parts) > 1 else base
+        elif first_lower in KNOWN_FOLDERS:
+            candidate = known_folders()[first_lower].joinpath(*parts[1:])
         else:
             fallback_key = default_root_key if default_root_key in authorized else next(iter(authorized))
             matched_key = fallback_key
@@ -377,6 +410,7 @@ class SecurityKernel:
         candidate_path = Path(os.path.abspath(candidate))
         self._validate_path_components(candidate_path, missing_allowed=True)
         candidate_real = Path(os.path.realpath(candidate_path))
+        self._validate_path_tokens(str(candidate_real))
         containing = [(key, root) for key, root in authorized.items()
                       if candidate_real.is_relative_to(root)]
         if not containing:
@@ -389,8 +423,17 @@ class SecurityKernel:
         # The most specific scope wins. An explicit grant overrides a default at the same path.
         matched_key, selected_root = max(containing, key=lambda item: (len(item[1].parts), item[0] in self.folder_grants))
         grant = self.folder_grants.get(matched_key, {})
-        if grant.get("volume") and str(selected_root.stat().st_dev) != grant["volume"]:
-            raise SecurityError("WINDOWS_VOLUME_CHANGED", "The selected path is on a different volume. Review and grant access again.")
+        if grant.get("volume"):
+            try:
+                current_volume = str(selected_root.stat().st_dev)
+            except OSError as exc:
+                raise SecurityError("WINDOWS_VOLUME_UNAVAILABLE", "The authorized volume is unavailable.", 409) from exc
+            if current_volume != grant["volume"]:
+                raise SecurityError("WINDOWS_VOLUME_CHANGED", "The selected path is on a different volume. Review and grant access again.")
+        if grant.get("nativeVolume"):
+            from .windows_storage import volume_id
+            if volume_id(selected_root) != grant["nativeVolume"]:
+                raise SecurityError("WINDOWS_VOLUME_CHANGED", "The selected path is on a different Windows volume.")
         if write and grant.get("access") == "read":
             raise SecurityError("PATH_WRITE_NOT_AUTHORIZED", "The selected scope grants read access only.")
         self.validate_filesystem_target(candidate_real)

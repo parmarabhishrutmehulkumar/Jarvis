@@ -468,7 +468,8 @@ class TestCompanionFastAPIEndpoints(unittest.TestCase):
         self.assertEqual(caps.status_code, 200)
         specs = caps.json()["capabilities"]
         names = [c["name"] for c in specs]
-        self.assertEqual(len(names), 46)
+        self.assertEqual(len(names), 47)
+        self.assertIn("win_discover_storage", names)
         self.assertTrue({'win_clipboard_read', 'win_clipboard_write'}.issubset(names))
         self.assertEqual(len(set(names)), len(names))
         self.assertTrue({"win_switch_app", "win_close_app", "win_user_browser_tabs",

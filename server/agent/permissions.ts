@@ -208,6 +208,8 @@ export function isActionConsequential(
       consequential: true,
       reason: capability.name === 'win_read_document'
         ? 'Allow OPHION to send extracted document text to the active AI provider for this request.'
+        : capability.name === 'win_search_files' && args.includePassages === true
+          ? 'Allow OPHION to send bounded passages from matching authorized files to the active AI provider for this request.'
         : `Tool "${capability.name}" requires explicit user confirmation.`,
     };
   }

@@ -143,6 +143,17 @@ async function start() {
     ELECTRON_RUN_AS_NODE: '1', NODE_ENV: 'production', PROJECT_X_BIND_HOST: '127.0.0.1',
     PROJECT_X_DESKTOP_TOKEN: desktopToken, PROJECT_X_DATA_DIR: dataDir,
   }, true);
+  server.on('message', (message) => {
+    if (message?.type !== 'command-reminders-due' || !Number.isInteger(message.count) || message.count < 1) return;
+    const { Notification } = require('electron');
+    if (!Notification.isSupported()) return;
+    const alert = new Notification({
+      title: message.count === 1 ? 'OPHION reminder due' : `${message.count} OPHION reminders due`,
+      body: 'Open Commands to view or dismiss your reminders.',
+    });
+    alert.on('click', () => { void shell.openExternal(`${origin}/#commands`); });
+    alert.show();
+  });
 
   for (let attempt = 0; ; attempt++) {
     if (server.exitCode !== null || attempt === 80) throw new Error('The local server failed to start. See server.log.');

@@ -12,6 +12,7 @@ import { scoreRelevance, tokenizeMultilingual } from './retrieval.ts';
 import { listMemories, type StoredMemory } from '../storage.ts';
 import { retrieveRelevantMemories } from '../memory/engine.ts';
 import { executeServerTool, TOOL_DESCRIPTORS } from '../tools.ts';
+import { forgetFileSelection, recentFileSelection, rememberFileSelection } from './filesystemEvidence.ts';
 import { defaultCompanionClient } from '../companion/client.ts';
 
 export class JsonPersistentMemoryProvider implements PersistentMemoryProvider {
@@ -36,6 +37,15 @@ export class JsonPersistentMemoryProvider implements PersistentMemoryProvider {
 }
 
 const sessionObservations = new Map<string, EnvironmentObservation[]>();
+
+export function forgetFilesystemObservations() {
+  for (const [session, observations] of sessionObservations) {
+    const remaining = observations.filter(({ label }) =>
+      label !== 'Recent filesystem selection' && label !== 'Verified file reference');
+    if (remaining.length) sessionObservations.set(session, remaining);
+    else sessionObservations.delete(session);
+  }
+}
 
 export function recordSessionObservation(
   sessionId: string,
@@ -77,9 +87,20 @@ export function recordVerifiedToolObservation(sessionId: string, tool: string, d
   const string = (value: unknown) => typeof value === 'string' ? value : '';
   let label = '';
   let summary = '';
-  if (['win_open_path', 'win_file_metadata', 'win_read_document', 'win_write_file', 'win_manage_file', 'win_create_folder'].includes(tool)) {
+  if ((tool === 'win_search_files' || tool === 'win_list_folder') && typeof data.collection === 'string') {
+    rememberFileSelection(sessionId, data);
+    label = 'Recent filesystem selection';
+    const candidates = data.matches ?? data.entries;
+    const names = Array.isArray(candidates)
+      ? candidates.slice(0, 5).map((candidate, index) => `${index + 1}. ${string(candidate.name).slice(0, 42)}`)
+      : [];
+    summary = `Ordered collection ${data.collection}. Use an ordinal only after the user selects it. ${names.join(' / ')}`;
+    if (data.partial === true) summary += ' Coverage was partial.';
+  } else if (['win_open_path', 'win_file_metadata', 'win_read_document', 'win_write_file', 'win_manage_file', 'win_create_folder'].includes(tool)) {
     label = 'Verified file reference';
-    summary = string(data.destinationPath ?? data.path);
+    summary = typeof data.reference === 'string'
+      ? `${string(data.name)} uses reference ${data.reference}`
+      : string(data.destinationPath ?? data.path);
   } else if (['win_launch_app', 'win_switch_app', 'win_focus_window'].includes(tool)) {
     const target = data.targetWindow as { hwnd?: number; title?: string; processName?: string } | undefined;
     const previous = data.previousWindow as typeof target;
@@ -104,7 +125,12 @@ export function recordVerifiedToolObservation(sessionId: string, tool: string, d
   });
 }
 
+export function latestFileCollection(sessionId: string): string | undefined {
+  return recentFileSelection(sessionId)?.collection;
+}
+
 export function clearSessionObservations(sessionId: string): void {
+  forgetFileSelection(sessionId);
   sessionObservations.delete(sessionId);
 }
 

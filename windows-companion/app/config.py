@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List
 
+from .windows_storage import known_folders
+
 PROTOCOL_VERSION = "1.1.0"
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
@@ -57,11 +59,13 @@ DEFAULT_BLOCKED_SENSITIVE_APPS: List[str] = [
 
 
 def _default_authorized_folders() -> Dict[str, str]:
-    home = Path.home()
     roots: Dict[str, str] = {}
-    for key, folder_name in (("desktop", "Desktop"), ("documents", "Documents"), ("downloads", "Downloads")):
-        candidate = home / folder_name
-        roots[key] = str(candidate.resolve()) if candidate.exists() else str(candidate)
+    folders = known_folders()
+    for key in ("desktop", "documents", "downloads"):
+        candidate = folders[key]
+        # Preserve redirected local paths without resolving through junctions.
+        if not str(candidate).startswith(("\\\\", "//")) and candidate != Path(candidate.anchor):
+            roots[key] = str(candidate)
 
     extra_raw = os.environ.get("COMPANION_ALLOWED_FOLDERS", "").strip()
     if extra_raw:
@@ -108,6 +112,7 @@ class CompanionConfig:
     wake_word_sensitivity: float = 0.5
     wake_word_model_dir: str = ""
     tray_enabled: bool = True
+    catalog_max_mib: int = 256
 
 
 def validate_loopback_host(host: str) -> str:
@@ -207,4 +212,5 @@ def load_config(require_secret: bool = True) -> CompanionConfig:
         wake_word_sensitivity=wake_sensitivity,
         wake_word_model_dir=wake_model_dir,
         tray_enabled=tray_enabled,
+        catalog_max_mib=max(16, min(4096, int(os.environ.get("COMPANION_CATALOG_MAX_MIB", "256")))),
     )

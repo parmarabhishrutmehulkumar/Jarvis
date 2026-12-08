@@ -6,6 +6,7 @@ import type { DynamicSkillRecord } from '../skills/types.ts';
 import { approveAgentRun, rejectAgentRun } from './orchestrator.ts';
 import { approvalExpiresAt, approvalKey, ApprovalConflict } from './approval.ts';
 import type { AgentExecutionRun } from './types.ts';
+import { describeFileSelection } from '../context/filesystemEvidence.ts';
 
 function skillActions(skill: DynamicSkillRecord) {
   return skill.implementation.type === 'declarative_workflow'
@@ -17,12 +18,15 @@ function agentItem(run: AgentExecutionRun, linkedSkill?: DynamicSkillRecord) {
   const pending = run.pendingApproval!;
   const step = run.plan.find((entry) => entry.stepId === pending.stepId);
   const capability = defaultCapabilityRegistry.get(pending.toolName);
+  const selectedFile = typeof pending.args.reference === 'string' && pending.toolName.startsWith('win_')
+    ? describeFileSelection(run.sessionId, pending.args) : undefined;
   return {
     kind: 'agent' as const, id: run.id, key: approvalKey([run.id, pending]), expiresAt: approvalExpiresAt(pending.requestedAt),
     title: run.objective, actions: linkedSkill ? skillActions(linkedSkill) : [
       `${pending.toolName}: ${capability?.description || step?.description || pending.reason}`,
     ],
-    parameters: pending.args, permissions: pending.requiredPermissions, risk: pending.riskLevel,
+    parameters: selectedFile ? { ...pending.args, selectedFile } : pending.args,
+    permissions: pending.requiredPermissions, risk: pending.riskLevel,
     consequences: pending.reason,
   };
 }

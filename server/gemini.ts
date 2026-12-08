@@ -3,6 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import {
   GoogleGenAI,
   LiveServerMessage,
+  type LiveConnectParameters,
   Modality,
   ThinkingLevel,
 } from '@google/genai';
@@ -297,6 +298,7 @@ export async function executeLiveVoiceToolCalls(params: {
       {
         sessionId: params.sessionId,
         initiator: 'live_voice',
+        userRequest: params.userRequest,
         signal: approvalSignal,
       },
     );
@@ -441,8 +443,10 @@ export async function handleLiveVoiceSocket(
     memories?: StoredMemory[];
     tasks?: StoredTask[];
   },
+  liveAi: {
+    live: { connect(options: LiveConnectParameters): Promise<Pick<Session, 'close' | 'sendRealtimeInput' | 'sendToolResponse'>> };
+  } | null = getLiveClient(),
 ): Promise<void> {
-  const liveAi = getLiveClient();
   if (!liveAi) {
     clientWs.send(
       JSON.stringify({
@@ -506,7 +510,7 @@ export async function handleLiveVoiceSocket(
     ? defaultCapabilityRegistry.getGeminiFunctionDeclarations()
     : [];
   let closed = false;
-  let session: Session | undefined;
+  let session: Pick<Session, 'close' | 'sendRealtimeInput' | 'sendToolResponse'> | undefined;
   let inputWatchdog: ReturnType<typeof setInterval> | undefined;
   let responseDeadline: ReturnType<typeof setTimeout> | undefined;
   let liveInputAccum = '';
@@ -522,6 +526,7 @@ export async function handleLiveVoiceSocket(
   let interrupted = false;
   let toolContinuation: { turn: number; sequence: number; transcriptLength: number; image: boolean } | undefined;
   let continuedToolTurn = false;
+  let retriedEmptyTurn = false;
   const activeToolBatches = new Set<symbol>();
   const inputBoundary = new LiveInputBoundary();
   const requestedVisuals = new Set<string>();
@@ -536,11 +541,15 @@ export async function handleLiveVoiceSocket(
     console.warn('[ophion-audio] ' + JSON.stringify({ timestamp: new Date().toISOString(), surface: 'gemini-bridge', connectionId, event, turn: audioTurn, ...fields }));
   };
   const isCurrent = () => !closed && clientWs.readyState === 1;
+  const clearResponseDeadline = () => {
+    clearTimeout(responseDeadline);
+    responseDeadline = undefined;
+  };
   const shutdown = () => {
     if (closed) return;
     closed = true;
     clearInterval(inputWatchdog);
-    clearTimeout(responseDeadline);
+    clearResponseDeadline();
     sessionApproval.abort();
     inputBoundary.end();
     trace('client_close', { submittedFrames: inputSequence });
@@ -555,10 +564,15 @@ export async function handleLiveVoiceSocket(
     shutdown();
   };
   const waitForResponse = () => {
-    clearTimeout(responseDeadline);
+    if (responseDeadline) {
+      responseDeadline.refresh();
+      return;
+    }
     responseDeadline = setTimeout(() => {
-      logFailure('provider_response_timeout', { submittedFrames: inputSequence });
-      fail('LIVE_RESPONSE_TIMEOUT', 'Gemini Live received the turn boundary but did not return speech. Activate OPHION again to retry.');
+      logFailure('provider_response_timeout', { submittedFrames: inputSequence, replyChunks: audioSequence });
+      fail('LIVE_RESPONSE_TIMEOUT', audioSequence
+        ? 'Gemini stopped before finishing its spoken reply. Activate OPHION again to reconnect.'
+        : 'Gemini did not return a spoken reply. Activate OPHION again to retry.');
     }, 18_000);
     responseDeadline.unref();
   };
@@ -621,7 +635,7 @@ export async function handleLiveVoiceSocket(
           }
 
           if (message.toolCall?.functionCalls?.length) {
-            clearTimeout(responseDeadline);
+            clearResponseDeadline();
             const requestedTurn = audioTurn;
             const batch = Symbol();
             activeToolBatches.add(batch);
@@ -699,12 +713,14 @@ export async function handleLiveVoiceSocket(
               const rate = Number(/(?:^|;)\s*rate=(\d+)/i.exec(mimeType)?.[1] ?? 24000);
               const channels = Number(/(?:^|;)\s*channels=(\d+)/i.exec(mimeType)?.[1] ?? 1);
               const bytes = Buffer.byteLength(audio.data, 'base64');
-              if (channels !== 1 || rate < 8000 || rate > 96000 || !bytes || bytes % 2) {
+              if (channels !== 1 || rate < 8000 || rate > 96000 || bytes < 2 || bytes % 2) {
                 trace('unsupported_audio_format', { mimeType, bytes });
                 continue;
               }
+              // Some empty provider replies contain a single PCM sample instead of speech.
+              if (bytes === 2) continue;
               trace('chunk_received', { sequence: ++audioSequence, bytes, sampleRate: rate });
-              clearTimeout(responseDeadline);
+              if (!activeToolBatches.size) waitForResponse();
               playbackEndsAt = Math.max(performance.now(), playbackEndsAt) + bytes * 500 / rate;
               playbackTurn = audioTurn;
               clientWs.send(
@@ -720,6 +736,7 @@ export async function handleLiveVoiceSocket(
           }
 
           if (content?.interrupted) {
+            clearResponseDeadline();
             playbackEndsAt = 0;
             toolContinuation = undefined;
             activeToolBatches.clear();
@@ -751,9 +768,29 @@ export async function handleLiveVoiceSocket(
             }
             if (session && continueToolTurn((text) => session!.sendRealtimeInput({ text }))) return;
             toolContinuation = undefined;
-            if (audioSequence > 0 || interrupted) clearTimeout(responseDeadline);
             const finalIn = liveInputAccum.trim();
             const finalOut = liveOutputAccum.trim();
+            const awaitingReply = responseDeadline !== undefined;
+            if (awaitingReply && !interrupted && !audioSequence && !finalOut) {
+              // Retry a heard request once, only when no tool ran during this turn.
+              if (session && finalIn && !retriedEmptyTurn && !liveToolsUsed.length) {
+                retriedEmptyTurn = true;
+                try {
+                  session.sendRealtimeInput({ text: finalIn });
+                  trace('empty_turn_retried');
+                  waitForResponse();
+                  return;
+                } catch (error) {
+                  logFailure('provider_send_error', { detail: safeLiveDetail(error) });
+                }
+              }
+              logFailure('provider_empty_turn', { heard: Boolean(finalIn), retried: retriedEmptyTurn });
+              fail('LIVE_EMPTY_REPLY', finalIn
+                ? 'Gemini heard you but sent an empty reply. Activate OPHION again to reconnect.'
+                : 'Gemini returned no speech or transcript. Activate OPHION and try speaking again.');
+              return;
+            }
+            clearResponseDeadline();
             const usedToolsSnapshot = Array.from(new Set(liveToolsUsed));
             liveInputAccum = '';
             liveOutputAccum = '';
@@ -776,10 +813,14 @@ export async function handleLiveVoiceSocket(
               ).catch(() => logFailure('voice_history_write_failed'));
             }
             trace('turn_complete', { sequence: audioSequence, interrupted });
-            clientWs.send(JSON.stringify({ type: 'turnComplete', turn: audioTurn++ }));
+            clientWs.send(JSON.stringify({
+              type: 'turnComplete', turn: audioTurn++,
+              ...(finalOut && !audioSequence && !interrupted ? { textOnly: true } : {}),
+            }));
             requestedVisuals.clear();
             approvalCalls.clear();
             continuedToolTurn = false;
+            retriedEmptyTurn = false;
             audioSequence = 0;
             interrupted = false;
           }
@@ -842,7 +883,7 @@ export async function handleLiveVoiceSocket(
           const now = performance.now();
           const frame = inputBoundary.observe(pcm, now, now < playbackEndsAt + 160);
           if (frame.start) {
-            clearTimeout(responseDeadline);
+            clearResponseDeadline();
             toolContinuation = undefined;
             if (playbackTurn && now < playbackEndsAt + 160) {
               clientWs.send(JSON.stringify({ type: 'interrupted', turn: playbackTurn }));

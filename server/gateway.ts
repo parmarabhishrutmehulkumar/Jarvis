@@ -22,7 +22,10 @@ import {
 } from './agent/orchestrator.ts';
 import type { ToolMutationTarget } from './agent/types.ts';
 import type { StoredMemory, StoredTask } from './storage.ts';
-import { RuntimeEnvironmentObserver } from './context/adapters.ts';
+import { latestFileCollection, RuntimeEnvironmentObserver } from './context/adapters.ts';
+import { parseFileSelection, parseRoutineWindowsCommand } from './agent/windowsIntent.ts';
+import { getCompanionConnectionFlag } from './companion/state.ts';
+import { recentFileSelection } from './context/filesystemEvidence.ts';
 import type {
   EngineeredContextPackage,
   LanguageProfile,
@@ -965,8 +968,12 @@ export async function executeGatewayStream(params: {
     });
   }
 
+  const localRoutine = params.enableTools && getCompanionConnectionFlag() &&
+    (parseFileSelection(params.prompt, latestFileCollection(workingMemory.sessionId),
+      recentFileSelection(workingMemory.sessionId)?.activeReference) ||
+      parseRoutineWindowsCommand(params.prompt));
   const preRetrievedMemories =
-    params.includeMemoryContext !== false
+    params.includeMemoryContext !== false && !localRoutine
       ? await retrieveRelevantMemories({
           query: params.prompt,
           memories: params.memories,

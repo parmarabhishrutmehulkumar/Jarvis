@@ -3,12 +3,33 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Callable, Coroutine, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
+class FileSelectionArgs(StrictModel):
+    reference: Optional[str] = Field(default=None, pattern=r"^files?_[A-Za-z0-9_-]{32}$",
+                                     description="Opaque object reference or collection reference returned by the same session")
+    ordinal: Optional[int] = Field(default=None, ge=1, le=500,
+                                  description="One-based member of the original collection in displayed order")
+
+    @model_validator(mode="after")
+    def validate_selection(self):
+        if self.reference and getattr(self, "path", None):
+            raise ValueError("Use a path or a reference, not both.")
+        if self.ordinal is not None and not (self.reference or "").startswith("files_"):
+            raise ValueError("An ordinal requires a collection reference.")
+        return self
+
+
+class RequiredFileSelectionArgs(FileSelectionArgs):
+    @model_validator(mode="after")
+    def require_target(self):
+        if not self.reference and not self.path:
+            raise ValueError("An explicit path or reference is required.")
+        return self
 
 class DiscoverAppsArgs(StrictModel):
     refreshCache: bool = False
@@ -35,8 +56,8 @@ class OpenWebsiteArgs(StrictModel):
     url: str = Field(min_length=4, max_length=2048, description="Approved HTTPS URL to open in default browser")
 
 
-class ListFolderArgs(StrictModel):
-    path: str = Field(default="Desktop", min_length=1, max_length=260, description="Authorized folder path (e.g. Desktop, Desktop/Research, Documents, Downloads)")
+class ListFolderArgs(FileSelectionArgs):
+    path: Optional[str] = Field(default=None, min_length=1, max_length=32760, description="Authorized folder path. Defaults to Desktop when no reference is given.")
     limit: int = Field(default=100, ge=1, le=500)
 
 
@@ -45,8 +66,8 @@ class CreateFolderArgs(StrictModel):
     parentPath: str = Field(default="Desktop", min_length=1, max_length=260, description="Authorized parent folder (e.g. Desktop, Documents, Downloads)")
 
 
-class OpenPathArgs(StrictModel):
-    path: str = Field(min_length=1, max_length=260, description="Authorized file or folder path to open")
+class OpenPathArgs(RequiredFileSelectionArgs):
+    path: Optional[str] = Field(default=None, min_length=1, max_length=32760, description="Explicit authorized file or folder path")
 
 
 class SystemMetricsArgs(StrictModel):
@@ -204,21 +225,58 @@ class BrowserDownloadArgs(StrictModel):
     filename: Optional[str] = Field(default=None, max_length=120)
 
 
-class SearchFilesArgs(StrictModel):
-    path: Optional[str] = Field(default=None, min_length=1, max_length=260)
+class SearchFilesArgs(FileSelectionArgs):
+    strategy: Literal["metadata", "keyword", "hybrid", "combined"] = "metadata"
+    contentQuery: Optional[str] = Field(default=None, min_length=1, max_length=600,
+                                        description="Content search terms or a natural-language description")
+    contentKind: Optional[Literal["audio", "doc", "image", "pdf", "screenshot", "video", "code"]] = None
+    includePassages: bool = Field(default=False, description="Return bounded retrieved text; requires disclosure approval")
+    path: Optional[str] = Field(default=None, min_length=1, max_length=32760)
     query: Optional[str] = Field(default=None, max_length=120)
     extension: Optional[str] = Field(default=None, max_length=20)
     maxDepth: Optional[int] = Field(default=None, ge=1, le=8)
+    match: Literal["partial", "exact", "tokens", "glob", "approximate"] = "partial"
+    scope: Optional[str] = Field(default=None, max_length=64)
+    volume: Optional[str] = Field(default=None, pattern=r"^volume_[a-f0-9]{20}$",
+                                  description="Opaque volume key returned by storage discovery")
+    kind: Optional[Literal["file", "folder"]] = None
+    category: Optional[Literal["document", "spreadsheet", "presentation", "image", "audio", "video",
+                               "archive", "source", "folder", "other"]] = None
+    availability: Optional[Literal["available", "offline"]] = None
+    minSize: Optional[int] = Field(default=None, ge=0, le=2**53-1, description="Minimum file size in bytes")
+    maxSize: Optional[int] = Field(default=None, ge=0, le=2**53-1, description="Maximum file size in bytes")
+    createdAfter: Optional[int] = Field(default=None, ge=0, le=2**53-1, description="Inclusive creation time in Unix milliseconds")
+    createdBefore: Optional[int] = Field(default=None, ge=0, le=2**53-1, description="Inclusive creation time in Unix milliseconds")
+    modifiedAfter: Optional[int] = Field(default=None, ge=0, le=2**53-1, description="Inclusive modification time in Unix milliseconds")
+    modifiedBefore: Optional[int] = Field(default=None, ge=0, le=2**53-1, description="Inclusive modification time in Unix milliseconds")
+    attributes: Optional[int] = Field(default=None, ge=0, le=2**32-1, description="Windows attribute bit mask, all specified bits must be present")
+    directChildren: bool = False
+    projectMarkers: bool = False
+    sort: Literal["relevance", "name", "recent", "size"] = "relevance"
+    groupBy: Optional[Literal["category", "extension", "parent", "scope"]] = None
+    offset: int = Field(default=0, ge=0, le=10000)
+    @model_validator(mode="after")
+    def validate_ranges(self):
+        if self.strategy != "metadata" and (not self.contentQuery or not self.contentQuery.strip()):
+            raise ValueError("Content search requires contentQuery.")
+        for start, end in ((self.minSize, self.maxSize), (self.createdAfter, self.createdBefore),
+                           (self.modifiedAfter, self.modifiedBefore)):
+            if start is not None and end is not None and start > end:
+                raise ValueError("The lower filter bound must not exceed the upper bound.")
+        return self
     limit: int = Field(default=40, ge=1, le=200)
 
 
-class FileMetadataArgs(StrictModel):
-    path: str = Field(min_length=1, max_length=260)
+class FileMetadataArgs(RequiredFileSelectionArgs):
+    path: Optional[str] = Field(default=None, min_length=1, max_length=32760)
 
 
-class ReadDocumentArgs(StrictModel):
-    path: str = Field(min_length=1, max_length=260)
+class ReadDocumentArgs(RequiredFileSelectionArgs):
+    path: Optional[str] = Field(default=None, min_length=1, max_length=32760)
     maxChars: int = Field(default=8000, ge=500, le=20000)
+    charOffset: int = Field(default=0, ge=0, le=299999, description="Continue the same extraction at nextCharOffset")
+    startPage: Optional[int] = Field(default=None, ge=1, le=100000, description="PDF only, one-based starting page")
+    pageLimit: Optional[int] = Field(default=None, ge=1, le=15, description="PDF only, maximum pages to extract")
 
 
 class WriteFileArgs(StrictModel):

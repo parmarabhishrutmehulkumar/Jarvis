@@ -4,6 +4,7 @@ import { NavSection } from '../types/assistant';
 
 const NAV_ITEMS: Array<{ id: NavSection; label: string }> = [
   { id: 'core', label: 'Core' },
+  { id: 'commands', label: 'Commands' },
   { id: 'memory', label: 'Memory' },
   { id: 'tasks', label: 'Tasks' },
   { id: 'skills', label: 'Skills' },

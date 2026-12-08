@@ -12,6 +12,25 @@ from typing import Any, Dict, List, Optional
 undo_execution: ContextVar[tuple[str, str] | None] = ContextVar('undo_execution', default=None)
 
 
+
+def _encode_audit_json(value: Any, limit: int) -> str:
+    """Keep the audit size limit without storing malformed JSON or raw previews."""
+    encoded = json.dumps(value, default=str)
+    if len(encoded) <= limit:
+        return encoded
+    return json.dumps({"_audit_truncated": True, "originalChars": len(encoded)})
+
+
+def _decode_audit_json(value: Optional[str], default: Any) -> Any:
+    """Tolerate legacy truncated audit records without modifying their contents."""
+    if not value:
+        return default
+    try:
+        return json.loads(value)
+    except (ValueError, TypeError):
+        return {"_audit_invalid_json": True}
+
+
 class AuditDatabase:
     """Thread-safe SQLite store for audit logs, permission overrides, and pending approvals."""
 
@@ -124,8 +143,8 @@ class AuditDatabase:
         created_at: Optional[int] = None,
     ) -> Dict[str, Any]:
         ts = created_at if created_at is not None else int(time.time() * 1000)
-        args_json = json.dumps(args, default=str)[:4000]
-        result_json = json.dumps(result, default=str)[:8000] if result is not None else None
+        args_json = _encode_audit_json(args, 4000)
+        result_json = _encode_audit_json(result, 8000) if result is not None else None
 
         with self._lock:
             self._conn.execute(
@@ -188,8 +207,8 @@ class AuditDatabase:
                     "toolName": row["tool_name"],
                     "status": row["status"],
                     "summary": row["summary"],
-                    "args": json.loads(row["args_json"]) if row["args_json"] else {},
-                    "result": json.loads(row["result_json"]) if row["result_json"] else None,
+                    "args": _decode_audit_json(row["args_json"], {}),
+                    "result": _decode_audit_json(row["result_json"], None),
                     "errorCode": row["error_code"],
                     "errorMessage": row["error_message"],
                     "verified": bool(row["verified"]),

@@ -7,7 +7,7 @@ export enum AssistantState {
   ERROR = 'ERROR',
 }
 
-export type NavSection = 'core' | 'memory' | 'tasks' | 'skills' | 'settings';
+export type NavSection = 'core' | 'commands' | 'memory' | 'tasks' | 'skills' | 'settings';
 
 export type OrbGeometryMode = 'auto' | 'sphere' | 'lattice' | 'torus' | 'geodesic';
 

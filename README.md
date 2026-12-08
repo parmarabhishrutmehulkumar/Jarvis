@@ -1,5 +1,17 @@
 # OPHION
 
+See [F1 filesystem intelligence](./FILESYSTEM_INTELLIGENCE.md) for local catalog controls, query behavior, permissions, and Windows fixture verification.
+
+## Command Center
+
+Open **Commands** in the desktop dashboard. Try `set volume to 40%`, `set brightness to 50%`, `calculate 18 * 7`, `remind me in 20 minutes to stretch`, or `run focus mode`. Recognized typed commands run locally with tool use enabled. Routines use the existing approval and task views. Custom routines support volume, brightness, mute, unmute, and launching an app by exact name.
+
+Reminders and timers use the existing local profile. Overdue items stay in Commands until dismissed. Desktop alerts use Windows notifications when enabled. The notification shows a count and leaves reminder text in the dashboard.
+
+The optional daily USD limit applies to new streamed text requests after recorded estimates reach the cap. Set per-million-token input and output rates in the local environment with `OPHION_PRICING_JSON='{"model-id":{"input":1,"output":4}}'`, replacing the example values with the rates for your configured model. Missing rates count as unpriced. Voice, compatibility endpoints, unsuccessful or unreported usage, and work already in flight fall outside the limit. The system check is local.
+
+The Command Center API is loopback-only and write requests require the local browser origin. For existing non-loopback deployments, set `PROJECT_X_ALLOWED_HOSTS` to the comma-separated exact Host values, including ports where applicable. Local desktop use requires no additional setup.
+
 Futuristic personal AI assistant built with **React 19**, **TypeScript**, **Three.js**, **Node.js / Express / WebSockets**, and an independently runnable **Python 3.11+ Secure Windows Companion**.
 
 ---

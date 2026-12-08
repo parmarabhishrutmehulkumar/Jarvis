@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
+from pathlib import Path
 from threading import Event
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
@@ -20,6 +21,9 @@ from .apps import (
     handle_switch_app,
 )
 from .browser import handle_open_website
+from .file_catalog import FileCatalog
+from .file_objects import file_session
+from ..windows_storage import local_storage
 from .browser_automation import (
     BrowserSessionManager,
     handle_browser_download,
@@ -91,6 +95,7 @@ from .schemas import (
     ReadDocumentArgs,
     RunDevPresetArgs,
     SearchFilesArgs,
+    StrictModel,
     SwitchAppArgs,
     SystemMetricsArgs,
     UiClickArgs,
@@ -130,6 +135,17 @@ _NULLABLE_INTEGER = {"type": ["integer", "null"]}
 
 
 
+def _file_input_schema(model) -> dict:
+    schema = model.model_json_schema()
+    properties = {}
+    for key, value in schema["properties"].items():
+        data = next((part for part in value.get("anyOf", []) if part.get("type") != "null"), value)
+        properties[key] = {**data, "type": "number" if data.get("type") == "integer" else data.get("type", "string")}
+        if "description" in value:
+            properties[key]["description"] = value["description"]
+    return {"type": "object", "properties": properties, "required": schema.get("required", [])}
+
+
 class CapabilityRegistry:
     """Manages all Phase 6 & 7 deterministic Windows capabilities, permissions, confirmations, timeouts, and SQLite audit logs."""
 
@@ -145,6 +161,9 @@ class CapabilityRegistry:
         self.audit_db = audit_db
         self._publish_event = publish_event
         self.browser_manager = BrowserSessionManager(config, security)
+        catalog_path = ":memory:" if config.db_path == ":memory:" else str(
+            Path(config.db_path).resolve().with_name("filesystem-catalog.db"))
+        self.file_catalog = FileCatalog(security, catalog_path, config.catalog_max_mib)
         self._specs: Dict[str, CompanionCapabilitySpec] = self._build_specs()
         self._undo_lock = asyncio.Lock()
 
@@ -163,6 +182,61 @@ class CapabilityRegistry:
                 )
             except Exception:
                 pass
+
+    async def _selected_file(self, args, handler):
+        resolved = dict(args)
+        if args.get("reference"):
+            selected = await asyncio.to_thread(self.file_catalog.references.resolve, args["reference"], args.get("ordinal"),
+                                               unchanged=handler is handle_read_document)
+            resolved["path"] = str(selected.path)
+            resolved["_expected_identity"] = selected.identity
+            resolved["_expected_scope"] = selected.scope
+            if handler is handle_read_document:
+                resolved["_expected_content"] = (selected.info.st_size, selected.info.st_mtime_ns)
+        result = await handler(resolved, self.security)
+        if handler in (handle_list_folder, handle_file_metadata) and file_session.get():
+            await asyncio.to_thread(self._attach_file_references, result)
+        if handler is handle_read_document and args.get("reference") and file_session.get():
+            result["reference"] = self.file_catalog.references.issue(selected)
+        return result
+
+    async def _search_files(self, args, approval_granted):
+        if args.get("includePassages") and not approval_granted:
+            raise SecurityError("APPROVAL_REQUIRED", "Sharing retrieved passages requires explicit approval.")
+        return await handle_search_files(args, self.security, self.file_catalog)
+
+    def _attach_file_references(self, result: dict) -> None:
+        from .file_objects import scoped_object
+
+        try:
+            item = scoped_object(self.security, result["path"])
+        except SecurityError:
+            return
+        result["reference"] = self.file_catalog.references.issue(item)
+        if item.path.parent != item.path:
+            try:
+                result["parentReference"] = self.file_catalog.references.issue(scoped_object(self.security, item.path.parent))
+            except SecurityError:
+                pass
+        if "entries" in result:
+            for entry in result["entries"]:
+                try:
+                    child = scoped_object(self.security, item.path / entry["name"])
+                except SecurityError:
+                    continue
+                entry["reference"] = self.file_catalog.references.issue(child)
+            result["collection"] = self.file_catalog.references.collection(
+                [entry.get("reference") for entry in result["entries"]])
+
+    async def _storage(self, _args: dict) -> dict:
+        roots = self.security.authorized_roots()
+        volumes = await asyncio.to_thread(local_storage, roots)
+        return {"verified": True, "volumes": volumes, "scopeIds": list(roots)}
+
+    async def _developer_preset(self, args: dict) -> dict:
+        if not self.security.get_effective_policy(self.audit_db.get_policy_map())["allowDevWorkspaceWrite"]:
+            raise SecurityError("DEV_PRESETS_DISABLED", "Developer workspace presets are disabled by policy.")
+        return await handle_run_dev_preset(args, self.security)
 
     def _build_specs(self) -> Dict[str, CompanionCapabilitySpec]:
         specs = [
@@ -415,18 +489,18 @@ class CapabilityRegistry:
                     },
                     "required": [],
                 },
-                handler=lambda args: handle_list_folder(args, self.security),
+                handler=lambda args: self._selected_file(args, handle_list_folder),
             ),
             CompanionCapabilitySpec(
                 name="win_search_files",
-                description="Search authorized Windows folders and drives by name or extension. Omit path to search all authorized roots.",
+                description="Find authorized files by name or content. Use metadata for names and properties, keyword for exact content terms, hybrid for meaning and media descriptions, or combined for native discovery alongside content search. Set contentQuery for content and optionally contentKind. Results are index-limited and provide opaque references and source locations. Read relevant files to substantiate an answer. Include passages only if needed and approved for disclosure.",
                 category="windows",
                 permission="win_files_read",
                 risk_level="low",
                 read_only=True,
                 default_enabled=True,
                 default_require_confirmation=False,
-                timeout_seconds=12.0,
+                timeout_seconds=30.0,
                 args_model=SearchFilesArgs,
                 input_schema={
                     "type": "object",
@@ -439,7 +513,16 @@ class CapabilityRegistry:
                     },
                     "required": [],
                 },
-                handler=lambda args: handle_search_files(args, self.security),
+                handler=lambda args: handle_search_files(args, self.security, self.file_catalog),
+                handler_with_ctx=self._search_files,
+            ),
+            CompanionCapabilitySpec(
+                name="win_discover_storage",
+                description="Discover local Windows mounts, available capacity, and authorized scope IDs. Discovery never grants access.",
+                category="windows", permission="win_files_read", risk_level="low", read_only=True,
+                default_enabled=True, default_require_confirmation=False, timeout_seconds=8.0,
+                args_model=StrictModel, input_schema={"type": "object", "properties": {}, "required": []},
+                handler=self._storage,
             ),
             CompanionCapabilitySpec(
                 name="win_file_metadata",
@@ -459,7 +542,7 @@ class CapabilityRegistry:
                     },
                     "required": ["path"],
                 },
-                handler=lambda args: handle_file_metadata(args, self.security),
+                handler=lambda args: self._selected_file(args, handle_file_metadata),
             ),
             CompanionCapabilitySpec(
                 name="win_read_document",
@@ -480,7 +563,7 @@ class CapabilityRegistry:
                     },
                     "required": ["path"],
                 },
-                handler=lambda args: handle_read_document(args, self.security),
+                handler=lambda args: self._selected_file(args, handle_read_document),
             ),
             CompanionCapabilitySpec(
                 name="win_create_folder",
@@ -607,7 +690,7 @@ class CapabilityRegistry:
                     },
                     "required": ["path"],
                 },
-                handler=lambda args: handle_open_path(args, self.security),
+                handler=lambda args: self._selected_file(args, handle_open_path),
             ),
             # --- System Telemetry & Environment Awareness ---
             CompanionCapabilitySpec(
@@ -1146,9 +1229,12 @@ class CapabilityRegistry:
                     },
                     "required": ["path", "preset"],
                 },
-                handler=lambda args: handle_run_dev_preset(args, self.security),
+                handler=self._developer_preset,
             ),
         ]
+        for spec in specs:
+            if spec.args_model in (ListFolderArgs, SearchFilesArgs, FileMetadataArgs, ReadDocumentArgs, OpenPathArgs) and spec.name != "win_discover_storage":
+                spec.input_schema = _file_input_schema(spec.args_model)
         return {spec.name: spec for spec in specs}
 
     async def _list_undo_actions(self) -> Dict[str, Any]:
@@ -1244,6 +1330,7 @@ class CapabilityRegistry:
         request_id: Optional[str] = None,
         approval_granted: bool = False,
         timeout_seconds: Optional[float] = None,
+        context_session: Optional[str] = None,
     ) -> Dict[str, Any]:
         req_id = request_id or f"wreq_{uuid.uuid4().hex[:12]}"
         started = time.monotonic()
@@ -1391,6 +1478,7 @@ class CapabilityRegistry:
 
         execution = undo_execution.set((req_id, tool_name))
         stop_context = execution_stop.set(stop)
+        selection_context = file_session.set(context_session)
         try:
             await self._emit("tool_started", {"requestId": req_id, "toolName": tool_name, "args": {} if tool_name.startswith("win_clipboard_") else clean_args})
             coro = (
@@ -1402,16 +1490,21 @@ class CapabilityRegistry:
             duration_ms = int((time.monotonic() - started) * 1000)
             verified = result.get("verified") is True
             summary = self._summarize_result(tool_name, result)
-            if not verified:
+            if not verified and result.get("outcome") != "dispatched":
                 summary = f"Windows did not verify the result of {tool_name}."
             # Strip raw base64 screenshot payload from SQLite audit storage
             audit_payload = {k: ("[image omitted]" if k == "imageBase64" else v) for k, v in result.items() if k != "clipboardText"}
             if tool_name == "win_read_document":
                 audit_payload.pop("content", None)
+            elif tool_name in {"win_search_files", "win_list_folder"}:
+                audit_payload.pop("matches", None)
+                audit_payload.pop("entries", None)
             elif tool_name == "win_capture_screen":
                 audit_payload.pop("ocr", None)
             elif tool_name == "win_ocr_screen":
                 audit_payload.pop("text", None)
+            for key in ("reference", "parentReference", "collection"):
+                audit_payload.pop(key, None)
             entry = self.audit_db.record_audit(
                 entry_id=f"aud_{uuid.uuid4().hex[:12]}",
                 request_id=req_id,
@@ -1586,6 +1679,7 @@ class CapabilityRegistry:
         finally:
             stop.set()
             execution_stop.reset(stop_context)
+            file_session.reset(selection_context)
             undo_execution.reset(execution)
             self.security.unregister_task(req_id)
 
@@ -1635,7 +1729,8 @@ class CapabilityRegistry:
         if tool_name == "win_list_folder":
             return f"Listed {result.get('totalEntries', 0)} item(s) in {result.get('path')}."
         if tool_name == "win_search_files":
-            return f"Found {result.get('totalMatches', 0)} matching item(s) under {result.get('searchRoot')}."
+            coverage = " Search coverage was partial; absence cannot be determined." if result.get("partial") else ""
+            return f"Returned {result.get('totalMatches', 0)} matching item(s) in the authorized scope.{coverage}"
         if tool_name == "win_file_metadata":
             return f"Inspected {result.get('kind')} '{result.get('name')}' ({result.get('sizeBytes', 0)} bytes)."
         if tool_name == "win_read_document":
@@ -1652,7 +1747,7 @@ class CapabilityRegistry:
             path = result.get('path')
             return f"Verified undo of {action} on {path}." if path else f"Verified restoration of the previous {action} setting."
         if tool_name == "win_open_path":
-            return f"Opened {result.get('kind', 'path')} at {result.get('path')} (verified={result.get('verified')})."
+            return "Windows accepted the open request. The application outcome could not be verified."
         if tool_name == "win_system_metrics":
             cpu = (result.get("cpu") or {}).get("percent")
             mem = (result.get("memory") or {}).get("percent")

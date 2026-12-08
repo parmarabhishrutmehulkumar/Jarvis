@@ -14,6 +14,7 @@ from ..audit_db import AuditDatabase
 from ..config import CompanionConfig
 from ..security import SecurityError, SecurityKernel
 from .apps import _resolve_launch_target
+from .file_objects import scoped_object
 
 ERROR_LINE_RE = re.compile(r"\b(error|exception|traceback|failed|fatal|syntaxerror|typeerror|referenceerror|enoent)\b", re.IGNORECASE)
 
@@ -27,7 +28,26 @@ PREDEFINED_DEV_PRESETS = {
 }
 
 
-def _find_project_config_files(workspace_dir: Path) -> List[str]:
+def _visible_child(security: SecurityKernel, path: Path):
+    try:
+        return scoped_object(security, path, require_local_data=True)
+    except SecurityError:
+        return None
+
+
+def _bounded_workspace_text(security: SecurityKernel, path: Path, *, tail: bool = False) -> str:
+    item = scoped_object(security, path, require_local_data=True)
+    security.validate_safe_file_read(item.path)
+    with item.path.open("rb") as stream:
+        actual = os.fstat(stream.fileno())
+        if not item.identity or (actual.st_dev, actual.st_ino) != item.identity[:2]:
+            raise SecurityError("FILE_IDENTITY_UNVERIFIED", "The workspace file changed before it could be read.")
+        if tail and actual.st_size > 256_000:
+            stream.seek(-256_000, os.SEEK_END)
+        return stream.read(256_000).decode("utf-8", errors="replace")
+
+
+def _find_project_config_files(workspace_dir: Path, security: SecurityKernel) -> List[str]:
     candidates = [
         "package.json",
         "tsconfig.json",
@@ -40,7 +60,7 @@ def _find_project_config_files(workspace_dir: Path) -> List[str]:
         ".env.example",
         "README.md",
     ]
-    return [name for name in candidates if (workspace_dir / name).is_file()]
+    return [name for name in candidates if (item := _visible_child(security, workspace_dir / name)) and not item.directory]
 
 
 async def handle_inspect_workspace(
@@ -56,14 +76,15 @@ async def handle_inspect_workspace(
         raise SecurityError("NOT_A_FOLDER", f"Workspace path '{resolved_dir}' is not a directory.", 404)
 
     def _inspect() -> Dict[str, Any]:
-        config_files = _find_project_config_files(resolved_dir)
+        scoped_object(security, resolved_dir, require_local_data=True)
+        config_files = _find_project_config_files(resolved_dir, security)
         dependencies: Dict[str, Any] = {}
         scripts: Dict[str, str] = {}
 
         pkg_path = resolved_dir / "package.json"
-        if pkg_path.is_file():
+        if "package.json" in config_files:
             try:
-                pkg = json.loads(pkg_path.read_text(encoding="utf-8", errors="replace"))
+                pkg = json.loads(_bounded_workspace_text(security, pkg_path))
                 dependencies["npmDependencies"] = list((pkg.get("dependencies") or {}).keys())[:40]
                 dependencies["npmDevDependencies"] = list((pkg.get("devDependencies") or {}).keys())[:40]
                 scripts = {k: str(v)[:120] for k, v in (pkg.get("scripts") or {}).items()}
@@ -71,11 +92,11 @@ async def handle_inspect_workspace(
                 pass
 
         req_path = resolved_dir / "requirements.txt"
-        if req_path.is_file():
+        if "requirements.txt" in config_files:
             try:
                 lines = [
                     ln.strip()
-                    for ln in req_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                    for ln in _bounded_workspace_text(security, req_path).splitlines()
                     if ln.strip() and not ln.strip().startswith("#")
                 ]
                 dependencies["pythonRequirements"] = lines[:40]
@@ -85,16 +106,14 @@ async def handle_inspect_workspace(
         tree: List[Dict[str, str]] = []
         skip_dirs = {"node_modules", ".git", ".venv", "__pycache__", "dist", "build"}
         for root, dirs, files in os.walk(resolved_dir):
-            dirs[:] = [d for d in sorted(dirs) if d not in skip_dirs and not security._is_reparse_point_or_symlink(Path(root) / d)]
+            dirs[:] = [d for d in sorted(dirs) if d not in skip_dirs and _visible_child(security, Path(root) / d)]
             rel_root = Path(root).relative_to(resolved_dir)
             if len(rel_root.parts) > 3:
                 dirs[:] = []
                 continue
             for fname in sorted(files)[:30]:
                 fpath = Path(root) / fname
-                if security._is_reparse_point_or_symlink(fpath):
-                    continue
-                if fname.lower() == ".env":
+                if not _visible_child(security, fpath):
                     continue
                 rel = str((rel_root / fname) if str(rel_root) != "." else fname)
                 tree.append({"path": rel.replace("\\", "/"), "kind": "file"})
@@ -180,11 +199,12 @@ async def handle_read_dev_logs(
             log_files = [resolved_dir]
         elif resolved_dir.is_dir():
             for root, dirs, files in os.walk(resolved_dir):
-                dirs[:] = [d for d in dirs if d not in {"node_modules", ".git", ".venv"}]
+                dirs[:] = [d for d in dirs if d not in {"node_modules", ".git", ".venv"}
+                           and _visible_child(security, Path(root) / d)]
                 for f in files:
                     if f.lower().endswith((".log", ".err", ".out")) or "error" in f.lower():
                         cand = Path(root) / f
-                        if not security._is_reparse_point_or_symlink(cand):
+                        if _visible_child(security, cand):
                             log_files.append(cand)
                 if len(log_files) >= 8:
                     break
@@ -194,7 +214,7 @@ async def handle_read_dev_logs(
         findings: List[Dict[str, Any]] = []
         for lf in log_files[:8]:
             try:
-                raw_lines = lf.read_text(encoding="utf-8", errors="replace").splitlines()
+                raw_lines = _bounded_workspace_text(security, lf, tail=True).splitlines()
                 tail = raw_lines[-max_lines:]
                 error_lines = [
                     SecurityKernel.redact_sensitive_text(ln)
@@ -204,13 +224,13 @@ async def handle_read_dev_logs(
                 findings.append(
                     {
                         "file": str(lf),
-                        "totalLines": len(raw_lines),
+                        "sampledLines": len(raw_lines),
                         "errorLineCount": len(error_lines),
                         "errorLines": error_lines[:25],
                         "tailPreview": [SecurityKernel.redact_sensitive_text(ln) for ln in tail[-20:]],
                     }
                 )
-            except OSError:
+            except (OSError, SecurityError):
                 continue
 
         return {
@@ -254,7 +274,8 @@ async def handle_run_dev_preset(
             git_exe = shutil.which("git")
             if not git_exe:
                 raise SecurityError("DEPENDENCY_MISSING", "git executable not found in PATH.", 404)
-            return [git_exe, "status", "--short", "--branch"]
+            return [git_exe, "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
+                    "--no-optional-locks", "status", "--short", "--branch"]
         if preset in ("npm_test", "npm_build", "tsc_check"):
             npm_exe = shutil.which("npm.cmd" if sys.platform == "win32" else "npm")
             if not npm_exe:

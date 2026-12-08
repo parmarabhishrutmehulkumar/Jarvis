@@ -9,6 +9,7 @@ import { SkillsView } from './components/SkillsView';
 import { SettingsView } from './components/SettingsView';
 import { NativeOrb } from './components/NativeOrb';
 import { ScreenCaptureIndicator } from './components/ScreenCaptureIndicator';
+import { CommandCenterView } from './components/CommandCenterView';
 
 function WorkspaceShell() {
   const { activeSection } = useAssistant();
@@ -29,6 +30,7 @@ function WorkspaceShell() {
       {/* Modular Workspace Views */}
       {activeSection !== 'core' && (
         <div className="fixed inset-0 top-16 z-20 overflow-y-auto bg-black/88">
+          {activeSection === 'commands' && <CommandCenterView />}
           {activeSection === 'memory' && <MemoryView />}
           {activeSection === 'tasks' && <TasksView />}
           {activeSection === 'skills' && <SkillsView />}

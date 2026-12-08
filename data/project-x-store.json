@@ -1,5 +1,107 @@
 {
+  "commandCenter": {
+    "routines": [
+      {
+        "id": "b3105c1d-632e-44e3-a46e-81c3c07156e3",
+        "name": "Fixture focus",
+        "steps": [
+          {
+            "toolName": "win_volume",
+            "args": {
+              "action": "mute"
+            },
+            "title": "Mute speakers"
+          },
+          {
+            "toolName": "win_launch_app",
+            "args": {
+              "appName": "Clock",
+              "exact": true
+            },
+            "title": "Open Clock"
+          }
+        ]
+      }
+    ],
+    "reminders": [
+      {
+        "id": "9dc10d45-b685-47c1-94e4-5a79ce2827c3",
+        "text": "Fixture",
+        "dueAt": 1796722732999,
+        "kind": "reminder",
+        "notifiedAt": 1796722732999
+      },
+      {
+        "id": "ef6056bd-cb03-4e1d-a7e8-0ab0bcb20ac2",
+        "text": "valid",
+        "dueAt": 1796722734111,
+        "kind": "reminder"
+      }
+    ],
+    "usage": [
+      {
+        "day": "2026-12-08",
+        "estimatedUsd": 0.03,
+        "requests": 2,
+        "tokens": 35000,
+        "unpriced": 1
+      }
+    ],
+    "dailyCapUsd": 0.02
+  },
   "memories": [
+    {
+      "id": "af84c9b2-3b7f-4a45-bf90-13035dd249a4",
+      "title": "Skill Workflow: Persist Check ebab0b",
+      "content": "Approved reusable workflow \"wf_persist_check_ebab0b\" (v1.0.0): Reusable declarative workflow composed from: calculate_expression.. Steps: calculate_expression. Trigger hints: persist, math, check, workflow.",
+      "category": "procedure",
+      "memoryType": "procedural",
+      "sensitivity": "standard",
+      "confidence": "confirmed",
+      "certaintyScore": 0.98,
+      "importance": 4,
+      "source": "system",
+      "tags": [
+        "dynamic_skill",
+        "wf_persist_check_ebab0b",
+        "persist",
+        "math",
+        "check",
+        "workflow"
+      ],
+      "conflictKey": "skill:wf_persist_check_ebab0b",
+      "version": 1,
+      "expiresAt": null,
+      "accessCount": 0,
+      "createdAt": "2026-12-08T09:38:49.811Z",
+      "updatedAt": "2026-12-08T09:38:49.811Z"
+    },
+    {
+      "id": "a6e291ed-5d32-4b6a-9ec8-1ded1fa63ff9",
+      "title": "Skill Workflow: Hash Check 59e03b",
+      "content": "Approved reusable workflow \"wf_hash_check_59e03b\" (v1.0.0): Reusable declarative workflow composed from: create_note.. Steps: create_note. Trigger hints: hash, check, note, workflow.",
+      "category": "procedure",
+      "memoryType": "procedural",
+      "sensitivity": "standard",
+      "confidence": "confirmed",
+      "certaintyScore": 0.98,
+      "importance": 4,
+      "source": "system",
+      "tags": [
+        "dynamic_skill",
+        "wf_hash_check_59e03b",
+        "hash",
+        "check",
+        "note",
+        "workflow"
+      ],
+      "conflictKey": "skill:wf_hash_check_59e03b",
+      "version": 1,
+      "expiresAt": null,
+      "accessCount": 0,
+      "createdAt": "2026-12-08T09:38:49.245Z",
+      "updatedAt": "2026-12-08T09:38:49.245Z"
+    },
     {
       "id": "8d19645f-a0a3-469b-a85a-cb4ba33bbd2e",
       "title": "Skill Workflow: Persist Check f99a2f",
@@ -22,9 +124,10 @@
       "conflictKey": "skill:wf_persist_check_f99a2f",
       "version": 1,
       "expiresAt": null,
-      "accessCount": 0,
+      "lastAccessedAt": "2026-12-08T09:38:48.517Z",
+      "accessCount": 1,
       "createdAt": "2026-12-06T16:38:05.298Z",
-      "updatedAt": "2026-12-06T16:38:05.298Z"
+      "updatedAt": "2026-12-08T09:38:48.520Z"
     },
     {
       "id": "bf518a7e-cb40-481e-afac-2699a3547010",
@@ -48,9 +151,10 @@
       "conflictKey": "skill:wf_hash_check_f75191",
       "version": 1,
       "expiresAt": null,
-      "accessCount": 0,
+      "lastAccessedAt": "2026-12-08T09:38:48.529Z",
+      "accessCount": 1,
       "createdAt": "2026-12-06T16:38:05.171Z",
-      "updatedAt": "2026-12-06T16:38:05.171Z"
+      "updatedAt": "2026-12-08T09:38:48.533Z"
     },
     {
       "id": "b9abd091-501f-4bd8-8aa2-a43416c03fe4",
@@ -92,10 +196,10 @@
       "conflictKey": "skill:wf_persist_check_631412",
       "version": 1,
       "expiresAt": null,
-      "lastAccessedAt": "2026-12-06T16:38:04.547Z",
-      "accessCount": 1,
+      "lastAccessedAt": "2026-12-08T09:38:48.541Z",
+      "accessCount": 2,
       "createdAt": "2026-12-06T16:26:03.042Z",
-      "updatedAt": "2026-12-06T16:38:04.550Z"
+      "updatedAt": "2026-12-08T09:38:48.544Z"
     },
     {
       "id": "1b210557-5cfa-416b-be1f-0cb51a9ddb0f",
@@ -119,19 +223,202 @@
       "conflictKey": "skill:wf_hash_check_3ebcb8",
       "version": 1,
       "expiresAt": null,
-      "lastAccessedAt": "2026-12-06T16:38:04.556Z",
-      "accessCount": 1,
+      "lastAccessedAt": "2026-12-08T09:38:48.551Z",
+      "accessCount": 2,
       "createdAt": "2026-12-06T16:26:02.880Z",
-      "updatedAt": "2026-12-06T16:38:04.560Z"
+      "updatedAt": "2026-12-08T09:38:48.555Z"
     }
   ],
   "tasks": [],
   "notes": [],
   "generatedDocuments": [],
   "uploadedFiles": [],
-  "agentRuns": [],
+  "agentRuns": [
+    {
+      "id": "61c54568-d9a1-47f8-8b53-5850e9733223",
+      "sessionId": "fixture-command",
+      "objective": "run routine Fixture focus",
+      "state": "AWAITING_APPROVAL",
+      "language": "english",
+      "primaryProvider": "gemini",
+      "model": "local-windows-control",
+      "plan": [
+        {
+          "toolName": "win_volume",
+          "args": {
+            "action": "mute"
+          },
+          "title": "Mute speakers",
+          "stepId": "step_0",
+          "index": 0,
+          "description": "Mute speakers",
+          "dependsOn": [],
+          "status": "verified",
+          "attempts": 1,
+          "idempotencyKey": "61c54568-d9a1-47f8-8b53-5850e9733223:step_0:win_volume:3970e6a87ebc9e555e3288d2",
+          "startedAt": "2026-12-08T09:38:48.737Z",
+          "completedAt": "2026-12-08T09:38:48.859Z",
+          "outputSummary": "Muted",
+          "outputData": {
+            "verified": true
+          },
+          "verificationEvidence": "Fixture"
+        },
+        {
+          "toolName": "win_launch_app",
+          "args": {
+            "appName": "Clock",
+            "exact": true
+          },
+          "title": "Open Clock",
+          "stepId": "step_1",
+          "index": 1,
+          "description": "Open Clock",
+          "dependsOn": [
+            "step_0"
+          ],
+          "status": "awaiting_approval",
+          "attempts": 1,
+          "idempotencyKey": "61c54568-d9a1-47f8-8b53-5850e9733223:step_1:win_launch_app:31f09051988094fb4293bcd4",
+          "startedAt": "2026-12-08T09:38:48.876Z"
+        }
+      ],
+      "currentStepIndex": 1,
+      "observations": [
+        {
+          "id": "9a2c8da9-4f3f-4dc4-9c9c-b466e5341c6d",
+          "timestamp": "2026-12-08T09:38:48.859Z",
+          "stepId": "step_0",
+          "toolName": "win_volume",
+          "ok": true,
+          "summary": "Muted",
+          "latencyMs": 2,
+          "verificationPassed": true,
+          "verificationEvidence": "Fixture"
+        }
+      ],
+      "replansUsed": 0,
+      "maxReplans": 2,
+      "pendingApproval": {
+        "stepId": "step_1",
+        "toolName": "win_launch_app",
+        "args": {
+          "appName": "Clock",
+          "exact": true
+        },
+        "riskLevel": "high",
+        "requiredPermissions": [],
+        "reason": "High-risk or destructive operation \"win_launch_app\" requires user approval.",
+        "requestedAt": "2026-12-08T09:38:48.885Z"
+      },
+      "currentTarget": "win_launch_app: Open Clock",
+      "lastObservationSummary": "Muted",
+      "artifacts": [
+        {
+          "kind": "windows_action",
+          "id": "win_volume",
+          "label": "win_volume"
+        }
+      ],
+      "verificationSummary": null,
+      "finalSummary": null,
+      "error": null,
+      "usage": {
+        "promptTokens": 0,
+        "completionTokens": 0,
+        "totalTokens": 0
+      },
+      "latencyMs": 0,
+      "createdAt": "2026-12-08T09:38:48.658Z",
+      "updatedAt": "2026-12-08T09:38:48.895Z",
+      "completedAt": null,
+      "checkpointId": "chk_61c54568-d9a"
+    },
+    {
+      "id": "1f5e87e9-1ec1-4fa0-9030-5060871bc6b4",
+      "sessionId": "live-screen-fixture",
+      "liveVisualOnly": true,
+      "objective": "Voice request: analyze_screen_multimodal",
+      "state": "COMPLETED",
+      "language": "multilingual",
+      "primaryProvider": "gemini",
+      "model": "gemini-4-live",
+      "plan": [
+        {
+          "stepId": "step_0",
+          "index": 0,
+          "title": "Approve analyze_screen_multimodal",
+          "description": "Tool \"analyze_screen_multimodal\" requires explicit user confirmation.",
+          "toolName": "analyze_screen_multimodal",
+          "args": {
+            "question": "What color is the fixture?"
+          },
+          "dependsOn": [],
+          "status": "verified",
+          "attempts": 2,
+          "idempotencyKey": "1f5e87e9-1ec1-4fa0-9030-5060871bc6b4:step_0:analyze_screen_multimodal:f1e2524bcaf8b1941b40f398",
+          "startedAt": "2026-12-08T09:38:48.201Z",
+          "completedAt": "2026-12-08T09:38:48.223Z",
+          "outputSummary": "Captured fixture",
+          "outputData": {
+            "deliveredToLiveCall": true,
+            "capturedAt": "fixture"
+          },
+          "verificationEvidence": "Verified screenshot bytes delivered to the active Gemini Live turn."
+        }
+      ],
+      "currentStepIndex": 1,
+      "observations": [
+        {
+          "id": "69bde4da-0043-49a4-92ca-b2dcef680738",
+          "timestamp": "2026-12-08T09:38:48.223Z",
+          "stepId": "step_0",
+          "toolName": "analyze_screen_multimodal",
+          "ok": true,
+          "summary": "Captured fixture",
+          "latencyMs": 3,
+          "verificationPassed": true,
+          "verificationEvidence": "Verified screenshot bytes delivered to the active Gemini Live turn.",
+          "untrustedContent": true
+        }
+      ],
+      "replansUsed": 0,
+      "maxReplans": 1,
+      "pendingApproval": null,
+      "artifacts": [],
+      "verificationSummary": "analyze_screen_multimodal: Verified screenshot bytes delivered to the active Gemini Live turn.",
+      "finalSummary": "Captured fixture",
+      "error": null,
+      "usage": {
+        "promptTokens": 0,
+        "completionTokens": 0,
+        "totalTokens": 0
+      },
+      "latencyMs": 41,
+      "createdAt": "2026-12-08T09:38:47.669Z",
+      "updatedAt": "2026-12-08T09:38:48.252Z",
+      "completedAt": "2026-12-08T09:38:48.242Z",
+      "currentTarget": "analyze_screen_multimodal: Approve analyze_screen_multimodal",
+      "lastObservationSummary": "Captured fixture",
+      "checkpointId": "chk_1f5e87e9-1ec",
+      "partialCompletion": null
+    }
+  ],
   "dynamicSkills": [],
   "capabilityGaps": [
+    {
+      "id": "ae7f8eec-bdec-4f34-97b1-7c33a2669019",
+      "objective": "Create a folder called Research on my Desktop and open it",
+      "sessionId": "hosted-win-test",
+      "runId": "c185cabc-463c-42d4-96ba-c67e526ca5ac",
+      "category": "companion_disconnected",
+      "summary": "Local Windows Companion is disconnected.",
+      "rationale": "Matching Windows capabilities exist in the protocol, but the local Windows Companion bridge is currently offline.",
+      "matchedExistingCapabilities": [],
+      "recommendedAction": "connect_companion",
+      "createdAt": "2026-12-08T09:38:47.982Z",
+      "resolvedAt": null
+    },
     {
       "id": "4a0eb50c-cce5-45ab-a928-4c4326127916",
       "objective": "Create a folder called Research on my Desktop and open it",
@@ -160,6 +447,79 @@
     }
   ],
   "checkpoints": [
+    {
+      "checkpointId": "chk_8d1ea4bf-f72",
+      "runId": "8d1ea4bf-f724-4aef-9479-020627adb4b3",
+      "sessionId": "phase8-resume-96f179",
+      "objective": "Compute revenue projection (40 * 5)",
+      "state": "COMPLETED",
+      "completedStepIds": [
+        "step_resumed_0"
+      ],
+      "nextStepIndex": 1,
+      "idempotencyKeys": [
+        "8d1ea4bf-f724-4aef-9479-020627adb4b3:step_resumed_0:wf_resume_calc_d59040:e003148b31176ac68fa888b9"
+      ],
+      "artifactCount": 0,
+      "updatedAt": "2026-12-08T09:38:50.501Z",
+      "resumable": false,
+      "lastError": null
+    },
+    {
+      "checkpointId": "chk_3da02576-c8c",
+      "runId": "3da02576-c8ce-4d5d-ad2a-c1e2feaaeb13",
+      "sessionId": "test-approval",
+      "objective": "Delete task Temporary Delete Candidate",
+      "state": "COMPLETED",
+      "completedStepIds": [
+        "step_0"
+      ],
+      "nextStepIndex": 1,
+      "idempotencyKeys": [
+        "3da02576-c8ce-4d5d-ad2a-c1e2feaaeb13:step_0:delete_task:7f64da9120bf3a136b8b1c1b"
+      ],
+      "artifactCount": 0,
+      "updatedAt": "2026-12-08T09:38:49.408Z",
+      "resumable": false,
+      "lastError": null
+    },
+    {
+      "checkpointId": "chk_61c54568-d9a",
+      "runId": "61c54568-d9a1-47f8-8b53-5850e9733223",
+      "sessionId": "fixture-command",
+      "objective": "run routine Fixture focus",
+      "state": "AWAITING_APPROVAL",
+      "completedStepIds": [
+        "step_0"
+      ],
+      "nextStepIndex": 1,
+      "idempotencyKeys": [
+        "61c54568-d9a1-47f8-8b53-5850e9733223:step_0:win_volume:3970e6a87ebc9e555e3288d2",
+        "61c54568-d9a1-47f8-8b53-5850e9733223:step_1:win_launch_app:31f09051988094fb4293bcd4"
+      ],
+      "artifactCount": 1,
+      "updatedAt": "2026-12-08T09:38:48.885Z",
+      "resumable": false,
+      "lastError": null
+    },
+    {
+      "checkpointId": "chk_1f5e87e9-1ec",
+      "runId": "1f5e87e9-1ec1-4fa0-9030-5060871bc6b4",
+      "sessionId": "live-screen-fixture",
+      "objective": "Voice request: analyze_screen_multimodal",
+      "state": "COMPLETED",
+      "completedStepIds": [
+        "step_0"
+      ],
+      "nextStepIndex": 1,
+      "idempotencyKeys": [
+        "1f5e87e9-1ec1-4fa0-9030-5060871bc6b4:step_0:analyze_screen_multimodal:f1e2524bcaf8b1941b40f398"
+      ],
+      "artifactCount": 0,
+      "updatedAt": "2026-12-08T09:38:48.242Z",
+      "resumable": false,
+      "lastError": null
+    },
     {
       "checkpointId": "chk_fd6523ba-a80",
       "runId": "fd6523ba-a809-4189-98da-f771fa755de3",
@@ -235,6 +595,34 @@
   ],
   "idempotencyRecords": [
     {
+      "key": "3da02576-c8ce-4d5d-ad2a-c1e2feaaeb13:step_0:delete_task:7f64da9120bf3a136b8b1c1b",
+      "capabilityName": "delete_task",
+      "argsHash": "7f64da9120bf3a136b8b1c1b",
+      "runId": "3da02576-c8ce-4d5d-ad2a-c1e2feaaeb13",
+      "stepId": "step_0",
+      "outcomeData": {
+        "deletedId": "8015dda8-c665-46c6-ab4b-ff8500ce10c4",
+        "deletedTitle": "Temporary Delete Candidate"
+      },
+      "outcomeSummary": "Deleted task \"Temporary Delete Candidate\"",
+      "verificationEvidence": "Tool \"delete_task\" completed cleanly (Deleted task \"Temporary Delete Candidate\").",
+      "mutatedStore": "tasks",
+      "createdAt": "2026-12-08T09:38:49.368Z"
+    },
+    {
+      "key": "61c54568-d9a1-47f8-8b53-5850e9733223:step_0:win_volume:3970e6a87ebc9e555e3288d2",
+      "capabilityName": "win_volume",
+      "argsHash": "3970e6a87ebc9e555e3288d2",
+      "runId": "61c54568-d9a1-47f8-8b53-5850e9733223",
+      "stepId": "step_0",
+      "outcomeData": {
+        "verified": true
+      },
+      "outcomeSummary": "Muted",
+      "verificationEvidence": "Fixture",
+      "createdAt": "2026-12-08T09:38:48.843Z"
+    },
+    {
       "key": "fd6523ba-a809-4189-98da-f771fa755de3:step_0:delete_task:b142141e7eccf50a6224beb0",
       "capabilityName": "delete_task",
       "argsHash": "b142141e7eccf50a6224beb0",
@@ -293,6 +681,7 @@
     "minimizedTrayStartup": true,
     "lifecycleNotifications": true,
     "micMuted": false,
+    "assistantDisabled": false,
     "micDevicePreferred": "default",
     "postSpeechCooldownMs": 1200
   }

@@ -3,8 +3,8 @@
     "test-approval": {
       "sessionId": "test-approval",
       "createdAt": "2026-12-06T16:17:32.311Z",
-      "updatedAt": "2026-12-06T16:38:06.306Z",
-      "turnCount": 4,
+      "updatedAt": "2026-12-08T09:38:49.429Z",
+      "turnCount": 5,
       "currentObjective": "Approved step_0 for: Delete task Temporary Delete Candidate",
       "activeTopic": "approved step_0 delete task temporary",
       "preferredLanguage": "english",
@@ -16,22 +16,22 @@
           "key": "named_entity",
           "value": "Temporary Delete Candidate",
           "kind": "topic",
-          "sourceTurn": 4,
-          "updatedAt": "2026-12-06T16:38:06.306Z"
+          "sourceTurn": 5,
+          "updatedAt": "2026-12-08T09:38:49.429Z"
         },
         {
           "key": "quoted_target",
           "value": "Temporary Delete Candidate",
           "kind": "reference",
-          "sourceTurn": 4,
-          "updatedAt": "2026-12-06T16:38:06.306Z"
+          "sourceTurn": 5,
+          "updatedAt": "2026-12-08T09:38:49.429Z"
         }
       ],
       "recentExecutions": [],
       "pendingFollowUp": null,
       "interruptedTurn": null,
-      "compressedSummary": "",
-      "summarizedTurnCount": 0,
+      "compressedSummary": "[T1 · approved step_0 delete task temporary] U: Approved step_0 for: Delete task Temporary Delete Candidate -> A: Deleted task \"Temporary Delete Candidate\" [tools: delete_task]",
+      "summarizedTurnCount": 1,
       "turns": [
         {
           "id": "8b1a15c1-052f-4104-9dc3-ddfbea7b4995",
@@ -95,6 +95,22 @@
           ],
           "interrupted": false,
           "timestamp": "2026-12-06T16:38:06.306Z",
+          "estimatedTokens": 28
+        },
+        {
+          "id": "705298fb-b8ce-4055-9618-960ebe055bac",
+          "turnIndex": 5,
+          "userPrompt": "Approved step_0 for: Delete task Temporary Delete Candidate",
+          "assistantResponse": "Deleted task \"Temporary Delete Candidate\"",
+          "language": "english",
+          "topic": "approved step_0 delete task temporary",
+          "objective": "Approved step_0 for: Delete task Temporary Delete Candidate",
+          "source": "text",
+          "toolsUsed": [
+            "delete_task"
+          ],
+          "interrupted": false,
+          "timestamp": "2026-12-08T09:38:49.429Z",
           "estimatedTokens": 28
         }
       ]
@@ -325,6 +341,120 @@
           "interrupted": false,
           "timestamp": "2026-12-06T16:38:03.830Z",
           "estimatedTokens": 23
+        }
+      ]
+    },
+    "test-topic-switch-0deef51e": {
+      "sessionId": "test-topic-switch-0deef51e",
+      "createdAt": "2026-12-08T09:38:47.511Z",
+      "updatedAt": "2026-12-08T09:38:47.511Z",
+      "turnCount": 1,
+      "currentObjective": "Help me optimize Three.js particle shaders for 60fps performance.",
+      "activeTopic": "help optimize three js particle",
+      "preferredLanguage": "english",
+      "activeTaskIds": [],
+      "activeTaskTitles": [],
+      "lastReferencedEntity": null,
+      "entities": [],
+      "recentExecutions": [],
+      "pendingFollowUp": null,
+      "interruptedTurn": null,
+      "compressedSummary": "",
+      "summarizedTurnCount": 0,
+      "turns": [
+        {
+          "id": "6da91c73-23b2-4b6e-b835-f2fd06123815",
+          "turnIndex": 1,
+          "userPrompt": "Help me optimize Three.js particle shaders for 60fps performance.",
+          "assistantResponse": "Use instanced attributes and keep pixel ratio capped on integrated GPUs.",
+          "language": "english",
+          "topic": "help optimize three js particle",
+          "objective": "Help me optimize Three.js particle shaders for 60fps performance.",
+          "source": "text",
+          "toolsUsed": [],
+          "interrupted": false,
+          "timestamp": "2026-12-08T09:38:47.511Z",
+          "estimatedTokens": 38
+        }
+      ]
+    },
+    "live-screen-fixture": {
+      "sessionId": "live-screen-fixture",
+      "createdAt": "2026-12-08T09:38:48.309Z",
+      "updatedAt": "2026-12-08T09:38:48.309Z",
+      "turnCount": 1,
+      "currentObjective": "Approved step_0 for: Voice request: analyze_screen_multimodal",
+      "activeTopic": "approved step_0 voice request analyze_screen_multimodal",
+      "preferredLanguage": "english",
+      "activeTaskIds": [],
+      "activeTaskTitles": [],
+      "lastReferencedEntity": null,
+      "entities": [],
+      "recentExecutions": [],
+      "pendingFollowUp": null,
+      "interruptedTurn": null,
+      "compressedSummary": "",
+      "summarizedTurnCount": 0,
+      "turns": [
+        {
+          "id": "4fc81cac-944b-449d-9bea-146263195b28",
+          "turnIndex": 1,
+          "userPrompt": "Approved step_0 for: Voice request: analyze_screen_multimodal",
+          "assistantResponse": "Captured fixture",
+          "language": "english",
+          "topic": "approved step_0 voice request analyze_screen_multimodal",
+          "objective": "Approved step_0 for: Voice request: analyze_screen_multimodal",
+          "source": "text",
+          "toolsUsed": [
+            "analyze_screen_multimodal"
+          ],
+          "interrupted": false,
+          "timestamp": "2026-12-08T09:38:48.309Z",
+          "estimatedTokens": 22
+        }
+      ]
+    },
+    "fixture-command": {
+      "sessionId": "fixture-command",
+      "createdAt": "2026-12-08T09:38:48.655Z",
+      "updatedAt": "2026-12-08T09:38:48.902Z",
+      "turnCount": 1,
+      "currentObjective": "run routine Fixture focus",
+      "activeTopic": "run routine fixture focus",
+      "preferredLanguage": "english",
+      "activeTaskIds": [],
+      "activeTaskTitles": [],
+      "lastReferencedEntity": "win_launch_app",
+      "entities": [
+        {
+          "key": "quoted_target",
+          "value": "win_launch_app",
+          "kind": "reference",
+          "sourceTurn": 1,
+          "updatedAt": "2026-12-08T09:38:48.902Z"
+        }
+      ],
+      "recentExecutions": [],
+      "pendingFollowUp": null,
+      "interruptedTurn": null,
+      "compressedSummary": "",
+      "summarizedTurnCount": 0,
+      "turns": [
+        {
+          "id": "249f95cb-5df2-4b6b-bcb9-0accb6cd9722",
+          "turnIndex": 1,
+          "userPrompt": "run routine Fixture focus",
+          "assistantResponse": "High-risk or destructive operation \"win_launch_app\" requires user approval.",
+          "language": "english",
+          "topic": "run routine fixture focus",
+          "objective": "run routine Fixture focus",
+          "source": "text",
+          "toolsUsed": [
+            "win_volume"
+          ],
+          "interrupted": false,
+          "timestamp": "2026-12-08T09:38:48.902Z",
+          "estimatedTokens": 28
         }
       ]
     }
