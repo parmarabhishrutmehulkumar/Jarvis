@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional
 
 from ..audit_db import AuditDatabase
 from ..security import SecurityError, SecurityKernel, require_active_execution
+from .desktop_input import desktop_to_thread
 from .environment import _enumerate_windows_enriched_sync, _is_uia_password_control
 from .windows_ui import _log_gui_failure, _process_token, _window_owner
 
@@ -25,7 +26,8 @@ ALLOWED_SAFE_SHORTCUTS = {
     'shift+tab': (0x10, 0x09),
     **{f'ctrl+{key.lower()}': (0x11, ord(key)) for key in 'FSCVAZL'},
     'pageup': (0x21,), 'pagedown': (0x22,), 'end': (0x23,), 'home': (0x24,),
-    'up': (0x26,), 'down': (0x28,),
+    'up': (0x26,), 'down': (0x28,), 'left': (0x25,), 'right': (0x27,),
+    'backspace': (0x08,), 'shift+left': (0x10, 0x25), 'shift+right': (0x10, 0x27),
 }
 
 
@@ -58,6 +60,14 @@ def _uia_pattern(control: Any, pattern_id: int):
 
 
 def _send_shortcut(target: Dict[str, Any], user32: Any, shortcut: str, expected_control: Any) -> int:
+    keys = ALLOWED_SAFE_SHORTCUTS[shortcut]
+    flags = [1 if 0x21 <= key <= 0x28 else 0 for key in keys]
+    down = [auto.KeyboardInput(key, 0, flag) for key, flag in zip(keys, flags)]
+    up = [auto.KeyboardInput(key, 0, flag | 2) for key, flag in reversed(list(zip(keys, flags)))]
+    return _send_keyboard(target, user32, expected_control, down + up, up)
+
+
+def _send_keyboard(target, user32, expected_control, events, release_keys=()) -> int:
     require_active_execution()
     hwnd = int(target['hwnd'])
     sender = _process_token(os.getpid())
@@ -69,11 +79,7 @@ def _send_shortcut(target: Dict[str, Any], user32: Any, shortcut: str, expected_
     if any(user32.GetAsyncKeyState(key) & 0x8000 for key in (0x10, 0x11, 0x12, 0x5B, 0x5C)):
         raise SecurityError('INPUT_MODIFIER_HELD', 'Release the modifier keys before sending the shortcut.', 409)
 
-    keys = ALLOWED_SAFE_SHORTCUTS[shortcut]
-    flags = [1 if 0x21 <= key <= 0x28 else 0 for key in keys]
-    down = [auto.KeyboardInput(key, 0, flag) for key, flag in zip(keys, flags)]
-    up = [auto.KeyboardInput(key, 0, flag | 2) for key, flag in reversed(list(zip(keys, flags)))]
-    batch = (auto.INPUT * (len(down) + len(up)))(*down, *up)
+    batch = (auto.INPUT * len(events))(*events)
     send = user32.SendInput
     send.argtypes = (wintypes.UINT, ctypes.POINTER(auto.INPUT), ctypes.c_int)
     send.restype = wintypes.UINT
@@ -86,9 +92,8 @@ def _send_shortcut(target: Dict[str, Any], user32: Any, shortcut: str, expected_
     error = ctypes.get_last_error()
     if sent != len(batch):
         # Release only keys whose down events Windows accepted without their corresponding up events.
-        pressed = min(sent, len(down))
-        released = max(0, sent - len(down))
-        pending = up[len(down) - pressed + released:]
+        key_count = len(release_keys)
+        pending = release_keys[key_count - min(sent, key_count) + max(0, sent - key_count):]
         if pending:
             release = (auto.INPUT * len(pending))(*pending)
             send(len(release), release, ctypes.sizeof(auto.INPUT))
@@ -204,7 +209,11 @@ async def handle_focus_window(
     action = str(args.get("action", "focus")).lower()
 
     win_data = await asyncio.to_thread(_enumerate_windows_enriched_sync, 200)
-    match = (_resolve_target_window({'hwnd': args.get('hwnd'), 'windowTitle': target}, win_data)
+    active = not target and args.get('hwnd') is None
+    if active and action not in ('minimize', 'maximize', 'restore'):
+        raise SecurityError('GUI_TARGET_REQUIRED', 'Provide the handle or title of the intended window.', 400)
+    match = (win_data['activeWindow'] if active else
+             _resolve_target_window({'hwnd': args.get('hwnd'), 'windowTitle': target}, win_data)
              if args.get('hwnd') is not None else _find_matching_window(target, win_data.get('openWindows', [])))
     if not match:
         raise SecurityError(
@@ -225,10 +234,15 @@ async def handle_focus_window(
         from .apps import ctypes_win32, _set_foreground, _validate_app_window, _wait_for_window
         user32 = ctypes_win32()
         _validate_app_window(match, user32, security, policy)
+        if active:
+            _confirm_foreground(match, user32)
         require_active_execution()
         WM_CLOSE = 0x0010
         state_result = {}
 
+        if action in ('move', 'resize', 'snap', 'monitor'):
+            from .window_geometry import arrange_window
+            return arrange_window(match, user32, args)
         if action in ('minimize', 'maximize', 'restore'):
             from .window_state import change_window_state
             state_result = change_window_state(user32, match, action, audit_db)
@@ -259,7 +273,7 @@ async def handle_focus_window(
             "foregroundAfter": fg,
         }
 
-    return await asyncio.to_thread(_perform_window_action)
+    return await desktop_to_thread(_perform_window_action)
 
 
 def _locate_uia_control(
@@ -317,55 +331,108 @@ async def handle_ui_click(args: Dict[str, Any], security: SecurityKernel, audit_
 
     def click():
         user32, hwnd = _prepare_target(target, require_foreground=False)
-        coordinate = False
         with _uia_session(user32, hwnd, 'Invoke'):
             root = auto.ControlFromHandle(hwnd)
             control = _locate_uia_control(root, name=name, role=role, automation_id=automation_id) if (name or automation_id) else None
-            if control is None and args.get('allowCoordinateFallback') and args.get('x') is not None and args.get('y') is not None:
-                _confirm_foreground(target, user32)
-                control = auto.ControlFromPoint(int(args['x']), int(args['y']))
-                coordinate = True
+            if control is None and args.get('x') is not None and args.get('y') is not None:
+                raise SecurityError('DESKTOP_OBSERVATION_REQUIRED', 'Use win_pointer with a fresh observation for screen coordinates.', 409)
             _validate_control(control, target, security, hwnd)
             pattern = _uia_pattern(control, auto.PatternId.InvokePattern)
-            if pattern is None and coordinate:
-                verified = _click_verified_point(target, user32, control, int(args["x"]), int(args["y"]))
+            if pattern is None:
+                selection = _uia_pattern(control, auto.PatternId.SelectionItemPattern)
+                toggle = _uia_pattern(control, auto.PatternId.TogglePattern)
+                if selection is not None or toggle is not None:
+                    from .apps import _wait_for_window
+                    _revalidate_target(target, user32)
+                    require_active_execution()
+                    if selection is not None:
+                        selection.Select()
+                        method = 'windows_uia_select'
+                        verified = _wait_for_window(lambda: bool(selection.IsSelected), 0.5)
+                    else:
+                        state = toggle.ToggleState
+                        toggle.Toggle()
+                        method = 'windows_uia_toggle'
+                        verified = _wait_for_window(lambda: toggle.ToggleState != state, 0.5)
+                    return {'clicked': True, 'verified': verified, 'outcome': 'verified' if verified else 'dispatched',
+                            'method': method, 'elementName': name, 'targetWindow': target}
+            if pattern is None and args.get('allowCoordinateFallback'):
+                _prepare_target(target)
+                _validate_control(control, target, security, hwnd)
+                rect = control.BoundingRectangle
+                if control.IsOffscreen or not rect or rect.right <= rect.left or rect.bottom <= rect.top:
+                    raise SecurityError('UI_ELEMENT_NOT_VISIBLE', 'The intended control has no visible bounds.', 409)
+                x, y = (rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2
+                verified = _click_verified_point(target, user32, control, x, y)
                 return {"clicked": True, "verified": verified, "method": "windows_mouse",
                         "elementName": control.Name, "targetWindow": target}
             if pattern is None:
                 raise SecurityError('UI_CLICK_UNSUPPORTED', 'This control does not support target-bound UI Automation invocation.', 501)
             _revalidate_target(target, user32)
-            if coordinate:
-                _confirm_foreground(target, user32)
             require_active_execution()
             pattern.Invoke()
-            return {'clicked': True, 'verified': True, 'method': 'windows_uia_invoke', 'elementName': control.Name, 'targetWindow': target}
+            return {'clicked': True, 'verified': False, 'outcome': 'dispatched',
+                    'method': 'windows_uia_invoke', 'elementName': name, 'targetWindow': target}
 
-    return await asyncio.to_thread(click)
+    return await desktop_to_thread(click)
 
 
 async def handle_ui_type(args: Dict[str, Any], security: SecurityKernel, audit_db: AuditDatabase) -> Dict[str, Any]:
     policy = _ensure_gui_allowed(security, audit_db)
     target = await _explicit_window(args, security, policy)
     name, automation_id = (str(args.get(key) or '').strip() for key in ('elementName', 'automationId'))
-    if not name and not automation_id:
-        raise SecurityError('GUI_TARGET_REQUIRED', 'Text entry requires an explicit input name or automation ID.', 400)
     text = args['text']
 
     def type_text():
-        user32, hwnd = _prepare_target(target, require_foreground=bool(args.get('pressEnter')))
+        user32, hwnd = _prepare_target(target)
         with _uia_session(user32, hwnd, 'SetValue'):
             root = auto.ControlFromHandle(hwnd)
-            control = _locate_uia_control(root, name=name, automation_id=automation_id)
+            control = (_locate_uia_control(root, name=name, automation_id=automation_id)
+                       if name or automation_id else auto.GetFocusedControl())
             _validate_control(control, target, security, hwnd)
+            if control.ControlTypeName not in ('EditControl', 'DocumentControl') or not control.IsEnabled:
+                raise SecurityError('UI_TYPE_UNSUPPORTED', 'Select an editable document or text field first.', 409)
+            if not control.HasKeyboardFocus:
+                control.SetFocus()
+            focused = auto.GetFocusedControl()
+            if focused is None or not auto.ControlsAreSame(control, focused):
+                raise SecurityError('UI_CONTROL_CHANGED', 'The intended editor did not acquire keyboard focus.', 409)
+            _confirm_foreground(target, user32)
             value = _uia_pattern(control, auto.PatternId.ValuePattern)
-            if value is None or value.IsReadOnly:
-                raise SecurityError('UI_TYPE_UNSUPPORTED', 'This input has no writable, verifiable UI Automation value.', 501)
-            _revalidate_target(target, user32)
-            if args.get('pressEnter'):
-                _confirm_foreground(target, user32)
             require_active_execution()
-            value.SetValue(text)
-            verified = value.Value == text
+            if args.get('mode', 'replace') == 'replace' and value is not None and not value.IsReadOnly:
+                value.SetValue(text)
+                verified = value.Value == text
+                method = 'uia_value_pattern'
+            else:
+                pattern = _uia_pattern(control, auto.PatternId.TextPattern)
+                if (value is None and pattern is None) or (value is not None and value.IsReadOnly):
+                    raise SecurityError('UI_TYPE_UNSUPPORTED', 'The focused control has no readable editable text.', 501)
+                if any(ord(character) < 32 and character not in '\r\n' for character in text):
+                    raise SecurityError('TEXT_CONTROL_CHARACTER', 'Use an explicit keyboard operation for control characters.', 400)
+                def read_editor():
+                    actual = value.Value if value is not None else pattern.DocumentRange.GetText(8192)
+                    return actual.replace('\r\n', '\n').replace('\r', '\n')
+
+                before = read_editor()
+                if args.get('mode', 'replace') == 'replace':
+                    _send_shortcut(target, user32, 'ctrl+a', control)
+                payload = text.replace('\r\n', '\n').replace('\r', '\n')
+                for character in payload:
+                    if character == '\n':
+                        _send_shortcut(target, user32, 'enter', control)
+                        continue
+                    encoded = character.encode('utf-16-le')
+                    units = [int.from_bytes(encoded[index:index + 2], 'little') for index in range(0, len(encoded), 2)]
+                    events = [auto.KeyboardInput(0, unit, flag) for unit in units for flag in (4, 6)]
+                    _send_keyboard(target, user32, control, events)
+                from .apps import _wait_for_window
+                def text_matches():
+                    actual = read_editor()
+                    return (actual in (payload, payload + '\n') if args.get('mode', 'replace') == 'replace'
+                            else actual.count(payload) > before.count(payload))
+                verified = _wait_for_window(text_matches, 0.7)
+                method = 'windows_unicode_input'
             if verified and args.get('pressEnter'):
                 control.SetFocus()
                 _confirm_foreground(target, user32)
@@ -373,9 +440,9 @@ async def handle_ui_type(args: Dict[str, Any], security: SecurityKernel, audit_d
                 if focused is None or not auto.ControlsAreSame(control, focused):
                     raise SecurityError('UI_CONTROL_CHANGED', 'The intended input did not retain focus. Enter was not sent.', 409)
                 _send_shortcut(target, user32, 'enter', control)
-            return {'typed': verified, 'verified': verified, 'method': 'uia_value_pattern', 'charCount': len(text), 'targetWindow': target}
+            return {'typed': verified, 'verified': verified, 'method': method, 'charCount': len(text), 'targetWindow': target}
 
-    return await asyncio.to_thread(type_text)
+    return await desktop_to_thread(type_text)
 
 
 def _control_belongs_to_window(ctrl: Any, hwnd: int, max_walk: int = 30) -> bool:
@@ -399,11 +466,17 @@ async def _explicit_window(args: Dict[str, Any], security: SecurityKernel, polic
 
 
 def _prepare_target(target: Dict[str, Any], *, require_foreground: bool = True):
-    from .apps import ctypes_win32, _set_foreground
+    from .apps import ctypes_win32, _is_blocked_binary, _set_foreground
     if sys.platform != 'win32' or auto is None:
         raise SecurityError('UI_AUTOMATION_UNAVAILABLE', 'Windows UI Automation is unavailable.', 501)
     user32 = ctypes_win32()
     hwnd = _revalidate_target(target, user32)
+    process = str(target.get('processName') or '').casefold()
+    title = str(target.get('title') or '').strip().casefold()
+    if (_is_blocked_binary(process) or process in {'windowsterminal.exe', 'openconsole.exe', 'conhost.exe',
+                                                   'consent.exe', 'credentialuibroker.exe'}
+            or (process in {'explorer.exe', 'taskmgr.exe'} and title in {'run', 'create new task', 'run new task'})):
+        raise SecurityError('RESTRICTED_INPUT_TARGET', 'Windows shell and security surfaces do not accept OPHION input.', 403)
     if require_foreground and user32.GetForegroundWindow() != hwnd and not _set_foreground(hwnd):
         raise SecurityError('FOREGROUND_DENIED', 'Windows did not grant foreground activation for the target window.', 409)
     return user32, hwnd
@@ -428,6 +501,17 @@ def _validate_control(control: Any, target: Dict[str, Any], security: SecurityKe
         raise SecurityError('SENSITIVE_FIELD_BLOCKED', 'The control is a protected field.', 403)
     security.check_sensitive_field(label=str(control.Name or ''), automation_id=str(control.AutomationId or ''),
                                    window_title=str(target.get('title') or ''))
+    current = control
+    for _ in range(12):
+        if current is None:
+            break
+        name = str(current.Name or '').strip().casefold()
+        identity = str(current.AutomationId or '').casefold()
+        if name in {'terminal', 'integrated terminal', 'debug console', 'run command', 'run new task'} or 'xterm' in identity:
+            raise SecurityError('RESTRICTED_INPUT_TARGET', 'The control belongs to a command execution surface.', 403)
+        if current.NativeWindowHandle == hwnd:
+            break
+        current = current.GetParentControl()
 
 
 async def handle_ui_scroll(args: Dict[str, Any], security: SecurityKernel, audit_db: AuditDatabase) -> Dict[str, Any]:
@@ -459,7 +543,7 @@ async def handle_ui_scroll(args: Dict[str, Any], security: SecurityKernel, audit
             after = getattr(pattern, axis)
             return {'scrolled': before != after, 'verified': before != after, 'direction': direction, 'targetWindow': target}
 
-    return await asyncio.to_thread(scroll)
+    return await desktop_to_thread(scroll)
 
 
 async def handle_ui_shortcut(args: Dict[str, Any], security: SecurityKernel, audit_db: AuditDatabase) -> Dict[str, Any]:
@@ -478,7 +562,7 @@ async def handle_ui_shortcut(args: Dict[str, Any], security: SecurityKernel, aud
         return {'sent': True, 'eventsInserted': inserted, 'verified': user32.GetForegroundWindow() == hwnd,
                 'shortcut': combo, 'targetWindow': target}
 
-    return await asyncio.to_thread(keys)
+    return await desktop_to_thread(keys)
 
 
 USER_BROWSER_PROCESSES = {
@@ -602,4 +686,4 @@ async def handle_user_browser_tabs(args: Dict[str, Any], security: SecurityKerne
                 verified = _wait_for_window(tab_is_closed)
             return {'verified': verified, 'action': action, 'browser': target['processName'], 'tabTitle': title, 'window': target}
 
-    return await asyncio.to_thread(run)
+    return await (asyncio.to_thread(run) if action == 'list' else desktop_to_thread(run))

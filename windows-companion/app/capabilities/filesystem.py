@@ -10,7 +10,6 @@ import os
 import re
 import shutil
 import zipfile
-import subprocess
 import sys
 import uuid
 from pathlib import Path
@@ -219,23 +218,41 @@ async def handle_open_path(args: Dict[str, Any], security: SecurityKernel) -> Di
         current = _checked_item(args, security, resolved_target, allow_executable=False, require_local_data=True)
         if current.directory != is_dir:
             raise SecurityError("FILE_REFERENCE_STALE", "The type of the selected object changed.", 409)
-        pid = None
+        from .shell_launch import open_shell_target
+        mode = args.get("mode", "foreground")
         if is_dir:
-            proc = subprocess.Popen(["explorer.exe", str(resolved_target)], shell=False)
-            pid = proc.pid
+            import pythoncom
+            from win32com.client import Dispatch
+
+            pythoncom.CoInitialize()
+            try:
+                shell = Dispatch("Shell.Application")
+
+                def observe_folder():
+                    matches = set()
+                    for window in shell.Windows():
+                        try:
+                            folder = window.Document.Folder.Self.Path
+                            if Path(folder) == resolved_target:
+                                matches.add(int(window.HWND))
+                        except (AttributeError, OSError, TypeError, pythoncom.com_error):
+                            continue
+                    return next(iter(matches)) if len(matches) == 1 else None
+
+                result = open_shell_target(resolved_target, mode, observe_folder)
+            finally:
+                pythoncom.CoUninitialize()
         else:
-            os.startfile(str(resolved_target))  # noqa: S606 - strictly confined & non-executable
+            result = open_shell_target(resolved_target, mode)
         return {
-            "dispatched": True,
-            "verified": False,
-            "outcome": "dispatched",
+            **result,
             "kind": "folder" if is_dir else "file",
             "path": str(resolved_target),
             "rootKey": root_key,
-            "pid": pid,
         }
 
-    return await asyncio.to_thread(_open)
+    from .desktop_input import desktop_to_thread
+    return await desktop_to_thread(_open)
 
 
 async def handle_file_metadata(args: Dict[str, Any], security: SecurityKernel) -> Dict[str, Any]:

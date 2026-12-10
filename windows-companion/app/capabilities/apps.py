@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .desktop_input import desktop_to_thread
+
 import asyncio
 import ctypes
 import difflib
@@ -686,14 +688,13 @@ async def handle_launch_app(args: Dict[str, Any], config: CompanionConfig, secur
         if _is_blocked_binary(target_path):
             raise SecurityError("SHELL_BINARY_BLOCKED", "Blocked binary target.", 403)
 
-        launched_pid: Optional[int] = None
+        user32 = ctypes_win32()
+        requested_mode = args.get("mode", "foreground")
+        initial_foreground = user32.GetForegroundWindow()
         executable = None
-
-        require_active_execution()
         if aumid:
             if not re.fullmatch(r'[A-Za-z0-9._-]+![A-Za-z0-9._-]+', aumid):
                 raise SecurityError("INVALID_AUMID", "Packaged application identifier failed validation.", 400)
-            os.startfile(f"shell:AppsFolder\\{aumid}")  # noqa: S606 - OS-validated AUMID launch
         else:
             try:
                 executable = _launchable_executable(target)
@@ -701,40 +702,70 @@ async def handle_launch_app(args: Dict[str, Any], config: CompanionConfig, secur
                 raise SecurityError('APP_EXECUTABLE_MISSING', 'The resolved executable is no longer available.', 404) from exc
             if security:
                 security.check_app_allowed(executable.name, target['name'], policy=policy)
+        windows = _windows_for_identity(aumid, executable)
+        if len(windows) > 1 and requested_mode == "foreground" and not any(w["isForeground"] for w in windows):
+            raise SecurityError("WINDOW_AMBIGUOUS", "Multiple windows belong to this application. Select a window handle.", 409)
+        dispatched = not windows
+        focus_changed = False
+        if dispatched:
             require_active_execution()
-            proc = subprocess.Popen([str(executable)], shell=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            launched_pid = proc.pid
-
-        verified = False
-        verified_process_name: Optional[str] = None
-        if psutil is not None:
-            deadline = time.monotonic() + 3.5
+            show_mode = 4 if requested_mode == "background" else 1  # SW_SHOWNOACTIVATE / SW_SHOWNORMAL
+            if aumid:
+                os.startfile(f"shell:AppsFolder\\{aumid}", show_cmd=show_mode)  # noqa: S606
+            else:
+                startup = subprocess.STARTUPINFO()
+                startup.dwFlags = subprocess.STARTF_USESHOWWINDOW
+                startup.wShowWindow = show_mode
+                subprocess.Popen([str(executable)], shell=False, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, startupinfo=startup)
+            deadline = time.monotonic() + 5
+            visible_since = None
+            last_handles = set()
             while time.monotonic() < deadline:
                 require_active_execution()
-                for p in psutil.process_iter(['pid', 'name', 'exe']):
-                    same_app = (_process_aumid(p.pid).casefold() == aumid.casefold() if aumid else
-                                bool(executable and p.info.get('exe') and Path(p.info['exe']) == executable))
-                    if same_app:
-                        verified = True
-                        launched_pid = p.pid
-                        verified_process_name = p.info.get("name")
-                        break
-                if verified:
+                focus_changed |= user32.GetForegroundWindow() != initial_foreground
+                windows = _windows_for_identity(aumid, executable)
+                handles = {window["hwnd"] for window in windows}
+                if handles != last_handles:
+                    visible_since = time.monotonic() if handles else None
+                    last_handles = handles
+                if visible_since is not None and time.monotonic() - visible_since >= 0.65:
                     break
-                time.sleep(0.25)
+                time.sleep(0.15)
+
+        window = next((item for item in windows if item["isForeground"]), windows[0] if len(windows) == 1 else None)
+        observed_foreground = user32.GetForegroundWindow()
+        if requested_mode == "foreground" and window is not None:
+            hwnd = _validate_app_window(window, user32, security, policy)
+            if observed_foreground == initial_foreground and observed_foreground != hwnd and not focus_changed:
+                _set_foreground(hwnd)
+            observed_foreground = user32.GetForegroundWindow()
+        preserved = not focus_changed and observed_foreground == initial_foreground
+        foreground = any(item["hwnd"] == observed_foreground for item in windows)
+        verified = bool(windows and (foreground if requested_mode == "foreground" else preserved))
 
         return {
-            "launched": True,
+            "launched": dispatched,
             "verified": verified,
+            "mode": requested_mode,
+            "windowObserved": bool(windows),
+            "foreground": foreground,
+            "focusPreserved": preserved,
+            "outcome": "verified" if verified else "dispatched" if dispatched else "unverified",
+            "limitation": None if verified else (
+                "No application window was observed within the launch deadline." if not windows else
+                "Foreground focus changed during the background launch." if requested_mode == "background" else
+                "The application window did not gain foreground focus."),
             "appName": target.get("name"),
             "executablePath": target_path,
             "launchMethod": "aumid" if aumid else ("shortcut" if target_path.lower().endswith(".lnk") else "executable"),
             "source": target.get("source"),
-            "pid": launched_pid,
-            "processName": verified_process_name,
+            "pid": window["pid"] if window else None,
+            "processName": window["processName"] if window else None,
+            "window": window,
         }
 
-    return await asyncio.to_thread(_attempt)
+    return await desktop_to_thread(_attempt)
 
 
 async def handle_list_running_apps(args: Dict[str, Any], _config: CompanionConfig) -> Dict[str, Any]:
@@ -830,7 +861,6 @@ def _windows_for_app(app_name: str, config: CompanionConfig) -> List[Dict[str, A
     # in Chrome must never be treated as the name of a Windows application.
     if not app_name or any(char in app_name for char in '\\/:') or _is_blocked_binary(app_name):
         raise SecurityError('APP_NAME_REQUIRED', 'Provide an allowed application name.', 400)
-    windows = _enumerate_windows_enriched_sync(200).get('openWindows', [])
     resolution = _fuzzy_resolve(app_name, discover_installed_apps_sync(config))
     if resolution.get('candidates'):
         names = ', '.join(item['name'] for item in resolution['candidates'])
@@ -842,7 +872,11 @@ def _windows_for_app(app_name: str, config: CompanionConfig) -> List[Dict[str, A
     executable = Path(target['path'])
     if not aumid and executable.suffix.lower() == '.lnk':
         executable = _launchable_executable(target)
+    return _windows_for_identity(aumid, executable)
 
+
+def _windows_for_identity(aumid: Optional[str], executable: Optional[Path]) -> List[Dict[str, Any]]:
+    windows = _enumerate_windows_enriched_sync(200).get('openWindows', [])
     def matches(window: Dict[str, Any]) -> bool:
         pid = window.get('pid')
         if not pid:
@@ -857,7 +891,7 @@ def _windows_for_app(app_name: str, config: CompanionConfig) -> List[Dict[str, A
         if not psutil:
             return False
         try:
-            return Path(psutil.Process(pid).exe()) == executable
+            return executable is not None and Path(psutil.Process(pid).exe()) == executable
         except (OSError, psutil.Error):
             return False
 
@@ -969,7 +1003,7 @@ async def handle_switch_app(args: Dict[str, Any], config: CompanionConfig, secur
         return {'switched': verified, 'verified': verified, 'action': action, 'appName': name,
                 **state_result, 'targetWindow': target, 'previousWindow': previous, 'foregroundAfter': int(user32.GetForegroundWindow() or 0)}
 
-    return await asyncio.to_thread(switch)
+    return await desktop_to_thread(switch)
 
 
 async def handle_close_app(args: Dict[str, Any], config: CompanionConfig, security: Optional[SecurityKernel] = None,
@@ -997,4 +1031,4 @@ async def handle_close_app(args: Dict[str, Any], config: CompanionConfig, securi
         return {'closed': int(verified), 'verified': verified, 'remainingWindows': int(not verified),
                 'appName': args['appName'], 'targetWindow': matches[0]}
 
-    return await asyncio.to_thread(close)
+    return await desktop_to_thread(close)

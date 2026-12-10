@@ -13,11 +13,16 @@ const maxOrbSize = 500;
 const defaultOrbSize = 480;
 const orbPositionVersion = 4;
 const desktopToken = randomBytes(32).toString('hex');
+const approvalDelegationKey = randomBytes(32).toString('hex');
 const children = [];
 let orb;
+let dashboard;
 let tray;
 let quitting = false;
+let shutdownFinished = false;
 let saveTimer;
+let interfaceHidden = false;
+let companionConnected = false;
 
 app.setName('OPHION');
 // Keep the existing profile so the renamed app opens the same local data.
@@ -80,8 +85,16 @@ function getOrbBounds() {
   return centeredOrb(activeDisplay(), size);
 }
 
+function getOrbAlwaysOnTop() {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'orb-position.json'), 'utf8')).alwaysOnTop !== false;
+  } catch {
+    return true;
+  }
+}
+
 function startChild(executable, args, cwd, env, ipc = false) {
-  const log = fs.openSync(path.join(app.getPath('logs'), ipc ? 'server.log' : 'companion.log'), 'w');
+  const log = fs.openSync(path.join(app.getPath('logs'), ipc ? 'server.log' : 'companion.log'), 'a');
   const childEnv = { ...process.env, ...env };
   if (!ipc) {
     delete childEnv.GEMINI_API_KEY;
@@ -101,7 +114,9 @@ function startChild(executable, args, cwd, env, ipc = false) {
   child.on('error', (error) => {
     if (!quitting) dialog.showErrorBox('OPHION startup', error.message);
   });
-  child.on('exit', () => {
+  child.on('exit', (code, signal) => {
+    fs.appendFileSync(path.join(app.getPath('logs'), ipc ? 'server.log' : 'companion.log'),
+      `[${new Date().toISOString()}] Process exited (code=${code}, signal=${signal}).\n`);
     if (!quitting) tray?.setToolTip('OPHION · Service offline. See logs.');
   });
   return child;
@@ -142,8 +157,32 @@ async function start() {
   const server = startChild(process.execPath, ['--import', 'tsx', 'server.ts'], root, {
     ELECTRON_RUN_AS_NODE: '1', NODE_ENV: 'production', PROJECT_X_BIND_HOST: '127.0.0.1',
     PROJECT_X_DESKTOP_TOKEN: desktopToken, PROJECT_X_DATA_DIR: dataDir,
+    PROJECT_X_APPROVAL_DELEGATION_KEY: approvalDelegationKey,
   }, true);
+  function spawnCompanion() {
+    const child = startChild(python, ['-m', 'app.main'], companionRoot, {
+      PROJECT_X_DESKTOP_PARENT_PID: String(process.pid), COMPANION_TRAY_ENABLED: 'false', PYTHONUNBUFFERED: '1',
+      PROJECT_X_APPROVAL_DELEGATION_KEY: approvalDelegationKey,
+    });
+    child.once('exit', (code) => {
+      if (code === 75 && !quitting) spawnCompanion();
+    });
+    return child;
+  }
+  const companion = spawnCompanion();
   server.on('message', (message) => {
+    if (message?.type === 'desktop-companion-status') {
+      companionConnected = message.connected === true;
+      tray?.setToolTip(companionConnected ? 'OPHION' : 'OPHION companion offline. See logs.');
+      return;
+    }
+    if (message?.type === 'desktop-interface' && typeof message.id === 'string') {
+      void manageInterface(message.args).then(
+        (result) => { if (server.connected) server.send({ type: 'desktop-interface-result', id: message.id, result }); },
+        (error) => { if (server.connected) server.send({ type: 'desktop-interface-result', id: message.id, error: error.message }); },
+      );
+      return;
+    }
     if (message?.type !== 'command-reminders-due' || !Number.isInteger(message.count) || message.count < 1) return;
     const { Notification } = require('electron');
     if (!Notification.isSupported()) return;
@@ -179,7 +218,7 @@ async function start() {
   });
   orb = new BrowserWindow({
     ...getOrbBounds(), title: 'OPHION', show: false,
-    frame: false, transparent: true, backgroundColor: '#00000000', alwaysOnTop: true,
+    frame: false, transparent: true, backgroundColor: '#00000000', alwaysOnTop: getOrbAlwaysOnTop(),
     skipTaskbar: true, focusable: false, resizable: false, hasShadow: false,
     webPreferences: { session: isolated, preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true, sandbox: true, nodeIntegration: false, backgroundThrottling: false },
@@ -187,12 +226,99 @@ async function start() {
   function saveOrbBounds() {
     if (orb.isDestroyed()) return;
     const { x, y, width } = orb.getBounds();
-    fs.writeFileSync(path.join(app.getPath('userData'), 'orb-position.json'), JSON.stringify({ version: orbPositionVersion, x, y, size: width }));
+    fs.writeFileSync(path.join(app.getPath('userData'), 'orb-position.json'), JSON.stringify({
+      version: orbPositionVersion, x, y, size: width, alwaysOnTop: orb.isAlwaysOnTop(),
+    }));
   }
   saveOrbBounds();
   function scheduleSave() {
     clearTimeout(saveTimer);
     saveTimer = setTimeout(saveOrbBounds, 180);
+  }
+  async function openDashboard() {
+    if (!dashboard || dashboard.isDestroyed()) {
+      dashboard = new BrowserWindow({
+        title: 'OPHION dashboard', width: 1160, height: 780, show: false,
+        webPreferences: { session: isolated, contextIsolation: true, sandbox: true, nodeIntegration: false },
+      });
+      dashboard.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+      dashboard.webContents.on('will-navigate', (event) => event.preventDefault());
+      await dashboard.loadURL(`${origin}/#settings`);
+    }
+    if (dashboard.isMinimized()) dashboard.restore();
+    dashboard.show();
+  }
+  async function manageInterface(args) {
+    if (!orb || orb.isDestroyed() || quitting) throw new Error('The native orb is unavailable.');
+    const before = orb.getBounds();
+    let verified = true;
+    switch (args?.action) {
+      case 'inspect': break;
+      case 'move': {
+        const displays = screen.getAllDisplays().sort((a, b) => a.bounds.x - b.bounds.x || a.bounds.y - b.bounds.y);
+        const display = args.monitor === undefined ? screen.getDisplayMatching(before) : displays[args.monitor - 1];
+        if (!display) throw new Error('The requested monitor is unavailable.');
+        const area = display.workArea;
+        let next;
+        if (args.region === 'center' || (args.monitor && args.x === undefined && args.y === undefined && !args.region)) {
+          next = centeredOrb(display, before.width);
+        } else if (['top-left', 'top-right', 'bottom-left', 'bottom-right'].includes(args.region)) {
+          next = { ...before, x: args.region.endsWith('right') ? area.x + area.width - before.width : area.x,
+            y: args.region.startsWith('bottom') ? area.y + area.height - before.height : area.y };
+        } else {
+          if (![args.x, args.y].every(Number.isSafeInteger)) throw new Error('Supply both coordinates or choose a screen region.');
+          next = { ...before, x: args.x, y: args.y };
+          if (args.monitor && (next.x < area.x || next.y < area.y || next.x >= area.x + area.width || next.y >= area.y + area.height)) {
+            throw new Error('The coordinates are outside the requested monitor.');
+          }
+        }
+        const expected = fitOrb(next);
+        orb.setBounds(expected);
+        const actual = orb.getBounds();
+        verified = ['x', 'y', 'width', 'height'].every((key) => actual[key] === expected[key]);
+        saveOrbBounds();
+        break;
+      }
+      case 'show':
+        interfaceHidden = false;
+        orb.webContents.send('orb:preview', true);
+        orb.showInactive();
+        verified = orb.isVisible();
+        break;
+      case 'hide':
+      case 'yield':
+        interfaceHidden = args.action === 'hide';
+        orb.webContents.send('orb:preview', false);
+        orb.hide();
+        verified = !orb.isVisible();
+        break;
+      case 'always_on_top':
+        if (typeof args.enabled !== 'boolean') throw new Error('Supply the always-on-top preference.');
+        orb.setAlwaysOnTop(args.enabled);
+        verified = orb.isAlwaysOnTop() === args.enabled;
+        saveOrbBounds();
+        break;
+      case 'settings':
+        await openDashboard();
+        if (!dashboard.webContents.getURL().endsWith('#settings')) await dashboard.loadURL(`${origin}/#settings`);
+        verified = dashboard.isVisible() && dashboard.webContents.getURL().endsWith('#settings');
+        break;
+      case 'minimize_dashboard':
+        if (!dashboard || dashboard.isDestroyed()) throw new Error('The native dashboard has no open window.');
+        dashboard.minimize();
+        verified = dashboard.isMinimized();
+        break;
+      case 'restore_dashboard':
+        await openDashboard();
+        verified = dashboard.isVisible() && !dashboard.isMinimized();
+        break;
+      default: throw new Error('Unknown native OPHION interface action.');
+    }
+    return { verified,
+      bounds: orb.getBounds(), visible: orb.isVisible(), alwaysOnTop: orb.isAlwaysOnTop(),
+      dashboard: dashboard && !dashboard.isDestroyed() ? { visible: dashboard.isVisible(), minimized: dashboard.isMinimized() } : null,
+      displays: screen.getAllDisplays().sort((a, b) => a.bounds.x - b.bounds.x || a.bounds.y - b.bounds.y)
+        .map(({ workArea, scaleFactor }, index) => ({ monitor: index + 1, workArea, scaleFactor })) };
   }
   orb.on('move', scheduleSave);
   orb.on('resize', scheduleSave);
@@ -226,9 +352,20 @@ async function start() {
   function trusted(event) {
     return event.sender === orb.webContents && event.senderFrame === orb.webContents.mainFrame && event.senderFrame.url === orbUrl;
   }
+  ipcMain.handle('orb:begin-move', (event) => {
+    if (!trusted(event)) return null;
+    return { cursor: screen.getCursorScreenPoint(), bounds: orb.getBounds() };
+  });
+  ipcMain.on('orb:move', (event, start) => {
+    if (!trusted(event) || ![start?.cursor?.x, start?.cursor?.y, start?.bounds?.x, start?.bounds?.y].every(Number.isSafeInteger)) return;
+    const cursor = screen.getCursorScreenPoint();
+    const desired = { ...orb.getBounds(), x: start.bounds.x + cursor.x - start.cursor.x,
+      y: start.bounds.y + cursor.y - start.cursor.y };
+    orb.setBounds(fitOrb(desired));
+  });
   ipcMain.on('orb:visibility', (event, visible) => {
     if (!trusted(event)) return;
-    if (visible === true) orb.showInactive();
+    if (visible === true && !interfaceHidden) orb.showInactive();
     else if (visible === false) orb.hide();
   });
   ipcMain.handle('orb:size', (event) => trusted(event) ? orb.getBounds().width : null);
@@ -243,30 +380,54 @@ async function start() {
   await orb.loadURL(orbUrl);
   startApprovalWindow({ app, orb, origin, desktopToken, session: isolated });
   tray = new Tray(trayIcon());
-  tray.setToolTip('OPHION');
+  tray.setToolTip(companionConnected ? 'OPHION' : 'OPHION connecting to its Windows companion');
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: 'Activate OPHION', click: () => trayCommand('activate') },
     { label: 'Disable OPHION', click: () => trayCommand('pause') },
     { label: 'Enable OPHION', click: () => trayCommand('resume') },
     { label: 'Return to standby', click: () => trayCommand('standby') },
+    { label: 'Stop current execution', click: () => trayCommand('stop_execution') },
+    { label: 'Restart Windows companion', click: () => trayCommand('restart_companion') },
+    { label: 'Show orb', click: () => void manageInterface({ action: 'show' }) },
+    { label: 'Hide orb', click: () => void manageInterface({ action: 'hide' }) },
     { label: 'Mute microphone', click: () => trayCommand('mute') },
     { label: 'Unmute microphone', click: () => trayCommand('unmute') },
     { label: 'Reset Orb Position', click: () => {
       orb.setBounds(centeredOrb(activeDisplay(), orb.getBounds().width));
       saveOrbBounds();
     } },
-    { label: 'Open dashboard', click: () => shell.openExternal(`${origin}/#settings`) },
+    { label: 'Open dashboard', click: () => { void openDashboard().catch((error) => dialog.showErrorBox('OPHION dashboard', error.message)); } },
     { label: 'Open logs', click: () => shell.openPath(app.getPath('logs')) },
     { type: 'separator' }, { label: 'Quit OPHION', click: () => app.quit() },
   ]));
-  startChild(python, ['-m', 'app.main'], companionRoot, {
-    PROJECT_X_DESKTOP_PARENT_PID: String(process.pid), COMPANION_TRAY_ENABLED: 'false', PYTHONUNBUFFERED: '1',
-  });
+  void (async () => {
+    for (let attempt = 0; attempt < 24 && companion.exitCode === null && !quitting; attempt++) {
+      const ready = await fetch(`${origin}/api/companion/status`, { signal: AbortSignal.timeout(750) })
+        .then((response) => response.json()).then(({ status }) => status?.connected === true, () => false);
+      if (ready) {
+        companionConnected = true;
+        tray?.setToolTip('OPHION');
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+    if (!quitting) tray?.setToolTip('OPHION companion connection unavailable. See logs.');
+  })();
 }
 
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
-  app.on('before-quit', () => {
+  app.on('before-quit', (event) => {
+    if (!shutdownFinished && children.length) {
+      event.preventDefault();
+      if (quitting) return;
+      quitting = true;
+      void command('shutdown_companion').catch(() => {}).finally(() => {
+        shutdownFinished = true;
+        app.quit();
+      });
+      return;
+    }
     quitting = true;
     for (const child of children) {
       if (child.connected) child.disconnect();

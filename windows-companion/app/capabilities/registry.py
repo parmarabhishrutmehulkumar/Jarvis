@@ -23,6 +23,7 @@ from .apps import (
 from .browser import handle_open_website
 from .file_catalog import FileCatalog
 from .file_objects import file_session
+from .pointer import handle_pointer
 from ..windows_storage import local_storage
 from .browser_automation import (
     BrowserSessionManager,
@@ -102,6 +103,7 @@ from .schemas import (
     UiScrollArgs,
     UiShortcutArgs,
     UiTypeArgs,
+    PointerArgs,
     UndoFileActionArgs,
     UndoActionArgs,
     UserBrowserTabsArgs,
@@ -265,7 +267,7 @@ class CapabilityRegistry:
             ),
             CompanionCapabilitySpec(
                 name="win_launch_app",
-                description="Launch a dynamically discovered installed Windows application by name or alias, with executable identity or packaged application verification. Ask for clarification when the name is ambiguous.",
+                description="Launch or activate a discovered application by identity and verify its window. Default foreground. Use background only when the user requests preserving focus.",
                 category="windows",
                 permission="win_apps",
                 risk_level="medium",
@@ -280,6 +282,7 @@ class CapabilityRegistry:
                         "appName": {"type": "string", "description": "Approved Windows application name", "minLength": 1, "maxLength": 120},
                         "refreshCache": {"type": "boolean", "description": "Refresh the installed-app inventory"},
                         "exact": {"type": "boolean", "description": "Require an exact discovered app name or known alias"},
+                        "mode": {"type": "string", "enum": ["foreground", "background"], "description": "Requested focus behavior"},
                     },
                     "required": ["appName"],
                 },
@@ -342,6 +345,7 @@ class CapabilityRegistry:
                     "type": "object",
                     "properties": {
                         "url": {"type": "string", "description": "Approved HTTPS URL or domain", "minLength": 4, "maxLength": 2048},
+                        "mode": {"type": "string", "enum": ["foreground", "background"], "description": "Requested browser focus behavior"},
                     },
                     "required": ["url"],
                 },
@@ -791,6 +795,7 @@ class CapabilityRegistry:
                 input_schema={
                     "type": "object",
                     "properties": {
+                        "hwnd": {"type": "number", "minimum": 1, "description": "Handle of the observed window"},
                         "windowTitle": {"type": "string", "description": "Optional target window title/process", "maxLength": 120},
                         "role": {"type": "string", "description": "Filter by UIA role e.g. Button, Edit, MenuItem", "maxLength": 60},
                         "query": {"type": "string", "description": "Filter element name/id", "maxLength": 100},
@@ -878,7 +883,13 @@ class CapabilityRegistry:
                     "properties": {
                         "target": {"type": "string", "description": "Window title or process name", "minLength": 1, "maxLength": 140},
                         "hwnd": {"type": "number", "description": "Verified window handle when the name is ambiguous", "minimum": 1},
-                        "action": {"type": "string", "description": "Window operation", "enum": ["focus", "minimize", "maximize", "restore", "close"]},
+                        "action": {"type": "string", "description": "Window operation. Omit target only for an explicitly active minimize, maximize or restore.", "enum": ["focus", "minimize", "maximize", "restore", "close", "move", "resize", "snap", "monitor"]},
+                        "x": {"type": "number", "description": "Screen x for move"},
+                        "y": {"type": "number", "description": "Screen y for move"},
+                        "width": {"type": "number", "description": "Width for resize", "minimum": 100, "maximum": 16000},
+                        "height": {"type": "number", "description": "Height for resize", "minimum": 100, "maximum": 16000},
+                        "edge": {"type": "string", "enum": ["left", "right"], "description": "Work-area edge for snap"},
+                        "monitor": {"type": "number", "description": "1-based monitor in pointer observation order, left to right"},
                     },
                     "required": [],
                 },
@@ -904,9 +915,7 @@ class CapabilityRegistry:
                         "windowTitle": {"type": "string", "description": "Target window title", "maxLength": 140},
                         "processHint": {"type": "string", "description": "Target process name e.g. whatsapp, chrome", "maxLength": 80},
                         "hwnd": {"type": "number", "description": "Explicit window handle for unambiguous targeting"},
-                        "allowCoordinateFallback": {"type": "boolean", "description": "Allow x,y click only if UIA fails"},
-                        "x": {"type": "number", "description": "Fallback X coordinate", "minimum": 0, "maximum": 10000},
-                        "y": {"type": "number", "description": "Fallback Y coordinate", "minimum": 0, "maximum": 10000},
+                        "allowCoordinateFallback": {"type": "boolean", "description": "Allow native click at a freshly resolved visible semantic control when Invoke is unavailable"},
                     },
                     "required": [],
                 },
@@ -914,7 +923,7 @@ class CapabilityRegistry:
             ),
             CompanionCapabilitySpec(
                 name="win_ui_type",
-                description="Enter text into a semantic non-password UI element. REQUIRES an explicit target: windowTitle/processHint/hwnd plus elementName or automationId. Never types into an unspecified or merely focused window; validates the foreground window immediately before every keystroke.",
+                description="Type Unicode into a verified editor or text field in an explicit window. Identify the control by name/ID or use that window's verified focused editor. Read back the insertion where supported.",
                 category="windows",
                 permission="win_gui_automation",
                 risk_level="high",
@@ -926,17 +935,48 @@ class CapabilityRegistry:
                 input_schema={
                     "type": "object",
                     "properties": {
-                        "text": {"type": "string", "description": "Text to type", "minLength": 1, "maxLength": 2000},
+                        "text": {"type": "string", "description": "Text to type", "minLength": 1, "maxLength": 2000, "preserveWhitespace": True},
                         "elementName": {"type": "string", "description": "Target input element name", "maxLength": 120},
                         "automationId": {"type": "string", "description": "Target AutomationId", "maxLength": 100},
                         "windowTitle": {"type": "string", "description": "Target window title", "maxLength": 140},
                         "processHint": {"type": "string", "description": "Target process name e.g. whatsapp, chrome", "maxLength": 80},
                         "hwnd": {"type": "number", "description": "Explicit window handle for unambiguous targeting"},
                         "pressEnter": {"type": "boolean", "description": "Press Enter after typing"},
+                        "mode": {"type": "string", "enum": ["replace", "insert"], "description": "Replace the entire field or insert at the current selection"},
                     },
                     "required": ["text"],
                 },
                 handler=lambda args: handle_ui_type(args, self.security, self.audit_db),
+            ),
+            CompanionCapabilitySpec(
+                name="win_pointer",
+                description="Observe the foreground window and current pointer, or move, hover, click, drag and scroll inside that window. Observe immediately before each action and carry its observation token and hwnd. Inspect the UI after input to verify its effect.",
+                category="windows",
+                permission="win_gui_automation",
+                risk_level="medium",
+                read_only=False,
+                default_enabled=True,
+                default_require_confirmation=False,
+                timeout_seconds=8.0,
+                args_model=PointerArgs,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "description": "Pointer operation", "enum": [
+                            "observe", "move", "hover", "click", "right_click", "double_click",
+                            "scroll", "horizontal_scroll", "drag"]},
+                        "hwnd": {"type": "number", "minimum": 1, "description": "Observed foreground handle"},
+                        "observation": {"type": "string", "description": "Fresh single-use pointer observation"},
+                        "space": {"type": "string", "enum": ["screen", "window", "relative"],
+                                  "description": "Screen pixels, offset from window bounds or offset from observed cursor"},
+                        **{axis: {"type": "number", "minimum": -32768, "maximum": 32767,
+                                  "description": f"{axis} coordinate"} for axis in ("x", "y", "endX", "endY")},
+                        "steps": {"type": "number", "minimum": -12, "maximum": 12,
+                                  "description": "Signed wheel steps, positive is up or right"},
+                    },
+                    "required": ["action"],
+                },
+                handler=lambda args: handle_pointer(args, self.security, self.audit_db, file_session.get()),
             ),
             CompanionCapabilitySpec(
                 name="win_ui_scroll",
@@ -1425,6 +1465,8 @@ class CapabilityRegistry:
         needs_confirmation = spec.risk_level == "high" or perm["requireConfirmation"] or (
             tool_name in ("win_user_browser_tabs", "win_browser_tabs", "win_focus_window") and action == "close"
         ) or (
+            tool_name == "win_pointer" and action in ("click", "right_click", "double_click", "drag")
+        ) or (
             tool_name == "win_manage_file" and action in ("move", "rename")
         ) or (
             tool_name == "win_write_file" and clean_args.get("overwrite") is True
@@ -1440,6 +1482,7 @@ class CapabilityRegistry:
                 tool_name=tool_name,
                 args=clean_args,
                 reason=reason,
+                context_session=context_session,
             )
             self.audit_db.record_audit(
                 entry_id=f"aud_{uuid.uuid4().hex[:12]}",
@@ -1503,7 +1546,7 @@ class CapabilityRegistry:
                 audit_payload.pop("ocr", None)
             elif tool_name == "win_ocr_screen":
                 audit_payload.pop("text", None)
-            for key in ("reference", "parentReference", "collection"):
+            for key in ("reference", "parentReference", "collection", "observation"):
                 audit_payload.pop(key, None)
             entry = self.audit_db.record_audit(
                 entry_id=f"aud_{uuid.uuid4().hex[:12]}",
@@ -1685,12 +1728,16 @@ class CapabilityRegistry:
 
     @staticmethod
     def _summarize_result(tool_name: str, result: Dict[str, Any]) -> str:
+        if result.get("limitation"):
+            return str(result["limitation"])
         if result.get("verified") is False:
             return f"Windows could not verify the outcome of '{tool_name}'."
         if tool_name == "win_discover_apps":
             return f"Discovered {result.get('totalMatched', 0)} approved/installed Windows apps."
         if tool_name == "win_launch_app":
-            return f"Launched {result.get('appName')} (PID {result.get('pid')}, verified={result.get('verified')})."
+            if result.get("limitation"):
+                return result["limitation"]
+            return f"Verified {result.get('appName')} in {result.get('mode')} mode."
         if tool_name == "win_switch_app":
             return f"Verified {result['action']} for {result['appName']}."
         if tool_name == "win_close_app":
@@ -1747,7 +1794,7 @@ class CapabilityRegistry:
             path = result.get('path')
             return f"Verified undo of {action} on {path}." if path else f"Verified restoration of the previous {action} setting."
         if tool_name == "win_open_path":
-            return "Windows accepted the open request. The application outcome could not be verified."
+            return "Verified the requested folder in File Explorer."
         if tool_name == "win_system_metrics":
             cpu = (result.get("cpu") or {}).get("percent")
             mem = (result.get("memory") or {}).get("percent")
@@ -1772,7 +1819,9 @@ class CapabilityRegistry:
         if tool_name == "win_focus_window":
             return f"Window {result.get('action')} verified for '{(result.get('targetWindow') or {}).get('title')}'."
         if tool_name == "win_ui_click":
-            return f"Clicked UI element '{result.get('elementName') or 'coordinate'}' ({result.get('method')})."
+            return f"Dispatched interaction with '{result.get('elementName') or 'the selected control'}' ({result.get('method')})."
+        if tool_name == "win_pointer":
+            return result.get("limitation") or f"Verified pointer operation {result.get('action') or 'observe'}."
         if tool_name == "win_ui_type":
             return f"Entered {result.get('charCount', 0)} chars via {result.get('method')}."
         if tool_name == "win_ui_scroll":

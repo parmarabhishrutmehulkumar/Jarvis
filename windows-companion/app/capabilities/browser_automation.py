@@ -331,20 +331,23 @@ async def handle_browser_interact(
 
     locator = None
     if role:
-        locator = page.get_by_role(role, name=target_label).first
+        locator = page.get_by_role(role, name=target_label, exact=True)
     elif action in ("fill", "select", "prepare_form"):
-        locator = page.get_by_label(target_label).or_(page.get_by_placeholder(target_label)).first
+        locator = page.get_by_label(target_label, exact=True).or_(page.get_by_placeholder(target_label, exact=True))
     else:
-        locator = page.get_by_role("button", name=target_label).or_(
-            page.get_by_role("link", name=target_label)
-        ).or_(page.get_by_text(target_label)).first
+        locator = page.get_by_role("button", name=target_label, exact=True).or_(
+            page.get_by_role("link", name=target_label, exact=True)
+        )
 
-    if await locator.count() == 0:
+    count = await locator.count()
+    if count == 0:
         raise SecurityError(
             "DOM_ELEMENT_NOT_FOUND",
             f"Could not find webpage element matching '{target_label}' via accessibility/DOM selectors.",
             404,
         )
+    if count != 1:
+        raise SecurityError("DOM_ELEMENT_AMBIGUOUS", "Multiple webpage controls match. Select a unique accessible name and role.", 409)
 
     input_type = await locator.evaluate("el => (el.getAttribute('type') || '').toLowerCase()")
     if input_type == "password":
@@ -354,19 +357,24 @@ async def handle_browser_interact(
             403,
         )
 
+    url_before = page.url
     if action == "click" or action == "submit":
         await locator.click(timeout=10000)
         await page.wait_for_load_state("domcontentloaded", timeout=10000)
+        verified = page.url != url_before
     elif action in ("fill", "prepare_form"):
         await locator.fill(value, timeout=8000)
+        verified = await locator.input_value() == value
     elif action == "select":
         await locator.select_option(value, timeout=8000)
+        verified = await locator.input_value() == value
     else:
         raise SecurityError("UNSUPPORTED_BROWSER_ACTION", f"Unsupported browser action '{action}'.", 400)
 
     snap = await _extract_page_snapshot(page)
     return {
-        "verified": True,
+        "verified": verified,
+        "outcome": "verified" if verified else "dispatched",
         "action": action,
         "target": target_label,
         **snap,

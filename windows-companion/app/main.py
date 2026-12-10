@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hmac
+
 import asyncio
 import json
 import os
@@ -42,6 +44,7 @@ class ExecuteToolRequest(BaseModel):
     args: Dict[str, Any] = Field(default_factory=dict)
     requestId: Optional[str] = Field(default=None, max_length=64)
     approvalGranted: bool = Field(default=False)
+    approvalProof: Optional[str] = Field(default=None, max_length=64)
     timeoutSeconds: Optional[float] = Field(default=None, ge=1.0, le=60.0)
     contextSession: Optional[str] = Field(default=None, min_length=1, max_length=120)
 
@@ -156,6 +159,7 @@ def create_app(
     config: Optional[CompanionConfig] = None,
     *,
     enable_background_lifecycle: bool = False,
+    on_shutdown_requested=None,
 ) -> FastAPI:
     cfg = config or load_config(require_secret=True)
     audit_db = AuditDatabase(cfg.db_path)
@@ -187,12 +191,8 @@ def create_app(
         publish_async=ws_hub.broadcast,
         disabled=security.disabled,
         on_disabled_changed=set_disabled,
-        on_exit_requested=lambda: os._exit(0) if enable_background_lifecycle else None,
-        on_restart_requested=lambda: (
-            os.execv(sys.executable, [sys.executable, "-m", "app.main"])
-            if enable_background_lifecycle
-            else None
-        ),
+        on_exit_requested=(lambda: on_shutdown_requested(False)) if on_shutdown_requested else None,
+        on_restart_requested=(lambda: on_shutdown_requested(True)) if on_shutdown_requested else None,
     )
     tray_holder: Dict[str, Any] = {"tray": None}
 
@@ -215,6 +215,7 @@ def create_app(
         yield
         if tray_holder["tray"] is not None:
             tray_holder["tray"].stop()
+        security.cancel_active_tasks()
         lifecycle.shutdown()
         await asyncio.to_thread(registry.file_catalog.close)
         await registry.browser_manager.close_all()
@@ -334,11 +335,19 @@ def create_app(
         body: ExecuteToolRequest,
         _auth: Dict[str, Any] = Depends(require_auth),
     ) -> JSONResponse:
+        delegation_key = os.environ.get("PROJECT_X_APPROVAL_DELEGATION_KEY")
+        delegated = bool(
+            delegation_key and body.approvalGranted and body.requestId and body.approvalProof
+            and hmac.compare_digest(
+                hmac.new(delegation_key.encode(), body.requestId.encode(), "sha256").hexdigest(),
+                body.approvalProof,
+            )
+        )
         outcome = await registry.execute(
             tool_name=body.toolName,
             raw_args=body.args,
             request_id=body.requestId,
-            approval_granted=body.approvalGranted,
+            approval_granted=delegated,
             timeout_seconds=body.timeoutSeconds,
             context_session=body.contextSession,
         )
@@ -399,6 +408,7 @@ def create_app(
             raw_args=existing["args"],
             request_id=existing["requestId"],
             approval_granted=True,
+            context_session=existing["contextSession"],
         )
         return {"ok": True, "approval": resolved, "execution": outcome}
 
@@ -664,9 +674,15 @@ def run_server() -> None:
         print(f"[OPHION Companion] {exc}", file=sys.stderr)
         sys.exit(2)
 
+    restart = False
     try:
         cfg = load_config(require_secret=True)
-        app = create_app(cfg, enable_background_lifecycle=True)
+        def shutdown(restart_requested: bool) -> None:
+            nonlocal restart
+            restart = restart_requested
+            server.should_exit = True
+
+        app = create_app(cfg, enable_background_lifecycle=True, on_shutdown_requested=shutdown)
         server = uvicorn.Server(uvicorn.Config(app, host=cfg.host, port=cfg.port, log_level=os.environ.get("COMPANION_LOG_LEVEL", "info")))
         parent_pid = os.environ.get("PROJECT_X_DESKTOP_PARENT_PID")
         if parent_pid is not None:
@@ -685,10 +701,18 @@ def run_server() -> None:
         server.run()
     finally:
         lock.release()
+    if restart:
+        if parent_pid:
+            sys.exit(75)
+        os.execv(sys.executable, [sys.executable, "-m", "app.main"])
 
 
 if __name__ == "__main__":
     from dotenv import load_dotenv
 
     load_dotenv(encoding="utf-8-sig")
+    if sys.platform == "win32":
+        import ctypes
+        # Keep UIA, Win32, screenshots and input in physical desktop pixels.
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
     run_server()

@@ -96,6 +96,12 @@ export class CapabilityRegistry {
   private readonly capabilities = new Map<string, CapabilityDefinition>();
   private executionBoundary = new AbortController();
 
+  cancelCurrentExecution(): void {
+    if (this.executionBoundary.signal.aborted) return;
+    this.executionBoundary.abort(new Error('Execution stopped by the user.'));
+    this.executionBoundary = new AbortController();
+  }
+
   setExecutionEnabled(enabled: boolean): void {
     if (!enabled) this.executionBoundary.abort(new Error('OPHION is disabled.'));
     else if (this.executionBoundary.signal.aborted) this.executionBoundary = new AbortController();

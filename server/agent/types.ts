@@ -180,6 +180,7 @@ export interface AgentPlanStep {
   toolName: string;
   args: Record<string, unknown>;
   dependsOn: string[];
+  expectedUiElement?: string;
   status: AgentPlanStepStatus;
   attempts: number;
   startedAt?: string;

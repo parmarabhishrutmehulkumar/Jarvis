@@ -40,6 +40,7 @@ class DiscoverAppsArgs(StrictModel):
 class LaunchAppArgs(StrictModel):
     refreshCache: bool = False
     exact: bool = False
+    mode: Literal["foreground", "background"] = "foreground"
     appName: str = Field(min_length=1, max_length=120, description="Approved application name or alias to launch")
 
 
@@ -54,6 +55,7 @@ class IsAppRunningArgs(StrictModel):
 
 class OpenWebsiteArgs(StrictModel):
     url: str = Field(min_length=4, max_length=2048, description="Approved HTTPS URL to open in default browser")
+    mode: Literal["foreground", "background"] = "foreground"
 
 
 class ListFolderArgs(FileSelectionArgs):
@@ -68,6 +70,7 @@ class CreateFolderArgs(StrictModel):
 
 class OpenPathArgs(RequiredFileSelectionArgs):
     path: Optional[str] = Field(default=None, min_length=1, max_length=32760, description="Explicit authorized file or folder path")
+    mode: Literal["foreground", "background"] = "foreground"
 
 
 class SystemMetricsArgs(StrictModel):
@@ -93,6 +96,7 @@ class ObserveEnvironmentArgs(StrictModel):
 
 
 class InspectUiTreeArgs(StrictModel):
+    hwnd: Optional[int] = Field(default=None, gt=0)
     windowTitle: Optional[str] = Field(default=None, max_length=120)
     role: Optional[str] = Field(default=None, max_length=60)
     query: Optional[str] = Field(default=None, max_length=100)
@@ -121,7 +125,13 @@ class ClipboardWriteArgs(StrictModel):
 class FocusWindowArgs(StrictModel):
     hwnd: Optional[int] = Field(default=None, gt=0)
     target: Optional[str] = Field(default=None, min_length=1, max_length=140)
-    action: Literal["focus", "minimize", "maximize", "restore", "close"] = Field(default="focus")
+    action: Literal["focus", "minimize", "maximize", "restore", "close", "move", "resize", "snap", "monitor"] = "focus"
+    x: Optional[int] = None
+    y: Optional[int] = None
+    width: Optional[int] = Field(default=None, ge=100, le=16000)
+    height: Optional[int] = Field(default=None, ge=100, le=16000)
+    edge: Optional[Literal["left", "right"]] = None
+    monitor: Optional[int] = Field(default=None, ge=1, le=32)
 
 
 class UiClickArgs(StrictModel):
@@ -144,6 +154,19 @@ class UiTypeArgs(StrictModel):
     processHint: Optional[str] = Field(default=None, max_length=80, description="Target process name e.g. whatsapp, chrome")
     hwnd: Optional[int] = Field(default=None, description="Explicit window handle for unambiguous targeting")
     pressEnter: bool = Field(default=False)
+    mode: Literal["replace", "insert"] = "replace"
+
+
+class PointerArgs(StrictModel):
+    action: Literal["observe", "move", "hover", "click", "right_click", "double_click", "scroll", "horizontal_scroll", "drag"]
+    hwnd: Optional[int] = Field(default=None, gt=0)
+    observation: Optional[str] = Field(default=None, max_length=80)
+    space: Literal["screen", "window", "relative"] = "screen"
+    x: Optional[int] = Field(default=None, ge=-32768, le=32767)
+    y: Optional[int] = Field(default=None, ge=-32768, le=32767)
+    endX: Optional[int] = Field(default=None, ge=-32768, le=32767)
+    endY: Optional[int] = Field(default=None, ge=-32768, le=32767)
+    steps: int = Field(default=1, ge=-12, le=12)
 
 
 class UiScrollArgs(StrictModel):

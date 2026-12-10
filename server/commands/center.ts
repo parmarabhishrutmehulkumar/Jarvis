@@ -6,6 +6,7 @@ import { parseFileSelection, parseRoutineWindowsCommand } from '../agent/windows
 import { recentFileSelection } from '../context/filesystemEvidence.ts';
 import { isExplicitlyPrivateText } from '../context/privacy.ts';
 import { validateToolArguments } from '../agent/permissions.ts';
+import { defaultCompanionClient } from '../companion/client.ts';
 import type { CommandReminder, CommandRoutine, CommandStep } from './types.ts';
 
 export class CommandInputError extends Error {}
@@ -165,9 +166,21 @@ export async function runInstantCommand(text: string, options: {
       ? { type: 'app', app: args.appName } : toolName === 'win_volume' && ['mute', 'unmute'].includes(String(args.action))
         ? { type: args.action } : { type: { win_volume: 'volume', win_brightness: 'brightness' }[toolName], level: args.level }));
   } else steps = command.steps;
+  const windowsSteps = steps.filter(({ toolName }) => toolName.startsWith('win_'));
+  if (windowsSteps.length && defaultCompanionClient.isConfigured() && !defaultCompanionClient.isConnected()) {
+    await defaultCompanionClient.reconnect();
+  }
   for (const action of steps) {
     const capability = defaultCapabilityRegistry.get(action.toolName);
-    if (!capability) throw new CommandInputError('This command requires an available Windows companion or tool.');
+    if (!capability) {
+      if (action.toolName.startsWith('win_')) {
+        const status = defaultCompanionClient.getStatus();
+        throw new CommandInputError(status.connected
+          ? `The connected Windows companion does not advertise ${action.toolName}.`
+          : status.lastError || 'The local Windows companion is not configured or has not finished connecting.');
+      }
+      throw new CommandInputError(`The current runtime does not provide ${action.toolName}.`);
+    }
     const validation = validateToolArguments(capability.inputSchema, action.args);
     if (!validation.valid) throw new CommandInputError('The command arguments are outside the supported range.');
   }

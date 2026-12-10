@@ -439,7 +439,10 @@ export class WindowsCompanionClient {
             ? 'available'
             : 'unavailable',
         executionDenial: () => {
-          if (!this.isConnected()) return undefined;
+          if (!this.isConnected()) return {
+            errorCode: 'CAPABILITY_UNAVAILABLE',
+            reason: this.lastError || 'The local Windows companion is disconnected.',
+          };
           if (this.emergencyStop.active) {
             return { errorCode: 'EMERGENCY_STOP_ACTIVE', reason: 'Emergency stop is active on Windows Companion.' };
           }
@@ -457,6 +460,7 @@ export class WindowsCompanionClient {
             (cap.name === 'win_read_document' && !ctx.localProcessingOnly && ctx.initiator !== 'direct_user') ||
             (cap.name === 'win_search_files' && args.includePassages === true) ||
             (['win_focus_window', 'win_user_browser_tabs', 'win_browser_tabs'].includes(cap.name) && args.action === 'close') ||
+            (cap.name === 'win_pointer' && ['click', 'right_click', 'double_click', 'drag'].includes(String(args.action))) ||
             (cap.name === 'win_manage_file' && ['move', 'rename'].includes(String(args.action))) ||
             (cap.name === 'win_write_file' && args.overwrite === true) || cap.name === 'win_undo_file_action';
         },
@@ -500,7 +504,7 @@ export class WindowsCompanionClient {
             signal: ctx.signal,
             approvalGranted: Boolean(ctx.approvalGranted),
             timeoutMs: cap.timeoutMs,
-            ...(cap.inputSchema?.properties?.reference ? { contextSession: ctx.sessionId } : {}),
+            ...(cap.inputSchema?.properties?.reference || cap.name === 'win_pointer' ? { contextSession: ctx.sessionId } : {}),
           });
           if (fileTools.includes(cap.name) && ctx.initiator !== 'direct_user' && !result.ok) {
             const messages: Record<string, string> = {
@@ -747,6 +751,10 @@ export class WindowsCompanionClient {
     }
 
     const requestId = `nx_${crypto.randomUUID().slice(0, 12)}`;
+    const delegationKey = process.env.PROJECT_X_APPROVAL_DELEGATION_KEY;
+    const approvalProof = opts?.approvalGranted && delegationKey
+      ? crypto.createHmac('sha256', delegationKey).update(requestId).digest('hex')
+      : undefined;
     const onAbort = () => {
       void this.cancelRequest(requestId);
     };
@@ -773,7 +781,8 @@ export class WindowsCompanionClient {
           toolName,
           args,
           requestId,
-          approvalGranted: Boolean(opts?.approvalGranted),
+          approvalGranted: Boolean(approvalProof),
+          approvalProof,
           contextSession: opts?.contextSession,
           timeoutSeconds: Math.max(1, Math.min(60, Math.round((opts?.timeoutMs ?? 15000) / 1000))),
         }),

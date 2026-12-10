@@ -113,6 +113,7 @@ interface PlannedStepInput {
   toolName: string;
   args: Record<string, unknown>;
   dependsOn?: number[];
+  expectedUiElement?: string;
 }
 
 interface PlannerJsonResponse {
@@ -125,6 +126,16 @@ interface PlannerJsonResponse {
 }
 
 const activeRunControllers = new Map<string, AbortController>();
+
+export function cancelActiveAgentRuns(): number {
+  let count = 0;
+  for (const controller of activeRunControllers.values()) {
+    if (controller.signal.aborted) continue;
+    controller.abort(new Error('Execution stopped by the user.'));
+    count++;
+  }
+  return count;
+}
 const cancelledRunIds = new Set<string>();
 
 function getGeminiClient(): GoogleGenAI | null {
@@ -597,6 +608,7 @@ export async function generateExecutionPlan(params: {
     '7. Otherwise return {"mode":"agent_plan","goalSummary":"...","steps":[{"title":"...","description":"...","toolName":"...","args":{...},"dependsOn":[]}]}.',
     `8. Keep plans minimal and focused (at most ${AGENT_LIMITS.MAX_PLAN_STEPS} steps).`,
     '9. For multi-step dependencies where step N needs an output from step K (0-indexed), set "dependsOn":[K] and reference {{step_K.result}} or {{step_K.item.id}} or {{step_K.path}} in args.',
+    'For a win_ui_click or win_pointer action with a resolved hwnd and a predictable new visible control, supply expectedUiElement as its exact accessible name. Execution checks for its appearance in that same window before dependent actions.',
     '10. Never fabricate values or results.',
     '',
     '[Dynamic Capability Registry]',
@@ -1125,6 +1137,20 @@ async function executeStepLoop(params: StepLoopParameters, fileEvidence: RunFile
       run.currentStepIndex += 1;
       continue;
     }
+    const unavailableDependency = step.dependsOn.find((id) =>
+      !run.plan.some((prerequisite, index) => index < run.currentStepIndex &&
+        prerequisite.stepId === id && prerequisite.status === 'verified'));
+    if (unavailableDependency) {
+      const reason = `The prerequisite ${unavailableDependency} was not verified.`;
+      step.status = 'skipped';
+      step.error = reason;
+      run.state = run.plan.some((entry) => entry.status === 'verified') ? 'PARTIALLY_COMPLETED' : 'FAILED';
+      run.error = run.finalSummary = reason;
+      run.completedAt = new Date().toISOString();
+      await saveRunCheckpoint(run, false);
+      await persistRunProgress(run, callbacks);
+      return run;
+    }
 
     // Resolve template args & adaptive observation synthesis
     const completedSteps = run.plan
@@ -1186,7 +1212,7 @@ async function executeStepLoop(params: StepLoopParameters, fileEvidence: RunFile
     const approvalGranted = matchesAction && scopeMatches;
     const actionSig = `${step.toolName}::${JSON.stringify(step.args)}`;
     const implicitForeground = ['win_active_window', 'win_observe_environment', 'analyze_screen_multimodal'].includes(step.toolName)
-      && !step.args.hwnd || step.toolName === 'win_inspect_ui_tree' && !step.args.windowTitle;
+      && !step.args.hwnd || step.toolName === 'win_inspect_ui_tree' && !step.args.windowTitle && !step.args.hwnd;
     const targetingError = windowsTargetingError(step.toolName, run.objective) ??
       (['win_search_files', 'win_list_folder', 'win_open_path', 'win_file_metadata', 'win_read_document',
         'win_create_folder', 'win_write_file', 'win_manage_file'].includes(step.toolName) &&
@@ -1210,6 +1236,24 @@ async function executeStepLoop(params: StepLoopParameters, fileEvidence: RunFile
       await persistRunProgress(run, callbacks);
       return run;
     }
+    const verifyLabel = step.expectedUiElement?.trim();
+    const canReadPostcondition = Boolean(verifyLabel && typeof step.args.hwnd === 'number' &&
+      (step.toolName === 'win_ui_click' || step.toolName === 'win_pointer' && step.args.action !== 'observe') &&
+      toolCallsUsed + 3 <= AGENT_LIMITS.MAX_TOOL_CALLS_PER_RUN);
+    const readUiCondition = async () => {
+      toolCallsUsed++;
+      const observation = await registry.executeWithGovernance('win_inspect_ui_tree',
+        { hwnd: step.args.hwnd, query: verifyLabel, maxDepth: 8, limit: 30 },
+        { sessionId: run.sessionId, initiator: 'agent_orchestrator', signal, userRequest: run.objective });
+      const elements = observation.outcome.data.elements;
+      if (!observation.verification.verified || !Array.isArray(elements)) return undefined;
+      return elements.filter((element) => element && element.name === verifyLabel && element.isOffscreen !== true).length;
+    };
+    // Pointer actions use a short-lived one-use token; avoid reading during an unapproved action.
+    const precondition = canReadPostcondition && (!cap || !cap.requiresApproval || approvalGranted ||
+      !cap.requiresApproval(step.args, { sessionId: run.sessionId, initiator: 'agent_orchestrator', signal }))
+      && (cap?.riskLevel !== 'high' || approvalGranted) ? await readUiCondition() : undefined;
+    if (await checkCancelled()) return run;
     const governed: GovernedExecutionResult = await registry.executeWithGovernance(
       step.toolName,
       step.args,
@@ -1226,6 +1270,12 @@ async function executeStepLoop(params: StepLoopParameters, fileEvidence: RunFile
         localProcessingOnly: run.model === 'local-windows-control' && step.toolName === 'win_read_document',
       },
     );
+    if (precondition === 0 && governed.outcome.ok && !governed.verification.verified &&
+        governed.outcome.data.outcome === 'dispatched' && await readUiCondition() === 1) {
+      governed.verification = { verified: true, evidence: `Observed a new visible control named ${JSON.stringify(verifyLabel)} in the intended window.` };
+      const { errorCode: _unverified, ...outcome } = governed.outcome;
+      governed.outcome = { ...outcome, data: { ...outcome.data, verified: true, outcome: 'verified' }, summary: governed.verification.evidence };
+    }
 
     if (await checkCancelled()) return run;
 
@@ -1505,19 +1555,23 @@ async function executeStepLoop(params: StepLoopParameters, fileEvidence: RunFile
         step.error = errText;
         const baseIdx = run.plan.length;
         const replacementSteps: AgentPlanStep[] = recovery
-          .filter((r) => {
+          .map((r, originalIndex) => ({ r, originalIndex }))
+          .filter(({ r }) => {
             if (!registry.get(r.toolName)) return false;
             const candidateSig = `${r.toolName}::${JSON.stringify(r.args ?? {})}`;
             return !failedActionSignatures.has(candidateSig);
           })
-          .map((r, offset) => ({
-            stepId: `step_${baseIdx + offset}`,
-            index: baseIdx + offset,
+          .map(({ r, originalIndex }) => ({
+            stepId: `recovery_${run.replansUsed}_${originalIndex}`,
+            index: baseIdx + originalIndex,
             title: r.title || `Recovery step (${r.toolName})`,
             description: r.description || '',
             toolName: r.toolName,
             args: r.args ?? {},
-            dependsOn: [],
+            dependsOn: Array.isArray(r.dependsOn)
+              ? r.dependsOn.map((dependency) => `recovery_${run.replansUsed}_${dependency}`) : [],
+            ...(typeof r.expectedUiElement === 'string' && r.expectedUiElement.trim()
+              ? { expectedUiElement: r.expectedUiElement.trim().slice(0, 120) } : {}),
             status: 'pending',
             attempts: 0,
           }));
@@ -2077,6 +2131,8 @@ export async function runAgenticObjective(params: {
         dependsOn: Array.isArray(s.dependsOn)
           ? s.dependsOn.map((d) => `step_${d}`)
           : [],
+        ...(typeof s.expectedUiElement === 'string' && s.expectedUiElement.trim()
+          ? { expectedUiElement: s.expectedUiElement.trim().slice(0, 120) } : {}),
         status: 'pending',
         attempts: 0,
       });

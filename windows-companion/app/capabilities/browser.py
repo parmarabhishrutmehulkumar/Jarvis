@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-import asyncio
 import sys
 import urllib.parse
-import webbrowser
 from typing import Any, Dict
 
 from ..security import SecurityError, SecurityKernel
+from .desktop_input import desktop_to_thread
 
 
 async def handle_open_website(args: Dict[str, Any], security: SecurityKernel) -> Dict[str, Any]:
@@ -20,10 +19,11 @@ async def handle_open_website(args: Dict[str, Any], security: SecurityKernel) ->
             501,
         )
 
-    opened = await asyncio.to_thread(webbrowser.open, safe_url, 2)
+    from .shell_launch import open_shell_target
+    outcome = await desktop_to_thread(open_shell_target, safe_url, args.get("mode", "foreground"))
     return {
-        "opened": bool(opened),
-        "verified": bool(opened),
+        **outcome,
+        "opened": outcome["dispatched"],
         "url": safe_url,
         "domain": domain,
     }

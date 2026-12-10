@@ -228,7 +228,7 @@ def test_open_reports_dispatched_even_when_target_exists(tmp_path, monkeypatch):
     path = tmp_path / "fixture.txt"
     path.touch()
     dispatched = []
-    monkeypatch.setattr(os, "startfile", lambda target: dispatched.append(str(target)))
+    monkeypatch.setattr(os, "startfile", lambda target, operation, **options: dispatched.append(str(target)))
     result = asyncio.run(handle_open_path({"path": str(path)}, SecurityKernel(fixture_config(tmp_path))))
     assert dispatched == [str(path)]
     assert result["outcome"] == "dispatched" and result["verified"] is False

@@ -32,6 +32,7 @@ import {
 } from './server/storage.ts';
 import {
   approveAgentRun,
+  cancelActiveAgentRuns,
   cancelAgentRun,
   clearActiveFileEvidence,
   rejectAgentRun,
@@ -110,6 +111,7 @@ import {
   resetSession,
 } from './server/context/sessionStore.ts';
 import { defaultCompanionClient } from './server/companion/client.ts';
+import { registerDesktopInterface } from './server/agent/desktopInterface.ts';
 import {
   defaultLifecycleCoordinator,
   ProcessLockGuard,
@@ -160,6 +162,7 @@ async function startServer() {
   });
   app.use(express.json({ limit: '16mb' }));
   await syncApprovedSkillsToRegistry(defaultCapabilityRegistry);
+  registerDesktopInterface();
 
   const initialSettings = await getSettings();
   defaultLifecycleCoordinator.updateConfig({
@@ -217,6 +220,9 @@ async function startServer() {
     '/api/agent/runs/:id/resume', '/api/agent/runs/:id/resume-with-skill'], requireEnabled);
 
   const unsubscribeCompanionLifecycle = defaultCompanionClient.subscribe((ev) => {
+    if (process.connected && ['companion_connected', 'companion_disconnected'].includes(ev.type)) {
+      process.send?.({ type: 'desktop-companion-status', connected: ev.type === 'companion_connected' }, () => {});
+    }
     if (ev.type === 'companion_connected') {
       void (async () => {
         const lc = await defaultCompanionClient.getLifecycleStatus();
@@ -1787,6 +1793,31 @@ async function startServer() {
     const source = typeof body.source === 'string' ? body.source.slice(0, 60) : 'ui';
 
     switch (action) {
+      case 'shutdown_companion': {
+        if (!desktopToken || req.get('X-Project-X-Desktop') !== desktopToken) {
+          res.sendStatus(403);
+          return;
+        }
+        defaultCapabilityRegistry.cancelCurrentExecution();
+        cancelActiveAgentRuns();
+        for (const stream of assistantStreams) stream.abort();
+        activeVoiceSocket?.socket.close(1000, 'OPHION_SHUTDOWN');
+        const lifecycle = await defaultCompanionClient.sendLifecycleCommand('exit', {});
+        res.sendStatus(lifecycle ? 204 : 503);
+        return;
+      }
+      case 'stop_execution': {
+        if (!desktopToken || req.get('X-Project-X-Desktop') !== desktopToken) {
+          res.sendStatus(403);
+          return;
+        }
+        defaultCapabilityRegistry.cancelCurrentExecution();
+        const cancelledRuns = cancelActiveAgentRuns();
+        for (const stream of assistantStreams) stream.abort();
+        activeVoiceSocket?.socket.close(1000, 'OPHION_EXECUTION_STOPPED');
+        res.json({ ok: true, cancelledRuns });
+        return;
+      }
       case 'activate': {
         if (isDisabled()) {
           res.status(403).json({ error: 'Enable OPHION before starting voice.' });
@@ -1959,6 +1990,10 @@ async function startServer() {
       }
       case 'restart_companion': {
         const lc = await defaultCompanionClient.sendLifecycleCommand('restart', {});
+        if (!lc) {
+          res.status(503).json({ error: 'The companion could not acknowledge the restart request.' });
+          return;
+        }
         res.json({
           ok: true,
           companionResponse: lc,

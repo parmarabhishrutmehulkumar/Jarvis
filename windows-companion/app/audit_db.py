@@ -90,10 +90,13 @@ class AuditDatabase:
                     reason TEXT NOT NULL,
                     status TEXT NOT NULL,
                     created_at INTEGER NOT NULL,
-                    resolved_at INTEGER
+                    resolved_at INTEGER,
+                    context_session TEXT
                 );
                 """
             )
+            if "context_session" not in {column[1] for column in self._conn.execute("PRAGMA table_info(pending_approvals)")}:
+                self._conn.execute("ALTER TABLE pending_approvals ADD COLUMN context_session TEXT")
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS policy_settings (
@@ -282,17 +285,18 @@ class AuditDatabase:
         } for name, enabled, confirm in changes]
 
     def save_pending_approval(
-        self, *, approval_id: str, request_id: str, tool_name: str, args: Dict[str, Any], reason: str
+        self, *, approval_id: str, request_id: str, tool_name: str, args: Dict[str, Any], reason: str,
+        context_session: Optional[str] = None,
     ) -> Dict[str, Any]:
         ts = int(time.time() * 1000)
         with self._lock:
             self._conn.execute(
                 """
                 INSERT INTO pending_approvals (
-                    approval_id, request_id, tool_name, args_json, reason, status, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    approval_id, request_id, tool_name, args_json, reason, status, created_at, context_session
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (approval_id, request_id, tool_name, json.dumps(args, default=str), reason, "pending", ts),
+                (approval_id, request_id, tool_name, json.dumps(args, default=str), reason, "pending", ts, context_session),
             )
             self._conn.commit()
         return {
@@ -309,7 +313,7 @@ class AuditDatabase:
         with self._lock:
             row = self._conn.execute(
                 """
-                SELECT approval_id, request_id, tool_name, args_json, reason, status, created_at, resolved_at
+                SELECT approval_id, request_id, tool_name, args_json, reason, status, created_at, resolved_at, context_session
                 FROM pending_approvals
                 WHERE approval_id = ?
                 """,
@@ -326,6 +330,7 @@ class AuditDatabase:
             "status": row["status"],
             "createdAt": int(row["created_at"]),
             "resolvedAt": int(row["resolved_at"]) if row["resolved_at"] is not None else None,
+            "contextSession": row["context_session"],
         }
 
     def list_pending_approvals(self) -> List[Dict[str, Any]]:

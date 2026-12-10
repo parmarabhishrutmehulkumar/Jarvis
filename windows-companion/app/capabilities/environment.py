@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import time
+
 import asyncio
 import base64
 import ctypes
@@ -154,7 +156,7 @@ def _extract_uia_elements_sync(
                         "bottom": int(rect_obj.bottom),
                     }
 
-                include_node = depth == 0 or (ctype in INTERACTIVE_CONTROL_TYPES and (name or auto_id))
+                include_node = depth == 0 or has_focus or (ctype in INTERACTIVE_CONTROL_TYPES and (name or auto_id))
                 if role_q and role_q not in ctype.lower():
                     include_node = False
                 if text_q and text_q not in name.lower() and text_q not in auto_id.lower():
@@ -170,6 +172,7 @@ def _extract_uia_elements_sync(
                             "automationId": auto_id[:80],
                             "className": class_name[:60],
                             "isEnabled": is_enabled,
+                            "isOffscreen": bool(ctrl.IsOffscreen),
                             "hasFocus": has_focus,
                             "depth": depth,
                             "bounds": bounds,
@@ -215,12 +218,16 @@ def _enumerate_windows_enriched_sync(limit: int = 25) -> Dict[str, Any]:
         proc_info = _get_process_info(int(pid_c.value), include_path=False)
         bounds, win_state = _get_window_rect_and_state(user32, hwnd)
         is_fg = hwnd == fg_hwnd
+        owner = user32.GetWindow(hwnd, 4)  # GW_OWNER
         item = {
             "hwnd": int(hwnd),
             "handle": int(hwnd),
             "title": SecurityKernel.redact_sensitive_text(title)[:180],
             "isForeground": is_fg,
             "isActive": is_fg,
+            "observedAt": int(time.time() * 1000),
+            "ownerHwnd": int(owner) if owner else None,
+            "modalLikely": bool(owner and not user32.IsWindowEnabled(owner)),
             "state": win_state,
             "bounds": bounds,
             "rect": bounds,
@@ -302,7 +309,7 @@ def _capture_image_bytes_sync(region: Optional[Dict[str, int]] = None) -> Tuple[
                     "height": int(region["height"]),
                 }
             else:
-                monitor = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+                monitor = sct.monitors[0]
             shot = sct.grab(monitor)
             img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
             backend = "mss"
@@ -315,7 +322,7 @@ def _capture_image_bytes_sync(region: Optional[Dict[str, int]] = None) -> Tuple[
                 int(region["right"]),
                 int(region["bottom"]),
             )
-        img = ImageGrab.grab(bbox=bbox, all_screens=bbox is not None)
+        img = ImageGrab.grab(bbox=bbox, all_screens=True)
         backend = "pil_imagegrab"
     else:
         raise SecurityError(
@@ -412,6 +419,8 @@ async def handle_observe_environment(
     if include_ocr:
         if not policy.get("allowScreenCapture"):
             ocr_status = "blocked_by_screen_capture_policy"
+        elif not active or not active.get("bounds"):
+            ocr_status = "foreground_window_unavailable"
         else:
             bounds = active.get("bounds") if active else None
             png_bytes, _w, _h, _backend = await asyncio.to_thread(_capture_image_bytes_sync, bounds)
@@ -445,14 +454,15 @@ async def handle_inspect_ui_tree(
     audit_db: AuditDatabase,
 ) -> Dict[str, Any]:
     policy = security.get_effective_policy(audit_db.get_policy_map())
-    win_data = await asyncio.to_thread(_enumerate_windows_enriched_sync, 30)
+    win_data = await asyncio.to_thread(_enumerate_windows_enriched_sync, 200)
     target_title = (args.get("windowTitle") or "").strip().lower()
     chosen = win_data.get("activeWindow")
 
-    if target_title:
+    if args.get("hwnd") is not None or target_title:
         candidates = [window for window in win_data.get("openWindows", [])
-                      if target_title in (window.get("title") or "").lower()
-                      or target_title in (window.get("processName") or "").lower()]
+                      if (args.get("hwnd") is None or args["hwnd"] == window["hwnd"])
+                      and (not target_title or target_title in (window.get("title") or "").lower()
+                           or target_title in (window.get("processName") or "").lower())]
         exact = [window for window in candidates if (window.get("title") or "").lower() == target_title]
         candidates = exact or candidates
         if not candidates:
@@ -519,6 +529,13 @@ async def handle_capture_screen(
                 if not active or not active.get('bounds'):
                     raise SecurityError('WINDOW_NOT_FOUND', 'A visible foreground window is required.', 404)
                 region = active['bounds']
+            elif scope == 'full_screen':
+                displays = [display[2] for display in win32api.EnumDisplayMonitors()]
+                if not displays:
+                    raise SecurityError('DISPLAY_NOT_FOUND', 'Windows reported no active displays.', 409)
+                left, top = min(rect[0] for rect in displays), min(rect[1] for rect in displays)
+                right, bottom = max(rect[2] for rect in displays), max(rect[3] for rect in displays)
+                region = dict(left=left, top=top, right=right, bottom=bottom, width=right-left, height=bottom-top)
             else:
                 monitor = (win32api.MonitorFromWindow(active['hwnd'], 2) if scope == 'active_monitor' and active
                            else win32api.MonitorFromPoint((0, 0), 1))

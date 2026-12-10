@@ -32,6 +32,8 @@ def ctypes_win32():
         'EnumWindows': ((_ENUM_CALLBACK, wintypes.LPARAM), wintypes.BOOL),
         'IsWindow': ((wintypes.HWND,), wintypes.BOOL),
         'IsWindowVisible': ((wintypes.HWND,), wintypes.BOOL),
+        'GetWindow': ((wintypes.HWND, wintypes.UINT), wintypes.HWND),
+        'IsWindowEnabled': ((wintypes.HWND,), wintypes.BOOL),
         'IsIconic': ((wintypes.HWND,), wintypes.BOOL),
         'IsZoomed': ((wintypes.HWND,), wintypes.BOOL),
         'SetForegroundWindow': ((wintypes.HWND,), wintypes.BOOL),
